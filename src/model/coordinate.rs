@@ -42,6 +42,25 @@ impl Coordinate {
     pub fn angle_to(&self, other: &Coordinate) -> f64 {
         (other.y() - self.y()).atan2(other.x() - self.x())
     }
+
+    /// Linear interpolation between two coordinates.
+    ///
+    /// Same arithmetic as glam's `DVec2::lerp`: `self * (1 - t) + other * t`.
+    pub fn lerp(&self, other: &Coordinate, t: f64) -> Coordinate {
+        Coordinate::new(
+            self.x * (1.0 - t) + other.x * t,
+            self.y * (1.0 - t) + other.y * t,
+        )
+    }
+
+    /// Rotate this coordinate around a center point by an angle in radians.
+    pub fn rotate_around(&self, center: &Coordinate, angle: f64) -> Coordinate {
+        let ox = self.x - center.x;
+        let oy = self.y - center.y;
+        let rx = ox * angle.cos() - oy * angle.sin();
+        let ry = ox * angle.sin() + oy * angle.cos();
+        Coordinate::new(center.x + rx, center.y + ry)
+    }
 }
 
 impl Add for Coordinate {
