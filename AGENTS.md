@@ -16,5 +16,5 @@ HatchManager (and a future AutoCAD plug-in).
 
 ## Consumption
 
-- SDB consumes the kit by path dependency.
+- SDB consumes the kit by git URL and pinned rev (ADR 0019). Local builds use the sibling checkout through the SpatialStudio folder's `.cargo/config.toml`.
 - HatchManager consumes it by git rev.
