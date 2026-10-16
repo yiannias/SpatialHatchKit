@@ -1,7 +1,9 @@
 pub mod coordinate;
 pub mod line_pattern;
+pub mod units;
 
 pub use coordinate::Coordinate;
+pub use units::PatternUnit;
 pub mod editor;
 pub mod fill;
 pub mod geom;

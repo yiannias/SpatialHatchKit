@@ -13,16 +13,34 @@
 //! module only adds the `.pat` text writer on top of `convert`'s existing
 //! output rather than a second conversion path.
 
-use crate::model::Coordinate;
 use crate::model::fill::{FillPatternDef, FillPatternLine};
+use crate::model::{Coordinate, PatternUnit};
 
 /// Renders `def` as AutoCAD `.pat` text: a `*name,description` header line
 /// followed by one line per family (`angle, x-origin, y-origin, delta-x,
 /// delta-y[, dash, dash, ...]`), matching the standard PAT file grammar.
 /// Angles are written in degrees (PAT convention); everything else is
-/// already the same units/shape `FillPatternLine` stores.
-pub fn pattern_def_to_pat_text(name: &str, description: &str, def: &FillPatternDef) -> String {
+/// already the same units/shape `FillPatternLine` stores. `unit`, when given,
+/// is written as a `;%UNITS=MM|INCH` first line declaring what the numbers are in
+/// (no conversion happens here).
+pub fn pattern_def_to_pat_text(
+    name: &str,
+    description: &str,
+    def: &FillPatternDef,
+    unit: Option<PatternUnit>,
+) -> String {
     let mut out = String::new();
+    match unit {
+        Some(PatternUnit::Millimeters) => out.push_str(
+            ";%UNITS=MM
+",
+        ),
+        Some(PatternUnit::Inches) => out.push_str(
+            ";%UNITS=INCH
+",
+        ),
+        None => {}
+    }
     out.push('*');
     out.push_str(name);
     if !description.is_empty() {
@@ -137,13 +155,32 @@ mod tests {
                 dash_lengths: vec![3.0, -2.0],
             }],
         };
-        let text = pattern_def_to_pat_text("TEST31", "a test pattern", &def);
+        let text = pattern_def_to_pat_text("TEST31", "a test pattern", &def, None);
         let mut lines = text.lines();
         assert_eq!(lines.next().unwrap(), "*TEST31,a test pattern");
         assert_eq!(
             lines.next().unwrap(),
             "0.000000, 0.000000, 0.000000, 0.000000, 5.000000, 3.000000, -2.000000"
         );
+    }
+
+    #[test]
+    fn export_writes_units_header() {
+        let def = FillPatternDef {
+            lines: vec![FillPatternLine {
+                angle: 0.0,
+                origin: Coordinate::new(0.0, 0.0),
+                offset: Coordinate::new(0.0, 5.0),
+                dash_lengths: vec![],
+            }],
+        };
+        let mm = pattern_def_to_pat_text("A", "", &def, Some(PatternUnit::Millimeters));
+        assert_eq!(mm.lines().next().unwrap(), ";%UNITS=MM");
+        assert_eq!(mm.lines().nth(1).unwrap(), "*A");
+        let inch = pattern_def_to_pat_text("A", "", &def, Some(PatternUnit::Inches));
+        assert_eq!(inch.lines().next().unwrap(), ";%UNITS=INCH");
+        let back = crate::model::editor::parse_pat_text(&inch);
+        assert_eq!(back.patterns[0].unit, Some(PatternUnit::Inches));
     }
 
     /// Builds a source tile, converts it, and checks -- by direct

@@ -18,6 +18,7 @@
 //! partitioning; a `.pat` file is a few kilobytes).
 
 use crate::model::Coordinate;
+use crate::model::PatternUnit;
 use crate::model::fill::{FillPatternDef, FillPatternLine};
 
 /// One pattern read from a `.pat` file.
@@ -26,6 +27,9 @@ pub struct ParsedPattern {
     pub name: String,
     pub description: String,
     pub def: FillPatternDef,
+    /// The file's declared `;%UNITS=` unit, or `None` if it declares none
+    /// (callers treat that as their own native unit).
+    pub unit: Option<PatternUnit>,
 }
 
 /// Everything read from a `.pat` file, plus what had to be skipped.
@@ -51,6 +55,21 @@ pub fn offset_to_line_frame(angle: f64, offset: Coordinate) -> (f64, f64) {
     )
 }
 
+/// Reads a `;%UNITS=INCH|MM` directive (case-insensitive). AutoCAD writes it
+/// as a comment line before the first `*` header, so older readers ignore it.
+fn parse_units_line(raw: &str) -> Option<PatternUnit> {
+    let rest = raw.trim().strip_prefix(";%")?;
+    let (key, value) = rest.split_once('=')?;
+    if !key.trim().eq_ignore_ascii_case("units") {
+        return None;
+    }
+    match value.trim().to_ascii_uppercase().as_str() {
+        "INCH" => Some(PatternUnit::Inches),
+        "MM" => Some(PatternUnit::Millimeters),
+        _ => None,
+    }
+}
+
 fn finish(current: &mut Option<ParsedPattern>, out: &mut PatParse) {
     if let Some(pattern) = current.take() {
         if pattern.def.lines.is_empty() {
@@ -70,7 +89,14 @@ pub fn parse_pat_text(text: &str) -> PatParse {
     let mut out = PatParse::default();
     let mut current: Option<ParsedPattern> = None;
     let mut seen_header = false;
+    let mut unit: Option<PatternUnit> = None;
     for (number, raw) in text.lines().enumerate() {
+        if !seen_header {
+            if let Some(u) = parse_units_line(raw) {
+                unit = Some(u);
+                continue;
+            }
+        }
         let line = raw.split(';').next().unwrap_or("").trim();
         if line.is_empty() {
             continue;
@@ -93,6 +119,7 @@ pub fn parse_pat_text(text: &str) -> PatParse {
                 name: name.to_owned(),
                 description: description.to_owned(),
                 def: FillPatternDef { lines: Vec::new() },
+                unit,
             });
             continue;
         }
@@ -167,6 +194,49 @@ mod tests {
     }
 
     #[test]
+    fn pat_without_units_line_reports_none() {
+        let parsed = parse_pat_text(
+            "*A
+0,0,0,0,1
+",
+        );
+        assert_eq!(parsed.patterns[0].unit, None);
+    }
+
+    #[test]
+    fn pat_units_inch_and_mm_parsed() {
+        let inch = parse_pat_text(
+            ";%UNITS=INCH
+*A, d
+0,0,0,0,1
+*B
+0,0,0,0,1
+",
+        );
+        assert!(inch.warnings.is_empty(), "{:?}", inch.warnings);
+        assert!(
+            inch.patterns
+                .iter()
+                .all(|p| p.unit == Some(PatternUnit::Inches))
+        );
+        let mm = parse_pat_text(
+            ";; c
+;%units=mm
+*A
+0,0,0,0,1
+",
+        );
+        assert_eq!(mm.patterns[0].unit, Some(PatternUnit::Millimeters));
+        let late = parse_pat_text(
+            "*A
+0,0,0,0,1
+;%UNITS=INCH
+",
+        );
+        assert_eq!(late.patterns[0].unit, None);
+    }
+
+    #[test]
     fn bad_lines_and_headerless_lines_are_reported_not_fatal() {
         let parsed = parse_pat_text("0,0,0,0,1\n*A\n0,0,0,0,1\nnonsense\n0,0,0,0,0\n*EMPTY\n*,x\n");
         assert_eq!(parsed.patterns.len(), 1);
@@ -200,7 +270,7 @@ mod tests {
             tile.try_add(element).unwrap();
         }
         let def = to_fill_pattern_def(&tile, 0.05);
-        let text = pat_export::pattern_def_to_pat_text("ROUND", "round trip", &def);
+        let text = pat_export::pattern_def_to_pat_text("ROUND", "round trip", &def, None);
         let parsed = parse_pat_text(&text);
         assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
         let back = &parsed.patterns[0];
