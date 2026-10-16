@@ -6,4 +6,3 @@ pub use coordinate::Coordinate;
 pub use units::PatternUnit;
 pub mod editor;
 pub mod fill;
-pub mod geom;

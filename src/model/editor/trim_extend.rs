@@ -238,7 +238,7 @@ fn intersections(e: &TileElement, target: &TileElement, lo: f64, hi: f64) -> Vec
                             ..
                         } => {
                             (end_angle - start_angle).abs() >= std::f64::consts::TAU - 1e-9
-                                || crate::model::geom::trim::angle_in_arc_range(
+                                || spatial_geometry::trim::angle_in_arc_range(
                                     center.angle_to(&p),
                                     *start_angle,
                                     *end_angle,
@@ -289,7 +289,7 @@ fn intersections(e: &TileElement, target: &TileElement, lo: f64, hi: f64) -> Vec
         roots.dedup_by(|a, b| (*a - *b).abs() < 1e-8);
         return roots;
     }
-    use crate::model::geom::trim::{
+    use spatial_geometry::trim::{
         Boundary, arc_boundary_intersections, line_boundary_intersections,
     };
     let boundary = match target {

@@ -10,10 +10,10 @@
 //! SpatialDrawingBoard and HatchManager) so a stand-alone hatch editor can
 //! reuse it without taking any app crate; see
 //! `docs/superpowers/specs/2026-10-16-hatchmanager-shared-hatch-kit-design.md`
-//! in SpatialDrawingBoard. It depends only on the kit's own `Coordinate`, the
+//! in SpatialDrawingBoard. It depends only on `spatial_geometry::Coordinate`, the
 //! `FillPatternDef`/`FillPatternLine` model ([`crate::model::fill`]), the
-//! `LinePattern` model, and the mirrored geometry primitives in
-//! [`crate::model::geom`]. `sdb_core::pattern_editor` re-exports this module,
+//! `LinePattern` model, and the geometry primitives in
+//! `spatial_geometry`. `sdb_core::pattern_editor` re-exports this module,
 //! so existing paths keep working.
 //!
 //! ## Module map

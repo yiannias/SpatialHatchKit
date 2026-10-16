@@ -138,7 +138,7 @@ pub fn soft_snap_segment_end(
         .into_iter()
         .flat_map(|a| [a, a + PI])
         .collect();
-    match crate::model::geom::soft_snap_angle(dy.atan2(dx), &designated, cone) {
+    match spatial_geometry::angle_snap::soft_snap_angle(dy.atan2(dx), &designated, cone) {
         Some(angle) => Coordinate::new(
             start.x() + distance * angle.cos(),
             start.y() + distance * angle.sin(),
@@ -292,7 +292,7 @@ mod tests {
         let angle = (0.6_f64).atan();
         let covered = snap_directions(&tile)
             .into_iter()
-            .any(|d| crate::model::geom::angular_distance(angle, d) <= cone);
+            .any(|d| spatial_geometry::angle_snap::angular_distance(angle, d) <= cone);
         if !covered {
             assert_eq!(soft_snap_segment_end(&tile, start, free, cone), free);
         }

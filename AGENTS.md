@@ -6,8 +6,8 @@ HatchManager (and a future AutoCAD plug-in).
 ## Kit rules
 
 - MIT licensed. Never copy GPL code in (SDB is GPL); record provenance of borrowed code.
-- Never depends on an `sdb_*` crate, an AutoCAD assembly, or a product crate (e.g. HatchManager, Layer Herder); never takes in GPL code.
-- No `glam` dependency; `Coordinate` is plain `f64` fields.
+- Depends only on serde and SpatialGeometry (by git rev). Never depends on an `sdb_*` crate, an AutoCAD assembly, or a product crate (e.g. HatchManager, Layer Herder); never takes in GPL code.
+- `Coordinate` is `spatial_geometry::Coordinate`; the kit takes no direct glam dependency.
 - `f64` for every coordinate; Rust 2024, MSRV 1.85; no `unsafe`.
 - Public items carry `///` docs; comments say *why*.
 - `cargo build` and `cargo test` are warning-free.

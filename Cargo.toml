@@ -8,3 +8,4 @@ description = "Hatch pattern model and editor shared by SpatialDrawingBoard and 
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
+spatial-geometry = { git = "https://github.com/yiannias/SpatialGeometry", rev = "f59097d38f3e5c09ee54fd1489d46d5e0cebe560" }
