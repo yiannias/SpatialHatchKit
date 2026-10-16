@@ -1,0 +1,323 @@
+//! The seam between the shared hatch list and editor and the app that embeds
+//! them.
+//!
+//! WHY a trait rather than direct calls: the list and editor need things only
+//! the host knows (its palette, its glyph art, its reference check on fill
+//! styles, its unit convention), and each app supplies its own. The kit never
+//! reaches into an app crate, so HatchManager can host the same widgets with
+//! its own answers.
+
+use crate::model::Coordinate;
+use crate::model::catalog::{FillPatternDefData, ImportChoice};
+use crate::model::editor::{ParsedPattern, PatternTile};
+use crate::model::fill::FillPatternDef;
+use crate::model::line_pattern::LinePattern;
+use crate::model::units::PatternUnit;
+use egui::{Color32, Context, Painter, Rect, Ui};
+use spatial_ui_kit::mini_ribbon::MiniRibbonTheme;
+use std::path::PathBuf;
+
+/// What the editor should open on. `editing: None` starts a new tile.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HatchEditorRequest {
+    /// The saved pattern to open, matched by name. `None` starts a blank tile.
+    pub editing: Option<String>,
+    /// Open an editable copy of `editing` rather than editing it in place.
+    /// Ignored when `editing` is `None`.
+    pub copy: bool,
+}
+
+/// Something the user asked the hatch UI to do. The host turns each one into
+/// its own command; the kit never mutates a document itself.
+#[derive(Clone, Debug, PartialEq)]
+pub enum HatchEvent {
+    /// Open the editor, or retarget it if it is already open.
+    Open(HatchEditorRequest),
+    /// Close the editor without applying anything.
+    Close,
+    /// Apply the editor's draft to the library under `name`.
+    Apply {
+        /// The editor session the draft belongs to. The host ignores an
+        /// apply from a session that is no longer current.
+        session_id: u64,
+        /// The saved name the draft came from, or `None` for a new pattern.
+        editing: Option<String>,
+        /// The name to save the pattern under.
+        name: String,
+        /// The drawn tile to save.
+        tile: PatternTile,
+        /// Chord tolerance, in millimetres, used when the tile is compiled
+        /// into hatch lines.
+        chord_tolerance_mm: f64,
+    },
+    /// Remove a saved pattern from the library. The host decides whether it
+    /// may be removed; see [`HatchHost::delete_blocker`].
+    Delete {
+        /// The pattern to remove, matched by name.
+        name: String,
+    },
+    /// Add patterns read from a `.pat` file, each with its clash choice.
+    Import {
+        /// Each parsed pattern paired with how to resolve a name clash.
+        items: Vec<(ParsedPattern, ImportChoice)>,
+    },
+    /// Write one pattern to an AutoCAD DWG file as a sample hatch.
+    ExportDwg {
+        /// The pattern's name, written into the DWG.
+        name: String,
+        /// The compiled hatch lines to write.
+        def: FillPatternDef,
+        /// The sample region the hatch fills, in millimetres. The editor
+        /// derives it from the tile size, so the kit carries it rather than
+        /// the tile: the host does not need the tile to write the file.
+        boundary: Vec<Coordinate>,
+        /// Where to write the file.
+        path: PathBuf,
+    },
+}
+
+/// The colors the hatch list and editor paint with, already resolved for the
+/// active light or dark palette. The host builds this from its own theme.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HatchTheme {
+    /// Fill behind the editor's panes and canvases.
+    pub surface: Color32,
+    /// Border drawn around the mini ribbon's capsules.
+    pub border: Color32,
+    /// Width of that capsule border, in points.
+    pub border_width: f32,
+    /// Text color of the mini ribbon's rotated group labels.
+    pub label_foreground: Color32,
+    /// Fill behind the mini ribbon's rotated group labels.
+    pub label_background: Color32,
+    /// Color of the armed mini-ribbon button. Color marks state only, so the
+    /// unarmed buttons never use it.
+    pub tool_accent: Color32,
+}
+
+impl HatchTheme {
+    /// The mini ribbon's theme, built from this theme's fields.
+    pub fn mini_ribbon(&self) -> MiniRibbonTheme {
+        MiniRibbonTheme {
+            surface: self.surface,
+            border: self.border,
+            border_width: self.border_width,
+            label_foreground: self.label_foreground,
+            label_background: self.label_background,
+            tool_accent: self.tool_accent,
+        }
+    }
+}
+
+/// How a selected line is highlighted in the editor's canvas: the same
+/// settings an app keeps for its own selection, without any serialization.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SelectionStyle {
+    /// Color of the selected line's own highlight, as linear RGB 0..=1.
+    pub highlight_color: [f32; 3],
+    /// Length of each dash of the highlight, in screen points.
+    pub dash_length_px: f32,
+    /// Gap between dashes of the highlight, in screen points.
+    pub dash_gap_px: f32,
+    /// Color of the glow drawn around the selected line, as linear RGB 0..=1.
+    pub glow_color: [f32; 3],
+    /// Width of the glow, in screen points.
+    pub glow_width_px: f32,
+    /// Number of glow layers; more layers give a softer edge.
+    pub glow_layers: u32,
+}
+
+/// The Arc button's flyout: each row is `(key, label, enabled, note)`, in the
+/// order that matches the arc entry-mode numbers `0..=4`. A host zips this
+/// table against its own mode setting by position, so the order is part of the
+/// contract and must not be reshuffled.
+pub const ARC_MODE_ITEMS: &[(&str, &str, bool, &str)] = &[
+    ("arc.three_point", "3-Point", true, ""),
+    ("arc.start_center_end", "Start, Center, End", true, ""),
+    ("arc.center_start_end", "Center, Start, End", true, ""),
+    ("arc.start_end_angle", "Start, End, Angle", true, ""),
+    ("arc.start_end_radius", "Start, End, Radius", true, ""),
+];
+
+/// What an app must provide to host the hatch list and editor. The four
+/// methods without a default are the minimum; the rest have defaults that
+/// describe a host with no special art, no reference checks and no DWG
+/// export, which is also what a host gets until it opts in.
+pub trait HatchHost {
+    /// The colors to paint with, for the current light or dark palette.
+    fn theme(&self) -> HatchTheme;
+
+    /// The line-pattern library, used to draw each line family's dashes.
+    fn line_patterns(&self) -> &[LinePattern];
+
+    /// The unit the host stores pattern coordinates in. A `.pat` file with no
+    /// declared unit is read in this unit.
+    fn pattern_unit(&self) -> PatternUnit;
+
+    /// The description written into a `.pat` or DWG export, identifying the
+    /// app that made it.
+    fn pat_description(&self) -> &str;
+
+    /// Paints the monochrome glyph for `key` into `rect` in `color`. Returns
+    /// `false` when the host has no art for `key`, and the caller falls back
+    /// to its own letter glyph. The default has no art.
+    fn glyph(
+        &self,
+        _painter: &Painter,
+        _ctx: &Context,
+        _rect: Rect,
+        _key: &str,
+        _color: Color32,
+    ) -> bool {
+        false
+    }
+
+    /// Draws the four drawing-assist toggles and returns which were clicked.
+    /// `states` holds the current on/off state in the order grid snap,
+    /// object snap, ortho, polar; the returned array uses the same order.
+    /// `polar_tip` is the hover text for the polar toggle, which varies by
+    /// tool. The default draws plain selectable labels.
+    fn drawing_assist_caps(&self, ui: &mut Ui, states: [bool; 4], polar_tip: &str) -> [bool; 4] {
+        let caps: [(&str, &str); 4] = [
+            ("GSNAP", "Grid snap: round points to the grid"),
+            (
+                "OSNAP",
+                "Object snap: snap to boundary points and tile edges",
+            ),
+            ("ORTHO", "Ortho: constrain lines to horizontal or vertical"),
+            ("POLAR", polar_tip),
+        ];
+        let mut clicked = [false; 4];
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+            for (i, (label, tip)) in caps.into_iter().enumerate() {
+                clicked[i] = ui
+                    .add(egui::Button::selectable(states[i], label))
+                    .on_hover_text(tip)
+                    .clicked();
+            }
+        });
+        clicked
+    }
+
+    /// The segments that draw one tile element, in tile millimetres. The
+    /// default is the model's own segmentation; a host overrides it only to
+    /// add per-app line-type detail.
+    fn stroke_segments(
+        &self,
+        tile: &PatternTile,
+        index: usize,
+        tolerance: f64,
+    ) -> Vec<(Coordinate, Coordinate)> {
+        tile.stroke_segments(index, tolerance)
+    }
+
+    /// Paints a list thumbnail for `entry` into `rect`. Returns `true` when it
+    /// painted, and `false` to let the list draw its own plain preview. The
+    /// default paints nothing.
+    fn paint_thumbnail(
+        &self,
+        _painter: &Painter,
+        _rect: Rect,
+        _entry: &FillPatternDefData,
+    ) -> bool {
+        false
+    }
+
+    /// Why `name` cannot be deleted right now, or `None` when it can. A host
+    /// returns a message for a pattern that some fill still uses.
+    fn delete_blocker(&self, _name: &str) -> Option<String> {
+        None
+    }
+
+    /// Whether the host can write a DWG for a pattern. The editor offers
+    /// Export to DWG only when this is `true`.
+    fn can_export_dwg(&self) -> bool {
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Coordinate;
+    use crate::model::editor::TileElement;
+
+    /// A host that supplies only the four required methods, so every default
+    /// is the one under test.
+    struct TestHost {
+        theme: HatchTheme,
+    }
+
+    impl HatchHost for TestHost {
+        fn theme(&self) -> HatchTheme {
+            self.theme
+        }
+        fn line_patterns(&self) -> &[LinePattern] {
+            &[]
+        }
+        fn pattern_unit(&self) -> PatternUnit {
+            PatternUnit::Millimeters
+        }
+        fn pat_description(&self) -> &str {
+            "test host"
+        }
+    }
+
+    fn host() -> TestHost {
+        TestHost {
+            theme: HatchTheme {
+                surface: Color32::BLACK,
+                border: Color32::GRAY,
+                border_width: 1.0,
+                label_foreground: Color32::WHITE,
+                label_background: Color32::BLACK,
+                tool_accent: Color32::RED,
+            },
+        }
+    }
+
+    fn entry() -> FillPatternDefData {
+        FillPatternDefData {
+            name: "Test".into(),
+            def: FillPatternDef { lines: Vec::new() },
+            source_tile: None,
+            solid: false,
+        }
+    }
+
+    #[test]
+    fn default_host_methods() {
+        let host = host();
+        let mut tile = PatternTile::new_square(10.0);
+        tile.try_add(TileElement::Line {
+            p0: Coordinate::new(0.0, 0.0),
+            p1: Coordinate::new(10.0, 0.0),
+        })
+        .unwrap();
+
+        // The default segmentation is the tile's own, and a line segments to
+        // something non-empty, so this is not a vacuous comparison.
+        let segments = host.stroke_segments(&tile, 0, 0.01);
+        assert_eq!(segments, tile.stroke_segments(0, 0.01));
+        assert!(!segments.is_empty());
+
+        let ctx = Context::default();
+        let painter = Painter::new(ctx, egui::LayerId::background(), Rect::EVERYTHING);
+        assert!(!host.paint_thumbnail(&painter, Rect::EVERYTHING, &entry()));
+        assert_eq!(host.delete_blocker("Test"), None);
+        assert!(!host.can_export_dwg());
+    }
+
+    #[test]
+    fn theme_maps_to_the_mini_ribbon_fields() {
+        let theme = host().theme();
+        let ribbon = theme.mini_ribbon();
+        assert_eq!(ribbon.surface, theme.surface);
+        assert_eq!(ribbon.border, theme.border);
+        assert_eq!(ribbon.border_width, theme.border_width);
+        assert_eq!(ribbon.label_foreground, theme.label_foreground);
+        assert_eq!(ribbon.label_background, theme.label_background);
+        assert_eq!(ribbon.tool_accent, theme.tool_accent);
+    }
+}
