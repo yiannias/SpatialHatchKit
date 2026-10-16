@@ -94,7 +94,8 @@ mod tests {
 
     #[test]
     fn distance_to_is_bit_exact_with_sqrt_of_squares() {
-        let cases = [((0.1, 0.2), (0.7, 0.9)), ((1e-3, 1e3), (-2.5e-4, 7.0))];
+        let cases: [((f64, f64), (f64, f64)); 2] =
+            [((0.1, 0.2), (0.7, 0.9)), ((1e-3, 1e3), (-2.5e-4, 7.0))];
         for ((ax, ay), (bx, by)) in cases {
             let (dx, dy) = (bx - ax, by - ay);
             let expected = (dx * dx + dy * dy).sqrt();
