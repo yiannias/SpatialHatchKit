@@ -188,6 +188,7 @@ fn candidate_tiles(fams: &[Family]) -> Vec<(f64, f64)> {
 }
 
 /// Clips the infinite line `normal . p = c` to `[0,w] x [0,h]`.
+#[allow(clippy::neg_cmp_op_on_partial_ord)] // NaN-aware: a NaN span must be rejected, so `<=` is not equivalent
 fn clip_line(f: &Family, c: f64, w: f64, h: f64) -> Option<(Coordinate, Coordinate)> {
     let base = (f.normal.0 * c, f.normal.1 * c);
     let (mut lo, mut hi) = (f64::NEG_INFINITY, f64::INFINITY);

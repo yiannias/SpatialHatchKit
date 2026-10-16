@@ -260,6 +260,7 @@ fn line_intersection(
 /// validated the same way the direct case is
 /// (`max_deviation_from_polyline` against the *real* arc, not trusting
 /// `m`'s position just because both legs are "exportable").
+#[allow(clippy::too_many_arguments)]
 fn find_bridge(
     p0: Coordinate,
     p1: Coordinate,
@@ -346,6 +347,7 @@ const MAX_BRIDGE_DEPTH: u32 = 14;
 /// the very first and very last points of the full chord list are always
 /// the caller's true arc endpoints exactly -- the property boundary-
 /// crossing continuity (item 3's snap points) depends on.
+#[allow(clippy::too_many_arguments)]
 fn build_stepped(
     center: Coordinate,
     radius: f64,

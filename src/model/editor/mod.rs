@@ -39,11 +39,6 @@
 //! "Implementation notes (core)" section for the API summary and open
 //! design questions this module leaves for a UI agent and for Chris.
 
-// Moved verbatim from sdb_core, which does not run clippy. These three sites are
-// deliberate (NaN-aware negated comparison; internal helpers with many scalars);
-// rewriting them would be a logic change in a mechanical move.
-#![allow(clippy::too_many_arguments, clippy::neg_cmp_op_on_partial_ord)]
-
 pub mod angle_snap;
 pub mod clip;
 pub mod convert;
