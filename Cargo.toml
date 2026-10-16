@@ -1,0 +1,10 @@
+[package]
+name = "spatial-hatch-kit"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+description = "Hatch pattern model and editor shared by SpatialDrawingBoard and HatchManager. Never depends on any app's crates."
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
