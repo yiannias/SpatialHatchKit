@@ -37,6 +37,11 @@ impl Coordinate {
         let dy = other.y - self.y;
         (dx * dx + dy * dy).sqrt()
     }
+
+    /// Angle from this coordinate to another, in radians.
+    pub fn angle_to(&self, other: &Coordinate) -> f64 {
+        (other.y() - self.y()).atan2(other.x() - self.x())
+    }
 }
 
 impl Add for Coordinate {
