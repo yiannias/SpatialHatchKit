@@ -6,7 +6,7 @@ HatchManager (and a future AutoCAD plug-in).
 ## Kit rules
 
 - MIT licensed. Never copy GPL code in (SDB is GPL); record provenance of borrowed code.
-- Never depend on any app's crates (no `sdb_*`). The dependency arrow points one way: apps -> kit.
+- Never depends on an `sdb_*` crate, an AutoCAD assembly, or a product crate (e.g. HatchManager, Layer Herder); never takes in GPL code.
 - No `glam` dependency; `Coordinate` is plain `f64` fields.
 - `f64` for every coordinate; Rust 2024, MSRV 1.85; no `unsafe`.
 - Public items carry `///` docs; comments say *why*.
