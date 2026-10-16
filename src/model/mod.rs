@@ -1,3 +1,4 @@
+pub mod catalog;
 pub mod coordinate;
 pub mod line_pattern;
 pub mod units;
