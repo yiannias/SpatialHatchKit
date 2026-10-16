@@ -237,6 +237,13 @@ pub trait HatchHost {
     fn can_export_dwg(&self) -> bool {
         false
     }
+
+    /// Called once per frame by the list, after it has decided which pattern
+    /// names it shows. A host that caches per-name work (such as thumbnail
+    /// previews) drops the entries whose names are not in `live_names`, so the
+    /// cache follows the library. The default keeps nothing, so a host with no
+    /// cache has nothing to do.
+    fn end_frame(&self, _live_names: &[&str]) {}
 }
 
 #[cfg(test)]
