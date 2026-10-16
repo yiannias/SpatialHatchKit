@@ -91,7 +91,9 @@ pub struct HatchTheme {
     /// Fill behind the mini ribbon's rotated group labels.
     pub label_background: Color32,
     /// Color of the armed mini-ribbon button. Color marks state only, so the
-    /// unarmed buttons never use it.
+    /// unarmed buttons never use it. The host supplies it: it is the app's
+    /// own tool accent, not part of its chrome palette, so the kit has no
+    /// default for it.
     pub tool_accent: Color32,
 }
 
@@ -303,10 +305,26 @@ mod tests {
         assert!(!segments.is_empty());
 
         let ctx = Context::default();
-        let painter = Painter::new(ctx, egui::LayerId::background(), Rect::EVERYTHING);
+        let painter = Painter::new(ctx.clone(), egui::LayerId::background(), Rect::EVERYTHING);
+        assert!(!host.glyph(&painter, &ctx, Rect::EVERYTHING, "arc", Color32::WHITE));
         assert!(!host.paint_thumbnail(&painter, Rect::EVERYTHING, &entry()));
         assert_eq!(host.delete_blocker("Test"), None);
         assert!(!host.can_export_dwg());
+
+        // The default assist toggles draw inside a real frame. No pointer input
+        // is fed, so no toggle reports a click.
+        let mut clicked = [true; 4];
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                clicked = host.drawing_assist_caps(ui, [false; 4], "Polar tip");
+            });
+        });
+        assert_eq!(clicked, [false; 4]);
+    }
+
+    #[test]
+    fn arc_mode_items_has_one_row_per_entry_mode() {
+        assert_eq!(ARC_MODE_ITEMS.len(), 5);
     }
 
     #[test]
