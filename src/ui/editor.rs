@@ -607,6 +607,17 @@ impl PatternEditorState {
     /// The Apply event for the current draft; marks it in flight.
     pub(super) fn begin_apply(&mut self) -> crate::ui::HatchEvent {
         self.apply_in_flight = true;
+        self.apply_event()
+    }
+
+    /// Like `begin_apply`, but `None` while an earlier Apply is still waiting
+    /// for the host's answer. The answer is what turns a new pattern into an
+    /// existing one; a second request sent before it would still say "new".
+    pub(super) fn try_begin_apply(&mut self) -> Option<crate::ui::HatchEvent> {
+        (!self.apply_in_flight).then(|| self.begin_apply())
+    }
+
+    fn apply_event(&self) -> crate::ui::HatchEvent {
         crate::ui::HatchEvent::Apply {
             session_id: self.session_id,
             editing: self.document_name.clone(),
@@ -1572,10 +1583,7 @@ impl PatternEditorState {
         if !self.resize_invalid_lines.is_empty() {
             ui.colored_label(
                 ui.visuals().error_fg_color,
-                format!(
-                    "{} line(s) need a new direction before export",
-                    self.resize_invalid_lines.len()
-                ),
+                untileable_lines_message(self.resize_invalid_lines.len()),
             );
         }
         if self.pending_pat_export {
@@ -2148,7 +2156,8 @@ impl PatternEditorState {
         self.resize_invalid_lines =
             validate_exportable(&self.tile, self.tile.width, self.tile.height);
         if !self.resize_invalid_lines.is_empty() {
-            self.error = Some("Resize or redraw the lines that no longer tile cleanly".into());
+            self.error =
+                Some("Fix the red lines first: they can't repeat cleanly across the tile".into());
             return None;
         }
         let name = self.name.trim().to_owned();
@@ -2177,7 +2186,8 @@ impl PatternEditorState {
         self.resize_invalid_lines =
             validate_exportable(&self.tile, self.tile.width, self.tile.height);
         if !self.resize_invalid_lines.is_empty() {
-            self.error = Some("Resize or redraw the lines that no longer tile cleanly".into());
+            self.error =
+                Some("Fix the red lines first: they can't repeat cleanly across the tile".into());
             return;
         }
         let name = self.name.trim();
@@ -2361,8 +2371,11 @@ pub fn render_viewport(
         .show(ui, |ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 12.0;
-                if pill_button(ui, !state.is_resizing(), "Apply", APPLY_FILL).clicked() {
-                    events.push(state.begin_apply());
+                let can_apply = !state.is_resizing() && !state.apply_in_flight();
+                if pill_button(ui, can_apply, "Apply", APPLY_FILL).clicked()
+                    && let Some(event) = state.try_begin_apply()
+                {
+                    events.push(event);
                 }
                 if pill_button(ui, true, "Reset", SECONDARY_FILL).clicked() {
                     state.restore_saved();
@@ -2908,6 +2921,23 @@ fn resize_display_rect(
     egui::Rect::from_min_max(egui::pos2(left, top), egui::pos2(right, bottom))
 }
 
+/// The inline warning for lines whose angle cannot repeat across the tile
+/// (`validate_exportable`): a .pat family needs a direction that lands back on
+/// a tile edge after a whole number of repeats.
+fn untileable_lines_message(count: usize) -> String {
+    let (subject, them) = if count == 1 {
+        ("1 red line is at an angle that can't".to_owned(), "it")
+    } else {
+        (
+            format!("{count} red lines are at angles that can't"),
+            "them",
+        )
+    };
+    format!(
+        "{subject} repeat cleanly across the tile, so the pattern can't be exported yet.          Redraw {them} with POLAR on (it snaps to angles that do repeat), or change the tile size."
+    )
+}
+
 fn snap_to_existing_boundary(
     tile: &PatternTile,
     mut point: Coordinate,
@@ -2915,6 +2945,9 @@ fn snap_to_existing_boundary(
 ) -> Coordinate {
     if let Some(snap) = tile.nearest_snap_point(point, tolerance) {
         return snap.point;
+    }
+    if let Some(vertex) = tile.nearest_element_end(point, tolerance) {
+        return vertex;
     }
     if point.x().abs() <= tolerance {
         point = Coordinate::new(0.0, point.y());
@@ -3195,6 +3228,57 @@ mod existing_pattern_tests {
         // Along the edge but away from the grip: just canvas.
         assert_eq!(hit_resize_edge(rect, egui::pos2(100.0, 20.0)), None);
         assert_eq!(hit_resize_edge(rect, egui::pos2(10.0, 0.0)), None);
+    }
+
+    #[test]
+    fn object_snap_reaches_the_interior_end_of_an_existing_line() {
+        // Item 22: only points on the tile border were snap targets, so a new
+        // line could never land exactly on a vertex inside the tile.
+        let mut state = PatternEditorState::default();
+        state.assists = DrawingAssists {
+            angle_snap: false,
+            object_snap: true,
+            ..DrawingAssists::default()
+        };
+        state.set_tool(PatternEditorTool::Line);
+        state
+            .tile
+            .try_add(TileElement::Line {
+                p0: Coordinate::new(0.0, 50.0),
+                p1: Coordinate::new(40.0, 30.0),
+            })
+            .unwrap();
+        let near = Coordinate::new(40.5, 30.4);
+        let snapped = state.assist_point(near);
+        assert!((snapped.x() - 40.0).abs() < 1e-9 && (snapped.y() - 30.0).abs() < 1e-9);
+        // Through the line tool end to end.
+        state.click_tile(Coordinate::new(70.0, 80.0));
+        state.click_tile(near);
+        let TileElement::Line { p1, .. } = state.tile.elements()[1].clone() else {
+            panic!("a line")
+        };
+        assert!((p1.x() - 40.0).abs() < 1e-9 && (p1.y() - 30.0).abs() < 1e-9);
+        // Out of reach: not snapped.
+        let far = Coordinate::new(45.0, 30.0);
+        assert_eq!(state.assist_point(far), far);
+    }
+
+    #[test]
+    fn the_untileable_lines_warning_is_plain_and_counts_lines() {
+        let many = untileable_lines_message(4);
+        assert!(many.starts_with("4 red lines are at angles that can't repeat cleanly"));
+        assert!(many.contains("POLAR"));
+        assert!(!many.contains("new direction"));
+        assert!(untileable_lines_message(1).starts_with("1 red line is at an angle"));
+    }
+
+    #[test]
+    fn apply_pressed_twice_before_the_answer_sends_one_request() {
+        // Item 23: a second Apply before the first answer went out as a
+        // "new pattern" again and the app refused it as a name clash.
+        let mut state = PatternEditorState::default();
+        assert!(state.try_begin_apply().is_some());
+        assert!(state.try_begin_apply().is_none());
     }
 
     #[test]

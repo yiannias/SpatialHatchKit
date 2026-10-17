@@ -578,7 +578,7 @@ fn prompts(
         let _ = target;
         if let Some(choice) = choice {
             match st.guard.choose(choice) {
-                GuardStep::StartApply => events.push(editor.begin_apply()),
+                GuardStep::StartApply => events.extend(editor.try_begin_apply()),
                 GuardStep::Go(go) => events.push(open_event(go)),
                 GuardStep::Idle => {}
             }

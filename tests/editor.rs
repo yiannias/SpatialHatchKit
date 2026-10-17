@@ -42,7 +42,7 @@ fn boundary_point_snap_does_not_break_exportable_line_angle() {
     state
         .tile
         .try_add(TileElement::Line {
-            p0: Coordinate::new(20.0, 21.2),
+            p0: Coordinate::new(20.0, 40.0),
             p1: Coordinate::new(100.0, 21.2),
         })
         .unwrap();

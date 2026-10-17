@@ -128,6 +128,24 @@ impl PatternTile {
             .map(|(bp, _)| bp)
     }
 
+    /// The nearest end of any drawn element (line, arc, spline or sketch
+    /// end; a point itself) within `tolerance_mm` of `near`. Unlike
+    /// `nearest_snap_point` it also finds ends strictly inside the tile, so a
+    /// new line can join an existing vertex.
+    pub fn nearest_element_end(&self, near: Coordinate, tolerance_mm: f64) -> Option<Coordinate> {
+        let ends = self.elements().iter().flat_map(|element| match element {
+            TileElement::Point { at } => vec![*at],
+            other => other
+                .endpoints()
+                .map(|(a, b)| vec![a, b])
+                .unwrap_or_default(),
+        });
+        ends.map(|p| (p, (p.x() - near.x()).hypot(p.y() - near.y())))
+            .filter(|(_, d)| *d <= tolerance_mm)
+            .min_by(|(_, a), (_, b)| a.total_cmp(b))
+            .map(|(p, _)| p)
+    }
+
     /// For a segment that exits the tile at `edge` (one endpoint sits on
     /// that edge), the ghost element as it would appear entering from the
     /// opposite edge of the *same* tile view -- i.e. `element` translated
