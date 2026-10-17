@@ -2934,7 +2934,8 @@ fn untileable_lines_message(count: usize) -> String {
         )
     };
     format!(
-        "{subject} repeat cleanly across the tile, so the pattern can't be exported yet.          Redraw {them} with POLAR on (it snaps to angles that do repeat), or change the tile size."
+        "{subject} repeat cleanly across the tile, so the pattern can't be exported yet. \
+         Redraw {them} with POLAR on (it snaps to angles that do repeat), or change the tile size."
     )
 }
 
