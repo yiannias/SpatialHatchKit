@@ -4,7 +4,8 @@ use crate::model::Coordinate;
 use crate::model::PatternUnit;
 use crate::model::catalog::PatternCatalog;
 use crate::model::editor::{
-    PatternTile, ResizeEdge, TileElement, TileUnitPreference, validate_exportable,
+    ImportNote, PatternTile, ResizeEdge, SolidDashReason, TileElement, TileUnitPreference,
+    tile_from_fill_pattern_def_with_notes, validate_exportable,
 };
 use crate::model::line_pattern::LinePattern;
 use crate::ui::{ARC_MODE_ITEMS, HatchEditorRequest, HatchEvent, HatchHost, SelectionStyle};
@@ -471,14 +472,48 @@ pub struct PatternEditorState {
 /// How an "Edit" request on a pattern without a drawn source was handled.
 #[derive(Clone, Debug, PartialEq)]
 enum CopyNotice {
-    /// The line families were rebuilt exactly as an editable tile.
-    Copied { original: String },
+    /// The line families were rebuilt as an editable tile. `notes` lists any
+    /// dashed family drawn solid instead, which the user must be told about.
+    Copied {
+        original: String,
+        notes: Vec<ImportNote>,
+    },
     /// They could not be (see the reason); the editor starts blank instead.
     Blank { original: String, reason: String },
     /// A solid entry has no geometry at all -- there is nothing to draw and
     /// nothing to edit. Distinct from `Blank`, which means "we tried to rebuild
     /// a tile and failed"; here there was never a tile to rebuild.
     Solid { original: String },
+}
+
+/// Plain-words sentence for the dashed families an import drew solid, or
+/// `None` when every dash was kept. One sentence per reason, with counts.
+fn solid_dash_text(notes: &[ImportNote]) -> Option<String> {
+    let mut sentences = Vec::new();
+    for reason in [SolidDashReason::TooFine, SolidDashReason::NotExact] {
+        let count = notes
+            .iter()
+            .filter(|note| {
+                matches!(
+                    note,
+                    ImportNote::DashesDrawnSolid { reason: r, .. } if *r == reason
+                )
+            })
+            .count();
+        if count == 0 {
+            continue;
+        }
+        let (subject, noun) = if count == 1 {
+            ("family was", "lines")
+        } else {
+            ("families were", "lines")
+        };
+        sentences.push(format!(
+            "{count} dashed line {subject} imported as solid {noun} because {}.",
+            reason.text()
+        ));
+    }
+    (!sentences.is_empty()).then(|| sentences.join(" "))
 }
 
 impl Default for PatternEditorState {
@@ -2263,9 +2298,9 @@ pub fn render_viewport(
                     // end, never a mutation of the original: edit a copy under a
                     // fresh name (document_name stays None, so Apply adds it).
                     state.name = catalog.unique_copy_name(&pattern.name);
-                    state.copy_notice = Some(
-                        match crate::model::editor::tile_from_fill_pattern_def(&pattern.def) {
-                            Ok(tile) => {
+                    state.copy_notice =
+                        Some(match tile_from_fill_pattern_def_with_notes(&pattern.def) {
+                            Ok((tile, notes)) => {
                                 state.continuation_ready_at = tile
                                     .boundary_points()
                                     .iter()
@@ -2274,14 +2309,14 @@ pub fn render_viewport(
                                 state.tile = tile;
                                 CopyNotice::Copied {
                                     original: pattern.name.clone(),
+                                    notes,
                                 }
                             }
                             Err(error) => CopyNotice::Blank {
                                 original: pattern.name.clone(),
                                 reason: error.to_string(),
                             },
-                        },
-                    );
+                        });
                 }
             } else if let Some(missing) = req.editing.as_deref() {
                 state.name = catalog.unique_name("New Pattern");
@@ -2389,7 +2424,10 @@ pub fn render_viewport(
             if let Some(notice) = state.copy_notice.clone() {
                 let new_name = catalog.unique_name("New Pattern");
                 egui::Frame::group(ui.style()).show(ui, |ui| match &notice {
-                    CopyNotice::Copied { original } => {
+                    CopyNotice::Copied { original, notes } => {
+                        if let Some(text) = solid_dash_text(notes) {
+                            ui.label(text);
+                        }
                         // The second sentence is the one that was wrong. Apply
                         // now retargets the layer this editor was opened from, so
                         // there is nothing left to do by hand; and when there is
@@ -3923,5 +3961,35 @@ mod existing_pattern_tests {
         let new = state(&ctx);
         assert_eq!(new.name, "New Pattern");
         assert_eq!(new.tile, PatternTile::new_square(100.0));
+    }
+}
+
+#[cfg(test)]
+mod solid_dash_text_tests {
+    use super::*;
+
+    #[test]
+    fn counts_and_reasons_read_in_plain_words() {
+        assert_eq!(solid_dash_text(&[]), None);
+        let too_fine = ImportNote::DashesDrawnSolid {
+            family_index: 0,
+            reason: SolidDashReason::TooFine,
+        };
+        let not_exact = ImportNote::DashesDrawnSolid {
+            family_index: 1,
+            reason: SolidDashReason::NotExact,
+        };
+        assert_eq!(
+            solid_dash_text(&[too_fine.clone()]).as_deref(),
+            Some(
+                "1 dashed line family was imported as solid lines because their dashes are too fine to edit."
+            )
+        );
+        assert_eq!(
+            solid_dash_text(&[too_fine.clone(), too_fine, not_exact]).as_deref(),
+            Some(
+                "2 dashed line families were imported as solid lines because their dashes are too fine to edit. 1 dashed line family was imported as solid lines because their dashes cannot be represented exactly."
+            )
+        );
     }
 }

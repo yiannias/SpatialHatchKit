@@ -57,7 +57,10 @@ pub use angle_snap::{
     soft_snap_segment_end, validate_exportable,
 };
 pub use convert::{DEFAULT_CHORD_TOLERANCE_MM, to_fill_pattern_def};
-pub use from_def::{CopyTileError, tile_from_fill_pattern_def};
+pub use from_def::{
+    CopyTileError, ImportNote, SolidDashReason, tile_from_fill_pattern_def,
+    tile_from_fill_pattern_def_with_notes,
+};
 pub use pat_export::{family_contains_point, pattern_contains_point, pattern_def_to_pat_text};
 pub use pat_import::{ParsedPattern, PatParse, parse_pat_text};
 pub use resize::{ResizeEdge, TileUnitPreference, resize_edge, snap_length};

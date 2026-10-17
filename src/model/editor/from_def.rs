@@ -582,18 +582,73 @@ fn without_dashes(def: &FillPatternDef) -> FillPatternDef {
 /// imported solid instead of failing: the tile then has the same lines but no
 /// dashes.
 pub fn tile_from_fill_pattern_def(def: &FillPatternDef) -> Result<PatternTile, CopyTileError> {
+    tile_from_fill_pattern_def_with_notes(def).map(|(tile, _)| tile)
+}
+
+/// Like [`tile_from_fill_pattern_def`], and also says what the import changed
+/// that the user should know about. Empty notes mean the tile is exact.
+pub fn tile_from_fill_pattern_def_with_notes(
+    def: &FillPatternDef,
+) -> Result<(PatternTile, Vec<ImportNote>), CopyTileError> {
     let error = match exact_tile(def) {
-        Ok(tile) => return Ok(tile),
+        Ok(tile) => return Ok((tile, Vec::new())),
         Err(error) => error,
     };
-    let has_dashes = def.lines.iter().any(|line| !line.dash_lengths.is_empty());
-    match error {
-        CopyTileError::TooLarge | CopyTileError::NoCommonTile | CopyTileError::NotExact
-            if has_dashes =>
-        {
-            exact_tile(&without_dashes(def)).map_err(|_| error)
+    let dashed: Vec<usize> = def
+        .lines
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| !line.dash_lengths.is_empty())
+        .map(|(index, _)| index)
+        .collect();
+    let reason = match error {
+        CopyTileError::TooLarge => SolidDashReason::TooFine,
+        CopyTileError::NoCommonTile | CopyTileError::NotExact if !dashed.is_empty() => {
+            SolidDashReason::NotExact
         }
-        _ => Err(error),
+        _ => return Err(error),
+    };
+    let tile = exact_tile(&without_dashes(def)).map_err(|_| error)?;
+    let notes = dashed
+        .into_iter()
+        .map(|family_index| ImportNote::DashesDrawnSolid {
+            family_index,
+            reason,
+        })
+        .collect();
+    Ok((tile, notes))
+}
+
+/// Something an import did that the user should be told about.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ImportNote {
+    /// A dashed family was imported as solid lines, without its dashes.
+    DashesDrawnSolid {
+        /// Index of the family in the imported definition's `lines`.
+        family_index: usize,
+        /// Why its dashes could not be kept.
+        reason: SolidDashReason,
+    },
+}
+
+/// Why a dashed family was drawn solid instead of dashed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SolidDashReason {
+    /// The dashes are too fine: an exact tile would hold more than
+    /// [`MAX_DASH_ELEMENTS`] elements.
+    TooFine,
+    /// No rectangular tile repeats the dashes exactly within the search limits.
+    NotExact,
+}
+
+impl SolidDashReason {
+    /// Plain words for the reason, to finish a sentence such as "... because
+    /// their dashes are too fine to edit".
+    pub fn text(self) -> &'static str {
+        match self {
+            Self::TooFine => "their dashes are too fine to edit",
+            Self::NotExact => "their dashes cannot be represented exactly",
+        }
     }
 }
 
@@ -853,9 +908,43 @@ mod tests {
     }
 
     #[test]
+    fn exact_import_reports_no_notes() {
+        let source = pat_def("45, 0.176776695,0, 0,0.25, 0.125,-0.0625");
+        let (_, notes) = tile_from_fill_pattern_def_with_notes(&source).expect("imports");
+        assert!(notes.is_empty());
+    }
+
+    #[test]
+    fn over_budget_dashes_report_a_too_fine_note() {
+        let source = pat_def("45, 0.176776695,0, 0,0.25, 0.0001875,-0.0001875");
+        let (_, notes) = tile_from_fill_pattern_def_with_notes(&source).expect("imports");
+        assert_eq!(
+            notes,
+            vec![ImportNote::DashesDrawnSolid {
+                family_index: 0,
+                reason: SolidDashReason::TooFine,
+            }]
+        );
+    }
+
+    #[test]
+    fn unrepeatable_dashes_report_a_not_exact_note() {
+        // An irrational dash period shares no rectangular repeat with the spacing.
+        let source = pat_def("45, 0.176776695,0, 0,0.25, 0.1414213562,-0.0606");
+        let (_, notes) = tile_from_fill_pattern_def_with_notes(&source).expect("imports");
+        assert_eq!(
+            notes,
+            vec![ImportNote::DashesDrawnSolid {
+                family_index: 0,
+                reason: SolidDashReason::NotExact,
+            }]
+        );
+    }
+
+    #[test]
     fn dashes_over_the_element_budget_fall_back_to_solid_lines() {
-        // Dashes of 1.875 um: an exact tile would hold over 2000 of them.
-        let source = pat_def("45, 0.176776695,0, 0,0.25, 0.001875,-0.001875");
+        // Dashes of 0.1875 um: an exact tile would hold over 2000 of them.
+        let source = pat_def("45, 0.176776695,0, 0,0.25, 0.0001875,-0.0001875");
         let tile = tile_from_fill_pattern_def(&source).expect("falls back, does not fail");
         assert!(tile.elements().len() <= MAX_DASH_ELEMENTS);
         import_round_trip(&without_dashes(&source));
