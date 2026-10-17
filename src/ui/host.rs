@@ -104,6 +104,22 @@ pub struct HatchTheme {
 }
 
 impl HatchTheme {
+    /// The theme read from egui's visuals, for a host with no palette of its
+    /// own. Each field takes the nearest visual: the panel fill for the
+    /// surface, the non-interactive widget's stroke, text and fill for the
+    /// mini ribbon's capsules and labels, and the selection fill for the tool
+    /// accent.
+    pub fn from_visuals(v: &egui::Visuals) -> Self {
+        Self {
+            surface: v.panel_fill,
+            border: v.widgets.noninteractive.bg_stroke.color,
+            border_width: v.widgets.noninteractive.bg_stroke.width,
+            label_foreground: v.widgets.noninteractive.fg_stroke.color,
+            label_background: v.widgets.noninteractive.bg_fill,
+            tool_accent: v.selection.bg_fill,
+        }
+    }
+
     /// The mini ribbon's theme, built from this theme's fields.
     pub fn mini_ribbon(&self) -> MiniRibbonTheme {
         MiniRibbonTheme {
@@ -282,6 +298,13 @@ mod tests {
     use crate::model::Coordinate;
     use crate::model::editor::TileElement;
     use crate::model::fill::FillPatternDef;
+
+    #[test]
+    fn from_visuals_dark_and_light_differ() {
+        let dark = HatchTheme::from_visuals(&egui::Visuals::dark());
+        let light = HatchTheme::from_visuals(&egui::Visuals::light());
+        assert_ne!(dark, light);
+    }
 
     /// A host that supplies only the four required methods, so every default
     /// is the one under test.
