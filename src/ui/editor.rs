@@ -1,0 +1,3902 @@
+//! Pattern Editor's self-contained tile-editing view.
+
+use crate::model::Coordinate;
+use crate::model::PatternUnit;
+use crate::model::catalog::PatternCatalog;
+use crate::model::editor::{
+    PatternTile, ResizeEdge, TileElement, TileUnitPreference, validate_exportable,
+};
+use crate::model::line_pattern::LinePattern;
+use crate::ui::{ARC_MODE_ITEMS, HatchEditorRequest, HatchEvent, HatchHost, SelectionStyle};
+use spatial_ui_kit::mini_ribbon::{
+    MiniFlyoutItem, MiniRibbonGroup, MiniRibbonItem, MiniRibbonStyle,
+};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+const BOUNDARY_DOT_DELAY: Duration = Duration::from_millis(350);
+const SESSION_ID: &str = "sdb_pattern_editor_session";
+const PAT_EXPORT_RESULT_KEY: &str = "sdb_pattern_editor_pat_export_result";
+static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
+
+// Visual tokens from Chris's 2026-10-12 sketch (Lunacy, "Hatch Pattern
+// Editor"): rounded panes (radius 12, a 3C3C3D outline -- egui dark's own
+// noninteractive stroke, so the outline color comes from the visuals), a
+// dashed teal line marking the repeating tile, red dots where geometry
+// crosses the tile edge.
+/// Corner radius of the editor's framed panes.
+const PANE_RADIUS: u8 = 12;
+const PANE_STROKE_WIDTH: f32 = 1.5;
+/// Gap between the editor pane's top edge and the floating mini-ribbon row.
+const RIBBON_INSET: f32 = 8.0;
+/// The repeating tile's boundary. A fixed hue rather than a theme color: it
+/// marks a state of the drawing (where the repeat is), not chrome.
+const TILE_BOUNDARY_COLOR: egui::Color32 = egui::Color32::from_rgb(0x23, 0x6E, 0x82);
+/// Larger dashes for the editable tile's own border.
+const TILE_BORDER_DASH: (f32, f32) = (12.0, 7.0);
+/// Boundary Hints: where geometry crosses the tile edge (and so must
+/// continue on the opposite edge for a seamless repeat).
+const BOUNDARY_DOT_COLOR: egui::Color32 = egui::Color32::from_rgb(0xFF, 0x1E, 0xB6);
+const BOUNDARY_DOT_RADIUS: f32 = 3.0;
+
+/// Stroke width of the tile's geometry on the editor canvas.
+const LINE_WIDTH: f32 = 1.5;
+/// Footer pills: the primary action in the sketch's blue, the others grey.
+pub(crate) const APPLY_FILL: egui::Color32 = egui::Color32::from_rgb(0x55, 0x7E, 0xAF);
+pub(crate) const SECONDARY_FILL: egui::Color32 = egui::Color32::from_rgb(0x82, 0x82, 0x82);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PatternEditorTool {
+    Select,
+    Line,
+    Arc,
+    Circle,
+    Spline,
+    Sketch,
+    /// A fixed-size stipple dot, placed with one click.
+    Point,
+    Move,
+    Copy,
+    Rotate,
+    Mirror,
+    Trim,
+    Extend,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PointerGesture {
+    None,
+    Resize(ResizeEdge),
+}
+
+/// The drawing assists the editor canvas offers, the same four the main
+/// drawing has. They start as whatever was on in the last active drawing space
+/// (`set_drawing_assists`), since that is what the user was comfortable with.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DrawingAssists {
+    pub grid_snap: bool,
+    pub ortho: bool,
+    /// Snap a new line to the angles the tile can repeat across (the editor's
+    /// original always-on rule; the main drawing calls this Polar).
+    pub angle_snap: bool,
+    pub object_snap: bool,
+    /// The main drawing's Arc sequence, so the Arc tool opens the same way.
+    pub arc_entry_mode: u8,
+    /// Half-width, degrees, of the free cone around each snap angle (the main
+    /// drawing's Polar Cone setting).
+    pub angle_cone_deg: f64,
+    /// Object snap's reach in screen pixels (the main drawing's Object-Snap
+    /// Radius setting).
+    pub snap_reach_px: f64,
+}
+
+impl Default for DrawingAssists {
+    fn default() -> Self {
+        Self {
+            grid_snap: false,
+            ortho: false,
+            angle_snap: true,
+            object_snap: true,
+            arc_entry_mode: 2,
+            angle_cone_deg: 4.0,
+            snap_reach_px: 12.0,
+        }
+    }
+}
+
+/// Which handle of a selected element a grip is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GripKind {
+    Start,
+    End,
+    /// The middle: moves a line or sketch whole, bends an arc, resizes a
+    /// circle.
+    Mid,
+    /// One of a spline's four control points.
+    Control(usize),
+    /// A dot's only handle.
+    Only,
+}
+
+/// A grip being dragged: the element as it was, and where the drag began and
+/// is now. Nothing changes in the tile until the drag ends.
+/// The line type called `name` in `lines`, matched without regard to case.
+fn find_line<'a>(lines: &'a [LinePattern], name: &str) -> Option<&'a LinePattern> {
+    lines.iter().find(|p| p.name.eq_ignore_ascii_case(name))
+}
+
+#[derive(Clone, Debug)]
+struct GripDrag {
+    index: usize,
+    kind: GripKind,
+    original: TileElement,
+    from: Coordinate,
+    to: Coordinate,
+}
+
+/// Pixels either side of a grip's centre that still hit it.
+const GRIP_REACH_PX: f32 = 8.0;
+
+/// The handles a selected element shows, with where each sits.
+fn element_grips(element: &TileElement) -> Vec<(GripKind, Coordinate)> {
+    let mid = |a: Coordinate, b: Coordinate| {
+        Coordinate::new((a.x() + b.x()) / 2.0, (a.y() + b.y()) / 2.0)
+    };
+    match element {
+        TileElement::Line { p0, p1 } => vec![
+            (GripKind::Start, *p0),
+            (GripKind::End, *p1),
+            (GripKind::Mid, mid(*p0, *p1)),
+        ],
+        TileElement::Arc {
+            center,
+            radius,
+            start_angle,
+            end_angle,
+        } => {
+            let at = |a: f64| {
+                Coordinate::new(center.x() + radius * a.cos(), center.y() + radius * a.sin())
+            };
+            if end_angle - start_angle >= std::f64::consts::TAU - 1e-9 {
+                // A whole circle: one handle, to change its radius.
+                vec![(GripKind::Mid, at(*start_angle))]
+            } else {
+                vec![
+                    (GripKind::Start, at(*start_angle)),
+                    (GripKind::End, at(*end_angle)),
+                    (GripKind::Mid, at((start_angle + end_angle) / 2.0)),
+                ]
+            }
+        }
+        TileElement::Spline { control } => control
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (GripKind::Control(i), *p))
+            .collect(),
+        TileElement::Sketch { points } => match (points.first(), points.last()) {
+            (Some(first), Some(last)) if points.len() >= 2 => vec![
+                (GripKind::Start, *first),
+                (GripKind::End, *last),
+                (GripKind::Mid, points[points.len() / 2]),
+            ],
+            _ => Vec::new(),
+        },
+        TileElement::Point { at } => vec![(GripKind::Only, *at)],
+    }
+}
+
+/// `element` with grip `kind` dragged from `from` to `to`, or `None` when the
+/// move does not make a valid element.
+fn apply_grip(
+    element: &TileElement,
+    kind: GripKind,
+    from: Coordinate,
+    to: Coordinate,
+) -> Option<TileElement> {
+    let (dx, dy) = (to.x() - from.x(), to.y() - from.y());
+    let shift = |p: Coordinate| Coordinate::new(p.x() + dx, p.y() + dy);
+    Some(match (element, kind) {
+        (TileElement::Line { p1, .. }, GripKind::Start) => TileElement::Line { p0: to, p1: *p1 },
+        (TileElement::Line { p0, .. }, GripKind::End) => TileElement::Line { p0: *p0, p1: to },
+        (TileElement::Line { p0, p1 }, GripKind::Mid) => TileElement::Line {
+            p0: shift(*p0),
+            p1: shift(*p1),
+        },
+        (
+            TileElement::Arc {
+                center,
+                radius,
+                start_angle,
+                end_angle,
+            },
+            kind,
+        ) => {
+            let angle = |q: Coordinate| (q.y() - center.y()).atan2(q.x() - center.x());
+            let at = |a: f64| {
+                Coordinate::new(center.x() + radius * a.cos(), center.y() + radius * a.sin())
+            };
+            let whole = end_angle - start_angle >= std::f64::consts::TAU - 1e-9;
+            let ccw = |from: f64, to: f64| {
+                let mut to = to;
+                while to < from {
+                    to += std::f64::consts::TAU;
+                }
+                to
+            };
+            match kind {
+                GripKind::Mid if whole => {
+                    let r = (to.x() - center.x()).hypot(to.y() - center.y());
+                    if r <= 1e-9 {
+                        return None;
+                    }
+                    TileElement::Arc {
+                        center: *center,
+                        radius: r,
+                        start_angle: *start_angle,
+                        end_angle: *end_angle,
+                    }
+                }
+                GripKind::Start => {
+                    let a = angle(to);
+                    TileElement::Arc {
+                        center: *center,
+                        radius: *radius,
+                        start_angle: a,
+                        end_angle: ccw(a, *end_angle),
+                    }
+                }
+                GripKind::End => TileElement::Arc {
+                    center: *center,
+                    radius: *radius,
+                    start_angle: *start_angle,
+                    end_angle: ccw(*start_angle, angle(to)),
+                },
+                GripKind::Mid => {
+                    // Bend: the arc through its two ends and the dragged point.
+                    let (c, r, a0, a1) = arc_from_clicks(
+                        ArcMode::ThreePoint,
+                        [at(*start_angle), to, at(*end_angle)],
+                    )?;
+                    TileElement::Arc {
+                        center: c,
+                        radius: r,
+                        start_angle: a0,
+                        end_angle: a1,
+                    }
+                }
+                _ => return None,
+            }
+        }
+        (TileElement::Spline { control }, GripKind::Control(i)) if i < 4 => {
+            let mut control = *control;
+            control[i] = to;
+            TileElement::Spline { control }
+        }
+        (TileElement::Sketch { points }, GripKind::Start) => {
+            let mut points = points.clone();
+            *points.first_mut()? = to;
+            TileElement::Sketch { points }
+        }
+        (TileElement::Sketch { points }, GripKind::End) => {
+            let mut points = points.clone();
+            *points.last_mut()? = to;
+            TileElement::Sketch { points }
+        }
+        (TileElement::Sketch { points }, GripKind::Mid) => TileElement::Sketch {
+            points: points.iter().copied().map(shift).collect(),
+        },
+        (TileElement::Point { .. }, GripKind::Only) => TileElement::Point { at: to },
+        _ => return None,
+    })
+}
+
+/// What a mini-ribbon button (or a row of its flyout) asks the editor to do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RibbonAction {
+    Tool(PatternEditorTool),
+    Arc(ArcMode),
+}
+
+/// How the Arc tool takes its three clicks. The main drawing's Arc menu has
+/// five sequences; these three need only clicks (the other two want a typed
+/// angle or radius).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArcMode {
+    ThreePoint,
+    StartCenterEnd,
+    CenterStartEnd,
+}
+
+impl ArcMode {
+    const ALL: [ArcMode; 3] = [
+        ArcMode::ThreePoint,
+        ArcMode::StartCenterEnd,
+        ArcMode::CenterStartEnd,
+    ];
+
+    /// From the main drawing's Arc setting (0 = 3-Point, 1 = Start-Center-End,
+    /// 2 = Center-Start-End; the typed-entry modes fall back to 3-Point).
+    pub fn from_main_setting(value: u8) -> Self {
+        match value {
+            1 => ArcMode::StartCenterEnd,
+            2 => ArcMode::CenterStartEnd,
+            _ => ArcMode::ThreePoint,
+        }
+    }
+
+    fn prompts(self) -> &'static str {
+        match self {
+            ArcMode::ThreePoint => "Arc: choose start, a point on the arc, then end.",
+            ArcMode::StartCenterEnd => "Arc: choose start, center, then end.",
+            ArcMode::CenterStartEnd => "Arc: choose center, start, then end.",
+        }
+    }
+}
+
+/// Resolves three arc clicks into `(center, radius, start_angle, end_angle)`
+/// with the arc running counter-clockwise from start to end, which is how the
+/// tile stores it. `None` when the clicks do not make an arc.
+fn arc_from_clicks(mode: ArcMode, p: [Coordinate; 3]) -> Option<(Coordinate, f64, f64, f64)> {
+    let tau = std::f64::consts::TAU;
+    let angle = |c: Coordinate, q: Coordinate| (q.y() - c.y()).atan2(q.x() - c.x());
+    let (center, start, end, ccw) = match mode {
+        ArcMode::CenterStartEnd => (p[0], p[1], p[2], true),
+        ArcMode::StartCenterEnd => (p[1], p[0], p[2], true),
+        ArcMode::ThreePoint => {
+            let [a, b, c] = p;
+            let d =
+                2.0 * (a.x() * (b.y() - c.y()) + b.x() * (c.y() - a.y()) + c.x() * (a.y() - b.y()));
+            if d.abs() < 1e-12 {
+                return None;
+            }
+            let (aa, bb, cc) = (
+                a.x() * a.x() + a.y() * a.y(),
+                b.x() * b.x() + b.y() * b.y(),
+                c.x() * c.x() + c.y() * c.y(),
+            );
+            let center = Coordinate::new(
+                (aa * (b.y() - c.y()) + bb * (c.y() - a.y()) + cc * (a.y() - b.y())) / d,
+                (aa * (c.x() - b.x()) + bb * (a.x() - c.x()) + cc * (b.x() - a.x())) / d,
+            );
+            let sweep_end = (angle(center, c) - angle(center, a)).rem_euclid(tau);
+            let sweep_through = (angle(center, b) - angle(center, a)).rem_euclid(tau);
+            (center, a, c, sweep_through <= sweep_end)
+        }
+    };
+    let radius = (start.x() - center.x()).hypot(start.y() - center.y());
+    if radius <= 1e-9 {
+        return None;
+    }
+    // A clockwise arc is the same arc stored counter-clockwise from its end.
+    let (from, to) = if ccw { (start, end) } else { (end, start) };
+    let start_angle = angle(center, from);
+    let mut end_angle = angle(center, to);
+    while end_angle < start_angle {
+        end_angle += tau;
+    }
+    ((end_angle - start_angle).abs() > 1e-9).then_some((center, radius, start_angle, end_angle))
+}
+
+/// Seeds the editor's assists from the main drawing's. The app calls this every
+/// frame; the editor reads it once, when it opens.
+pub fn set_drawing_assists(ctx: &egui::Context, assists: DrawingAssists) {
+    ctx.data_mut(|data| data.insert_temp(egui::Id::new("pattern_editor_drawing_assists"), assists));
+}
+
+fn seeded_drawing_assists(ctx: &egui::Context) -> DrawingAssists {
+    ctx.data(|data| data.get_temp(egui::Id::new("pattern_editor_drawing_assists")))
+        .unwrap_or_default()
+}
+
+/// Ephemeral editor state. The committed tile stays separate from a live
+/// resize so the repeated preview can remain frozen until the drag ends.
+#[derive(Clone, Debug)]
+pub struct PatternEditorState {
+    session_id: u64,
+    saved: Option<(String, PatternTile, f64)>,
+    document_name: Option<String>,
+    selected: Option<usize>,
+    pub assists: DrawingAssists,
+    grip_drag: Option<GripDrag>,
+    pub arc_mode: ArcMode,
+    /// Millimetres per screen pixel on the editor canvas, kept current by
+    /// `tile_canvas` so snap reach is a fixed number of pixels, not of mm.
+    mm_per_px: f64,
+    creation_style: LinePattern,
+    pub name: String,
+    pub tile: PatternTile,
+    pub tool: PatternEditorTool,
+    pub boundary_hints: bool,
+    pub tile_zoom: f32,
+    pub tile_pan: egui::Vec2,
+    pub preview_zoom: f32,
+    pub preview_pan: egui::Vec2,
+    pub chord_tolerance_mm: f64,
+    pending_pat_export: bool,
+    suppress_lossy_export_warning: bool,
+    export_in_progress: bool,
+    /// Which format the running or last export wrote ("PAT" or "SVG"), for
+    /// the status line.
+    export_kind: &'static str,
+    export_message: Option<Result<String, String>>,
+    /// Events the editor raised during this frame, handed to the app when the
+    /// frame's render returns.
+    pending_events: Vec<HatchEvent>,
+    /// An Apply was sent and the app has not answered yet. The pattern list's
+    /// unapplied-changes prompt waits on this before it switches patterns.
+    apply_in_flight: bool,
+    pending_points: Vec<Coordinate>,
+    gesture: PointerGesture,
+    resize_origin: Option<PatternTile>,
+    preview_snapshot: Option<PatternTile>,
+    continuation_ready_at: Vec<Option<Instant>>,
+    pending_crossing_since: Option<Instant>,
+    resize_invalid_lines: Vec<usize>,
+    hover_point: Option<Coordinate>,
+    error: Option<String>,
+    /// An informational note about something that succeeded but did not do
+    /// everything -- currently: the copy was saved but its layer could not be
+    /// retargeted, because that style is no longer being edited.
+    ///
+    /// Kept apart from `error` because the Apply *did* succeed. Reporting a
+    /// success as a failure would send the user hunting for a problem that is
+    /// not there, and would hide the advice they actually need.
+    note: Option<String>,
+    /// Why this session is not editing the named pattern in place; the editor
+    /// shows it until the first successful Apply.
+    copy_notice: Option<CopyNotice>,
+    /// Points at the top of the tile canvas kept clear for the floating
+    /// mini-ribbon: the tile is fitted below it so the ribbon never covers
+    /// the tile, while the canvas (and its faint repeats) still runs
+    /// underneath the ribbon to the pane's top edge, as in the sketch.
+    tile_fit_top_inset: f32,
+}
+
+/// How an "Edit" request on a pattern without a drawn source was handled.
+#[derive(Clone, Debug, PartialEq)]
+enum CopyNotice {
+    /// The line families were rebuilt exactly as an editable tile.
+    Copied { original: String },
+    /// They could not be (see the reason); the editor starts blank instead.
+    Blank { original: String, reason: String },
+    /// A solid entry has no geometry at all -- there is nothing to draw and
+    /// nothing to edit. Distinct from `Blank`, which means "we tried to rebuild
+    /// a tile and failed"; here there was never a tile to rebuild.
+    Solid { original: String },
+}
+
+impl Default for PatternEditorState {
+    fn default() -> Self {
+        Self::new_square("New Pattern", 100.0)
+    }
+}
+
+impl PatternEditorState {
+    pub fn new_square(name: impl Into<String>, size_mm: f64) -> Self {
+        Self {
+            session_id: NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed),
+            saved: None,
+            document_name: None,
+            selected: None,
+            assists: DrawingAssists::default(),
+            grip_drag: None,
+            arc_mode: ArcMode::CenterStartEnd,
+            mm_per_px: size_mm / 680.0,
+            creation_style: LinePattern::continuous(),
+            name: name.into(),
+            tile: PatternTile::new_square(size_mm),
+            tool: PatternEditorTool::Select,
+            boundary_hints: true,
+            tile_zoom: 1.0,
+            tile_pan: egui::Vec2::ZERO,
+            preview_zoom: 1.0,
+            preview_pan: egui::Vec2::ZERO,
+            chord_tolerance_mm: crate::model::editor::DEFAULT_CHORD_TOLERANCE_MM,
+            pending_pat_export: false,
+            suppress_lossy_export_warning: false,
+            export_in_progress: false,
+            export_kind: "PAT",
+            export_message: None,
+            pending_events: Vec::new(),
+            apply_in_flight: false,
+            pending_points: Vec::new(),
+            gesture: PointerGesture::None,
+            resize_origin: None,
+            preview_snapshot: None,
+            continuation_ready_at: Vec::new(),
+            pending_crossing_since: None,
+            resize_invalid_lines: Vec::new(),
+            hover_point: None,
+            error: None,
+            note: None,
+            copy_notice: None,
+            tile_fit_top_inset: 0.0,
+        }
+    }
+
+    /// Replaces the draft with an empty square tile and a fresh name.
+    fn reset_to_blank(&mut self, name: String) {
+        self.name = name;
+        self.tile = PatternTile::new_square(100.0);
+        self.cancel_pending_element();
+        self.gesture = PointerGesture::None;
+        self.resize_origin = None;
+        self.preview_snapshot = None;
+        self.resize_invalid_lines.clear();
+        self.pending_crossing_since = None;
+        self.continuation_ready_at.clear();
+        self.selected = None;
+        self.error = None;
+    }
+
+    /// Whether the draft differs from what was last applied (or loaded). The
+    /// pattern list asks before it throws such a draft away.
+    pub fn is_dirty(&self) -> bool {
+        self.saved.as_ref().is_none_or(|(name, tile, tolerance)| {
+            *name != self.name || *tile != self.tile || *tolerance != self.chord_tolerance_mm
+        })
+    }
+
+    pub(super) fn apply_in_flight(&self) -> bool {
+        self.apply_in_flight
+    }
+
+    pub(super) fn has_error(&self) -> bool {
+        self.error.is_some()
+    }
+
+    /// The name the draft is known by, for prompts.
+    pub(super) fn draft_name(&self) -> &str {
+        &self.name
+    }
+
+    /// The Apply event for the current draft; marks it in flight.
+    pub(super) fn begin_apply(&mut self) -> crate::ui::HatchEvent {
+        self.apply_in_flight = true;
+        crate::ui::HatchEvent::Apply {
+            session_id: self.session_id,
+            editing: self.document_name.clone(),
+            name: self.name.clone(),
+            tile: self.tile.clone(),
+            chord_tolerance_mm: self.chord_tolerance_mm,
+        }
+    }
+
+    pub fn is_resizing(&self) -> bool {
+        matches!(self.gesture, PointerGesture::Resize(_))
+    }
+
+    fn mark_saved(&mut self) {
+        self.saved = Some((
+            self.name.clone(),
+            self.tile.clone(),
+            self.chord_tolerance_mm,
+        ));
+    }
+
+    fn restore_saved(&mut self) {
+        if let Some((name, tile, tolerance)) = self.saved.clone() {
+            self.name = name;
+            self.tile = tile;
+            self.chord_tolerance_mm = tolerance;
+            self.cancel_pending_element();
+            self.gesture = PointerGesture::None;
+            self.resize_origin = None;
+            self.preview_snapshot = None;
+            self.resize_invalid_lines.clear();
+            self.pending_crossing_since = None;
+            self.error = None;
+            self.selected = None;
+            self.continuation_ready_at = self
+                .tile
+                .boundary_points()
+                .iter()
+                .map(|point| point.is_continuation.then(Instant::now))
+                .collect();
+        }
+    }
+
+    pub fn preview_tile(&self) -> &PatternTile {
+        self.preview_snapshot.as_ref().unwrap_or(&self.tile)
+    }
+
+    pub fn invalid_line_indices(&self) -> &[usize] {
+        &self.resize_invalid_lines
+    }
+
+    pub fn cancel_pending_element(&mut self) {
+        self.pending_points.clear();
+    }
+
+    /// The four assist toggles, bottom-right of the canvas, laid out like the
+    /// main drawing's status buttons.
+    fn assist_toolbar(&mut self, ctx: &egui::Context, host: &dyn HatchHost, canvas: egui::Rect) {
+        let pos = egui::pos2(canvas.right() - 224.0, canvas.bottom() - 38.0);
+        egui::Area::new(egui::Id::new("pattern_editor_assists"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(pos)
+            .show(ctx, |ui| {
+                let a = &mut self.assists;
+                let clicked = host.drawing_assist_caps(
+                    ui,
+                    [a.grid_snap, a.object_snap, a.ortho, a.angle_snap],
+                    "Polar: snap lines to angles the tile can repeat across",
+                );
+                a.grid_snap ^= clicked[0];
+                a.object_snap ^= clicked[1];
+                a.ortho ^= clicked[2];
+                a.angle_snap ^= clicked[3];
+            });
+    }
+
+    /// How far object snap reaches, in tile millimetres: a fixed few pixels,
+    /// so a tiny tile (the default diagonal is ~4 mm across) is no stickier
+    /// than a big one. A reach set in mm made a quarter of the tile a snap
+    /// zone and the pencil jumped between points.
+    fn snap_reach_mm(&self) -> f64 {
+        self.assists.snap_reach_px * self.mm_per_px
+    }
+
+    /// Grid spacing for grid snap: a twentieth of the tile, so it scales with
+    /// whatever size the tile is.
+    fn grid_spacing(&self) -> f64 {
+        (self.tile.width.max(self.tile.height) / 20.0).max(1e-6)
+    }
+
+    /// A pointer position after the assists that apply to any tool: grid snap,
+    /// then object snap.
+    /// `point` on the grid, by the main drawing's grid-snap function.
+    fn snap_to_grid(&self, point: Coordinate) -> Coordinate {
+        let spacing = self.grid_spacing();
+        spatial_geometry::snap::snap_to_grid(&point, spacing, 0.0, [0.0, 0.0])
+    }
+
+    /// Whether the armed tool draws new geometry, which may start or end
+    /// anywhere on the canvas, outside the tile too.
+    fn draws_anywhere(&self) -> bool {
+        matches!(
+            self.tool,
+            PatternEditorTool::Line
+                | PatternEditorTool::Arc
+                | PatternEditorTool::Circle
+                | PatternEditorTool::Spline
+                | PatternEditorTool::Sketch
+                | PatternEditorTool::Point
+        )
+    }
+
+    fn assist_point(&self, point: Coordinate) -> Coordinate {
+        let mut point = point;
+        if self.assists.grid_snap {
+            point = self.snap_to_grid(point);
+        }
+        if self.assists.object_snap {
+            point = snap_to_existing_boundary(&self.tile, point, self.snap_reach_mm());
+        }
+        point
+    }
+
+    /// The far end of a line started at `start`: the assists above plus ortho
+    /// and angle snap, which need an anchor.
+    fn assist_line_end(&self, start: Coordinate, cursor: Coordinate) -> Coordinate {
+        let mut end = cursor;
+        if self.assists.grid_snap {
+            end = self.snap_to_grid(end);
+        }
+        // Ortho and the angle snap are the same functions the main drawing's
+        // Ortho and Polar use (`spatial_geometry::snap`), with the user's cone, so
+        // they behave alike everywhere.
+        if self.assists.ortho {
+            end = spatial_geometry::snap::snap_ortho(end, start);
+        } else if self.assists.angle_snap {
+            end = crate::model::editor::soft_snap_segment_end(
+                &self.tile,
+                start,
+                end,
+                self.assists.angle_cone_deg.to_radians(),
+            );
+        }
+        if self.assists.object_snap {
+            let snapped = snap_to_existing_boundary(&self.tile, end, self.snap_reach_mm());
+            let direction = (snapped.x() - start.x(), snapped.y() - start.y());
+            // Keep the object snap unless it would break the exportable
+            // angle the angle snap just chose.
+            if !self.assists.angle_snap
+                || self.assists.ortho
+                || crate::model::editor::is_exportable_direction(
+                    direction,
+                    self.tile.width,
+                    self.tile.height,
+                )
+            {
+                end = snapped;
+            }
+        }
+        end
+    }
+
+    /// The grip of the selected element under screen position `pos`, if any.
+    fn grip_at(&self, tile_rect: egui::Rect, pos: egui::Pos2) -> Option<GripKind> {
+        if self.tool != PatternEditorTool::Select {
+            return None;
+        }
+        let element = self.tile.elements().get(self.selected?)?;
+        element_grips(element).into_iter().find_map(|(kind, at)| {
+            let screen = model_to_screen(tile_rect, self.tile.width, self.tile.height, at);
+            ((pos.x - screen.x).abs() <= GRIP_REACH_PX && (pos.y - screen.y).abs() <= GRIP_REACH_PX)
+                .then_some(kind)
+        })
+    }
+
+    /// Ends a grip drag: the moved element replaces the original, clipped to
+    /// the tile like anything newly drawn, keeping the original's line type.
+    fn finish_grip_drag(&mut self) {
+        let Some(drag) = self.grip_drag.take() else {
+            return;
+        };
+        let Some(moved) = apply_grip(&drag.original, drag.kind, drag.from, drag.to) else {
+            return;
+        };
+        if moved == drag.original {
+            return;
+        }
+        let pieces =
+            crate::model::editor::clip::clip_to_tile(&moved, self.tile.width, self.tile.height);
+        if pieces.is_empty() {
+            self.error = Some("None of that is inside the tile".into());
+            return;
+        }
+        let style = self.tile.style(drag.index);
+        self.tile.remove(drag.index);
+        let first_new = self.tile.elements().len();
+        for piece in pieces {
+            self.add_one(piece);
+        }
+        for index in first_new..self.tile.elements().len() {
+            self.tile.set_style(index, style.clone());
+        }
+        self.continuation_ready_at = self
+            .tile
+            .boundary_points()
+            .iter()
+            .map(|point| point.is_continuation.then(Instant::now))
+            .collect();
+    }
+
+    /// Deletes the selected element (Delete / Backspace).
+    pub fn delete_selected(&mut self) {
+        let Some(index) = self.selected.take() else {
+            return;
+        };
+        if self.tile.remove(index).is_some() {
+            self.error = None;
+            self.continuation_ready_at = self
+                .tile
+                .boundary_points()
+                .iter()
+                .map(|point| point.is_continuation.then(Instant::now))
+                .collect();
+        }
+    }
+
+    pub fn set_tool(&mut self, tool: PatternEditorTool) {
+        self.cancel_pending_element();
+        self.tool = tool;
+    }
+
+    /// Commits a line using the core exportable-angle snapping rule.
+    pub fn click_tile(&mut self, point: Coordinate) {
+        self.error = None;
+        if self.tool == PatternEditorTool::Select {
+            self.selected = self
+                .tile
+                .elements()
+                .iter()
+                .enumerate()
+                .filter_map(|(index, element)| {
+                    let points = element.stroke_points(0.05);
+                    // A lone point has no segments to measure against.
+                    let lone = match points.as_slice() {
+                        [only] => only.distance_to(&point),
+                        _ => f64::INFINITY,
+                    };
+                    let distance = points
+                        .windows(2)
+                        .map(|pair| {
+                            let dx = pair[1].x() - pair[0].x();
+                            let dy = pair[1].y() - pair[0].y();
+                            let t = (((point.x() - pair[0].x()) * dx
+                                + (point.y() - pair[0].y()) * dy)
+                                / (dx * dx + dy * dy).max(1e-18))
+                            .clamp(0.0, 1.0);
+                            (point.x() - pair[0].x() - t * dx)
+                                .hypot(point.y() - pair[0].y() - t * dy)
+                        })
+                        .fold(lone, f64::min);
+                    (distance <= self.tile.width.max(self.tile.height) * 0.03)
+                        .then_some((index, distance))
+                })
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+                .map(|(index, _)| index);
+            return;
+        }
+        let point = self.assist_point(point);
+        match self.tool {
+            PatternEditorTool::Move
+            | PatternEditorTool::Copy
+            | PatternEditorTool::Rotate
+            | PatternEditorTool::Mirror => {
+                use crate::model::editor::modify::{self, Modification};
+                let Some(selected) = self.selected else {
+                    self.error = Some("Select geometry before modifying it".into());
+                    return;
+                };
+                self.pending_points.push(point);
+                let required = if self.tool == PatternEditorTool::Rotate {
+                    3
+                } else {
+                    2
+                };
+                if self.pending_points.len() == required {
+                    let first = self.pending_points[0];
+                    let second = self.pending_points[1];
+                    let operation = match self.tool {
+                        PatternEditorTool::Move | PatternEditorTool::Copy => Modification::Move {
+                            delta: Coordinate::new(second.x() - first.x(), second.y() - first.y()),
+                        },
+                        PatternEditorTool::Mirror => Modification::Mirror { first, second },
+                        PatternEditorTool::Rotate => {
+                            let target = self.pending_points[2];
+                            if first.distance_to(&second) < 1e-9
+                                || first.distance_to(&target) < 1e-9
+                            {
+                                self.error =
+                                    Some("Choose rotation points away from the center".into());
+                                self.pending_points.clear();
+                                return;
+                            }
+                            Modification::Rotate {
+                                center: first,
+                                angle: (target.y() - first.y()).atan2(target.x() - first.x())
+                                    - (second.y() - first.y()).atan2(second.x() - first.x()),
+                            }
+                        }
+                        _ => unreachable!(),
+                    };
+                    match modify::apply(
+                        &self.tile,
+                        selected,
+                        operation,
+                        self.tool == PatternEditorTool::Copy,
+                    ) {
+                        Ok(tile) => {
+                            self.tile = tile;
+                            self.continuation_ready_at = self
+                                .tile
+                                .boundary_points()
+                                .iter()
+                                .map(|point| point.is_continuation.then(Instant::now))
+                                .collect();
+                        }
+                        Err(error) => self.error = Some(error),
+                    }
+                    self.pending_points.clear();
+                }
+            }
+            PatternEditorTool::Circle => {
+                if let Some(center) = self.pending_points.first().copied() {
+                    let radius = (point.x() - center.x()).hypot(point.y() - center.y());
+                    if radius > 1e-9 {
+                        self.add_element(TileElement::Arc {
+                            center,
+                            radius,
+                            start_angle: 0.0,
+                            end_angle: std::f64::consts::TAU,
+                        });
+                    }
+                    self.pending_points.clear();
+                } else {
+                    self.pending_points.push(point);
+                }
+            }
+            PatternEditorTool::Spline => {
+                self.pending_points.push(point);
+                if self.pending_points.len() == 4 {
+                    let control = self.pending_points.as_slice().try_into().unwrap();
+                    self.add_element(TileElement::Spline { control });
+                    self.pending_points.clear();
+                }
+            }
+            PatternEditorTool::Sketch => {}
+            PatternEditorTool::Point => self.add_element(TileElement::Point { at: point }),
+            PatternEditorTool::Trim | PatternEditorTool::Extend => {
+                let Some(selected) = self.selected else {
+                    self.error = Some("Select geometry first".into());
+                    return;
+                };
+                self.pending_points.push(point);
+                if self.pending_points.len() == 2 {
+                    match crate::model::editor::trim_extend::apply(
+                        &self.tile,
+                        selected,
+                        self.pending_points[0],
+                        self.pending_points[1],
+                        self.tool == PatternEditorTool::Extend,
+                    ) {
+                        Ok(tile) => {
+                            self.tile = tile;
+                            self.continuation_ready_at = self
+                                .tile
+                                .boundary_points()
+                                .iter()
+                                .map(|p| p.is_continuation.then(Instant::now))
+                                .collect();
+                        }
+                        Err(error) => self.error = Some(error),
+                    }
+                    self.pending_points.clear();
+                }
+            }
+            PatternEditorTool::Select => {}
+            PatternEditorTool::Line => {
+                if let Some(start) = self.pending_points.first().copied() {
+                    let end = self.assist_line_end(start, point);
+                    if (end.x() - start.x()).hypot(end.y() - start.y())
+                        <= crate::model::editor::BOUNDARY_EPSILON_MM
+                    {
+                        self.error = Some("Line endpoints must be different".into());
+                    } else {
+                        self.add_element(TileElement::Line { p0: start, p1: end });
+                    }
+                    self.pending_points.clear();
+                } else {
+                    self.pending_points.push(point);
+                }
+            }
+            PatternEditorTool::Arc => {
+                self.pending_points.push(point);
+                if self.pending_points.len() == 3 {
+                    let clicks = [
+                        self.pending_points[0],
+                        self.pending_points[1],
+                        self.pending_points[2],
+                    ];
+                    match arc_from_clicks(self.arc_mode, clicks) {
+                        Some((center, radius, start_angle, end_angle)) => {
+                            self.add_element(TileElement::Arc {
+                                center,
+                                radius,
+                                start_angle,
+                                end_angle,
+                            });
+                        }
+                        None => {
+                            self.error = Some("Those three points do not make an arc".into());
+                        }
+                    }
+                    self.pending_points.clear();
+                }
+            }
+        }
+    }
+
+    /// Commits a freshly drawn element: only the part inside the tile is
+    /// kept (see `crate::model::editor::clip`), ending exactly on the
+    /// boundary where it crossed it.
+    fn add_element(&mut self, element: TileElement) {
+        let pieces =
+            crate::model::editor::clip::clip_to_tile(&element, self.tile.width, self.tile.height);
+        if pieces.is_empty() {
+            self.error = Some("None of that is inside the tile".into());
+            return;
+        }
+        for piece in pieces {
+            self.add_one(piece);
+        }
+    }
+
+    fn add_one(&mut self, element: TileElement) {
+        let old_point_count = self.tile.boundary_points().len();
+        if self.tile.try_add(element).is_err() {
+            self.error = Some("The geometry must stay inside the tile boundary".into());
+        } else {
+            self.selected = Some(self.tile.elements().len() - 1);
+            self.tile
+                .set_style(self.tile.elements().len() - 1, self.creation_style.clone());
+            let points = self.tile.boundary_points();
+            self.continuation_ready_at.truncate(old_point_count);
+            let ready = Instant::now() + BOUNDARY_DOT_DELAY;
+            self.continuation_ready_at.extend(
+                points
+                    .iter()
+                    .skip(old_point_count)
+                    .map(|point| point.is_continuation.then_some(ready)),
+            );
+        }
+    }
+
+    fn pending_element_preview(&self, point: Coordinate) -> Option<TileElement> {
+        let point = self.assist_point(point);
+        match (self.tool, self.pending_points.as_slice()) {
+            (PatternEditorTool::Point, []) => Some(TileElement::Point { at: point }),
+            (PatternEditorTool::Circle, [center]) => Some(TileElement::Arc {
+                center: *center,
+                radius: (point.x() - center.x()).hypot(point.y() - center.y()),
+                start_angle: 0.0,
+                end_angle: std::f64::consts::TAU,
+            }),
+            (PatternEditorTool::Spline, [start, first, second]) => Some(TileElement::Spline {
+                control: [*start, *first, *second, point],
+            }),
+            // Before the third control is placed, show the curve the clicks so
+            // far would make with the cursor as its end.
+            (PatternEditorTool::Spline, [start, first]) => Some(TileElement::Spline {
+                control: [*start, *first, point, point],
+            }),
+            (PatternEditorTool::Sketch, points) if points.len() >= 2 => Some(TileElement::Sketch {
+                points: points.to_vec(),
+            }),
+            (PatternEditorTool::Line, [start]) => {
+                let end = self.assist_line_end(*start, point);
+                (end != *start).then_some(TileElement::Line {
+                    p0: *start,
+                    p1: end,
+                })
+            }
+            // One click so far: the radius or chord the arc will be built on.
+            (PatternEditorTool::Arc, [first]) => (point != *first).then_some(TileElement::Line {
+                p0: *first,
+                p1: point,
+            }),
+            (PatternEditorTool::Arc, [first, second]) => {
+                arc_from_clicks(self.arc_mode, [*first, *second, point]).map(
+                    |(center, radius, start_angle, end_angle)| TileElement::Arc {
+                        center,
+                        radius,
+                        start_angle,
+                        end_angle,
+                    },
+                )
+            }
+            _ => None,
+        }
+    }
+
+    /// Begins a resize transaction and freezes the repeated preview.
+    pub fn begin_resize(&mut self, edge: ResizeEdge) {
+        if self.gesture != PointerGesture::None {
+            return;
+        }
+        self.resize_origin = Some(self.tile.clone());
+        self.preview_snapshot = Some(self.tile.clone());
+        self.gesture = PointerGesture::Resize(edge);
+    }
+
+    /// Updates from the original tile, avoiding cumulative rounding.
+    pub fn update_resize(&mut self, target_mm: f64, units: TileUnitPreference) {
+        let PointerGesture::Resize(edge) = self.gesture else {
+            return;
+        };
+        if let Some(origin) = &self.resize_origin {
+            match crate::model::editor::resize_edge(origin, edge, target_mm, units) {
+                Ok(tile) => {
+                    self.tile = tile;
+                    self.resize_invalid_lines =
+                        validate_exportable(origin, self.tile.width, self.tile.height);
+                    self.error = None;
+                }
+                Err(_) => self.error = Some("The tile cannot shrink past its geometry".into()),
+            }
+        }
+    }
+
+    pub fn finish_resize(&mut self) {
+        if self.is_resizing() {
+            self.gesture = PointerGesture::None;
+            self.resize_origin = None;
+            self.preview_snapshot = None;
+            let ready_at = Instant::now() + BOUNDARY_DOT_DELAY;
+            self.continuation_ready_at = self
+                .tile
+                .boundary_points()
+                .iter()
+                .map(|point| point.is_continuation.then_some(ready_at))
+                .collect();
+        }
+    }
+
+    /// Line Type dropdown: sets the style of the selected element, or the style
+    /// the next drawn element will get when nothing is selected. Adds the combo
+    /// then its label, for a right-to-left row (the sketch right-aligns it
+    /// under the preview).
+    fn line_type_combo(&mut self, ui: &mut egui::Ui, lines: &[LinePattern]) {
+        {
+            let mut chosen = self
+                .selected
+                .map(|index| self.tile.style(index))
+                .unwrap_or_else(|| self.creation_style.clone());
+            egui::ComboBox::from_id_salt("hatch_line_type")
+                .width(140.0)
+                .selected_text(if chosen.name == "Dot" {
+                    "Dotted"
+                } else {
+                    &chosen.name
+                })
+                .show_ui(ui, |ui| {
+                    for (label, name) in [
+                        ("Continuous", "Continuous"),
+                        ("Hidden", "Hidden"),
+                        ("Dashed", "Dashed"),
+                        ("Dotted", "Dot"),
+                    ] {
+                        if let Some(pattern) = find_line(lines, name) {
+                            if ui
+                                .selectable_label(chosen.name.eq_ignore_ascii_case(name), label)
+                                .clicked()
+                            {
+                                chosen = pattern.clone();
+                            }
+                        }
+                    }
+                    ui.menu_button("Other", |ui| {
+                        for pattern in lines {
+                            if ui
+                                .selectable_label(chosen.name == pattern.name, &pattern.name)
+                                .clicked()
+                            {
+                                chosen = pattern.clone();
+                                ui.close();
+                            }
+                        }
+                    });
+                });
+            ui.label("Line Type");
+            self.creation_style = chosen.clone();
+            if let Some(index) = self.selected {
+                self.tile.set_style(index, chosen);
+            }
+        }
+    }
+
+    /// The mini-ribbon's two capsules, per Chris's 2026-10-12 sketch:
+    /// CREATE (line, arc, circle, spline, sketch, point) and MODIFY (move, copy,
+    /// rotate, mirror, extend, trim). Select, which the sketch has no button
+    /// for, leads MODIFY: every modify tool starts by selecting geometry, so
+    /// that is where a designer reaches for it.
+    fn ribbon_groups(&self) -> Vec<MiniRibbonGroup<RibbonAction>> {
+        use PatternEditorTool as T;
+        let item = |id, glyph, label, tooltip, tool| MiniRibbonItem {
+            id,
+            glyph,
+            label,
+            tooltip,
+            action: RibbonAction::Tool(tool),
+            selected: self.tool == tool,
+            enabled: true,
+            flyout: Vec::new(),
+        };
+        // The Arc button's hold-flyout is the kit's arc table (`ARC_MODE_ITEMS`),
+        // which the main ribbon's flyout also reads, so a label fixed there is
+        // fixed here.
+        let arc_flyout: Vec<MiniFlyoutItem<RibbonAction>> = ARC_MODE_ITEMS
+            .iter()
+            .enumerate()
+            .take(ArcMode::ALL.len())
+            .map(|(index, &(key, label, _, _))| MiniFlyoutItem {
+                key,
+                label,
+                actions: vec![
+                    RibbonAction::Arc(ArcMode::from_main_setting(index as u8)),
+                    RibbonAction::Tool(T::Arc),
+                ],
+            })
+            .collect();
+        vec![
+            MiniRibbonGroup {
+                label: "Create",
+                items: vec![
+                    item("hatch_editor.line", "line", "Line", "", T::Line),
+                    MiniRibbonItem {
+                        flyout: arc_flyout,
+                        ..item(
+                            "hatch_editor.arc",
+                            "arc",
+                            "Arc",
+                            "Hold for more ways to draw an arc",
+                            T::Arc,
+                        )
+                    },
+                    item("hatch_editor.circle", "circle", "Circle", "", T::Circle),
+                    item("hatch_editor.spline", "spline", "Spline", "", T::Spline),
+                    item("hatch_editor.sketch", "sketch", "Sketch", "", T::Sketch),
+                    item("hatch_editor.point", "dot", "Point", "", T::Point),
+                ],
+            },
+            MiniRibbonGroup {
+                label: "Modify",
+                items: vec![
+                    item("hatch_editor.move", "move", "Move", "", T::Move),
+                    item("hatch_editor.copy", "copy", "Copy", "", T::Copy),
+                    item("hatch_editor.rotate", "rotate", "Rotate", "", T::Rotate),
+                    item("hatch_editor.mirror", "mirror", "Mirror", "", T::Mirror),
+                    item("hatch_editor.extend", "extend", "Extend", "", T::Extend),
+                    item("hatch_editor.trim", "trim", "Trim", "", T::Trim),
+                ],
+            },
+        ]
+    }
+
+    /// One-line guidance for the armed tool, shown at the editor pane's foot.
+    fn tool_hint(&self) -> Option<&'static str> {
+        Some(match self.tool {
+            PatternEditorTool::Trim => {
+                "Choose a cutting edge or repeat boundary, then the portion to keep."
+            }
+            PatternEditorTool::Extend => {
+                "Choose a target edge or repeat boundary, then the endpoint to extend."
+            }
+            PatternEditorTool::Move | PatternEditorTool::Copy => {
+                "Select geometry, then choose a base point and destination."
+            }
+            PatternEditorTool::Rotate => {
+                "Select geometry, then choose center, reference point and target direction."
+            }
+            PatternEditorTool::Mirror => {
+                "Select geometry, then choose two points on the mirror axis."
+            }
+            PatternEditorTool::Spline => {
+                "Spline: choose start, first control, second control, then end."
+            }
+            PatternEditorTool::Sketch => "Sketch: drag a stroke inside the tile.",
+            PatternEditorTool::Arc => self.arc_mode.prompts(),
+            PatternEditorTool::Circle => "Circle: choose center, then radius.",
+            PatternEditorTool::Point => "Point: click to place a dot inside the tile.",
+            _ => return None,
+        })
+    }
+
+    /// The Export to... menu in the pattern list's column: the format picker,
+    /// with each format's options beneath it. Exports the pattern as the editor
+    /// shows it (the draft), not the last applied copy, so what you see is what
+    /// the file holds. SVG and DWG are listed greyed until they land.
+    pub(super) fn export_menu(&mut self, ui: &mut egui::Ui, host: &dyn HatchHost) {
+        ui.set_min_width(230.0);
+        ui.label(egui::RichText::new("Export the pattern shown here").weak());
+        let can_pat = self.resize_invalid_lines.is_empty()
+            && !self.export_in_progress
+            && !self.pending_pat_export;
+        if ui
+            .add_enabled(can_pat, egui::Button::new(".pat  AutoCAD hatch pattern"))
+            .clicked()
+        {
+            ui.close();
+            self.start_pat_export(ui.ctx(), host);
+        }
+        let can_svg = !self.export_in_progress && !self.pending_pat_export;
+        if ui
+            .add_enabled(can_svg, egui::Button::new("SVG  scalable vector drawing"))
+            .on_hover_text(
+                "One tile with its repeat boundary, true curves and line types, in millimetres",
+            )
+            .clicked()
+        {
+            ui.close();
+            self.export_svg(ui.ctx());
+        }
+        // Offered only when the host can write a DWG. A host that cannot
+        // leaves the item out rather than greying it.
+        if host.can_export_dwg() {
+            if ui
+                .add_enabled(can_pat, egui::Button::new("DWG  AutoCAD drawing"))
+                .on_hover_text("One AutoCAD hatch over ten tiles each way, using this pattern")
+                .clicked()
+            {
+                ui.close();
+                self.export_dwg();
+            }
+            ui.label(
+                egui::RichText::new(
+                    "DWG: curves become line segments; line types are not carried.",
+                )
+                .weak()
+                .small(),
+            );
+        }
+        ui.separator();
+        // The header names DWG, so it shows only when DWG is offered; the
+        // tolerance below is for .pat and DWG alike and always shows.
+        if host.can_export_dwg() {
+            ui.label(egui::RichText::new(".pat and DWG option").weak());
+        }
+        ui.horizontal(|ui| {
+            ui.label("Curve tolerance (mm)")
+                .on_hover_text("How closely curves are approximated by straight lines in the file");
+            ui.add(egui::DragValue::new(&mut self.chord_tolerance_mm).range(0.001..=10.0));
+        });
+    }
+
+    /// Starts a .pat export, asking first when the file cannot hold the
+    /// pattern exactly.
+    fn start_pat_export(&mut self, ctx: &egui::Context, host: &dyn HatchHost) {
+        let has_loss = self.tile.elements().is_empty()
+            || self.tile.elements().iter().any(|element| {
+                matches!(
+                    element,
+                    TileElement::Arc { .. }
+                        | TileElement::Spline { .. }
+                        | TileElement::Sketch { .. }
+                )
+            })
+            || !validate_exportable(&self.tile, self.tile.width, self.tile.height).is_empty()
+            || (0..self.tile.elements().len()).any(|i| !self.tile.style(i).elements.is_empty());
+        if has_loss && !self.suppress_lossy_export_warning {
+            self.pending_pat_export = true;
+        } else {
+            self.export_pat(ctx, host);
+        }
+    }
+
+    /// Height kept free under the panes for status lines and the lossy-export
+    /// prompt. The pattern list column keeps the same gap, so its bottom edge
+    /// lines up with the bottom of the rounded frame around the panes.
+    pub(super) fn bottom_reserve(&self) -> f32 {
+        let status_lines = [
+            self.error.is_some(),
+            self.note.is_some(),
+            !self.resize_invalid_lines.is_empty(),
+            self.export_in_progress,
+            self.export_message.is_some(),
+        ]
+        .into_iter()
+        .filter(|shown| *shown)
+        .count() as f32;
+        10.0 + status_lines * 22.0 + if self.pending_pat_export { 96.0 } else { 0.0 }
+    }
+
+    /// Draws the header, the tiled preview (left) and the tile editor (right).
+    pub fn show(&mut self, ui: &mut egui::Ui, host: &dyn HatchHost, units: TileUnitPreference) {
+        let weak = ui.visuals().weak_text_color();
+        let pane_stroke = egui::Stroke::new(
+            PANE_STROKE_WIDTH,
+            ui.visuals().widgets.noninteractive.bg_stroke.color,
+        );
+        let surface = host.theme().surface;
+        // The pattern name lives in the list (right-click or F2 to rename).
+        let name_focused = false;
+        if !name_focused && !ui.ctx().egui_wants_keyboard_input() {
+            if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+                // Same ladder as the main drawing: finish the thing in
+                // progress, then clear the selection, then drop back to Select.
+                if !self.pending_points.is_empty() {
+                    self.cancel_pending_element();
+                } else if self.selected.is_some() {
+                    self.selected = None;
+                } else {
+                    self.set_tool(PatternEditorTool::Select);
+                }
+                self.pending_crossing_since = None;
+            }
+            if ui.input(|input| {
+                input.key_pressed(egui::Key::Delete) || input.key_pressed(egui::Key::Backspace)
+            }) {
+                self.delete_selected();
+            }
+        }
+        ui.add_space(4.0);
+
+        // Room under the panes for the status lines; the footer buttons live
+        // in their own bottom panel (`render_viewport`), outside this column.
+        let reserve = self.bottom_reserve();
+        let outer_height = (ui.available_height() - reserve).max(260.0);
+        let caption_height = ui.text_style_height(&egui::TextStyle::Body) + 6.0;
+
+        egui::Frame::new()
+            .stroke(pane_stroke)
+            .corner_radius(PANE_RADIUS)
+            .inner_margin(egui::Margin::same(12))
+            .show(ui, |ui| {
+                let inner_height = outer_height - 24.0;
+                ui.set_min_height(inner_height);
+                let total_width = ui.available_width();
+                let gap = 14.0;
+                let preview_width = ((total_width - gap) * 0.4).floor();
+                let editor_width = total_width - gap - preview_width;
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(preview_width, inner_height),
+                        egui::Layout::top_down(egui::Align::Max),
+                        |ui| {
+                            ui.set_width(preview_width);
+                            pane_caption(ui, "Tiled Pattern Preview", caption_height);
+                            let controls_height = 76.0;
+                            let size = egui::vec2(
+                                preview_width,
+                                (inner_height - caption_height - controls_height)
+                                    .min(preview_width * 0.88)
+                                    .max(140.0),
+                            );
+                            let (rect, response) =
+                                ui.allocate_exact_size(size, egui::Sense::drag());
+                            self.preview_canvas(ui, host, rect, &response);
+                            finish_pane(ui.painter(), rect, surface, pane_stroke);
+                            ui.add_space(10.0);
+                            // Box to the right of its label, as in the sketch.
+                            ui.horizontal(|ui| {
+                                ui.label("Boundary Hints");
+                                ui.checkbox(&mut self.boundary_hints, "");
+                            });
+                            ui.add_space(4.0);
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(preview_width, ui.spacing().interact_size.y),
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    // Outlined rather than filled, as in the sketch.
+                                    let outline =
+                                        egui::Stroke::new(1.0, ui.visuals().weak_text_color());
+                                    let inactive = &mut ui.visuals_mut().widgets.inactive;
+                                    inactive.weak_bg_fill = egui::Color32::TRANSPARENT;
+                                    inactive.bg_stroke = outline;
+                                    self.line_type_combo(ui, host.line_patterns())
+                                },
+                            );
+                        },
+                    );
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(editor_width, inner_height),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.set_width(editor_width);
+                            pane_caption(ui, "Pattern Editor", caption_height);
+                            let size = egui::vec2(
+                                editor_width,
+                                (inner_height - caption_height).max(180.0),
+                            );
+                            let (rect, response) = ui.allocate_exact_size(
+                                size,
+                                egui::Sense::click_and_drag().union(egui::Sense::drag()),
+                            );
+                            let ribbon_style = MiniRibbonStyle::default();
+                            let ribbon_top = egui::vec2(2.0, RIBBON_INSET);
+                            self.tile_fit_top_inset = ribbon_top.y
+                                + ribbon_style.button_height
+                                + 2.0 * spatial_ui_kit::ribbon::GAP;
+                            self.tile_canvas(ui, host, rect, &response, units);
+                            if let Some(hint) = self.tool_hint() {
+                                ui.painter().with_clip_rect(rect.shrink(4.0)).text(
+                                    rect.left_bottom() + egui::vec2(14.0, -10.0),
+                                    egui::Align2::LEFT_BOTTOM,
+                                    hint,
+                                    egui::FontId::proportional(11.0),
+                                    weak,
+                                );
+                            }
+                            finish_pane(ui.painter(), rect, surface, pane_stroke);
+                            // Drawn after the canvas so it sits on top and takes
+                            // the pointer over its own buttons.
+                            let ribbon = spatial_ui_kit::mini_ribbon::show_floating(
+                                ui,
+                                "hatch_editor_mini_ribbon",
+                                rect.min + ribbon_top,
+                                rect.width() - 2.0 * ribbon_top.x,
+                                &self.ribbon_groups(),
+                                &ribbon_style,
+                                &host.theme().mini_ribbon(),
+                                &|painter, ctx, rect, key, color| {
+                                    host.glyph(painter, ctx, rect, key, color)
+                                },
+                            );
+                            for action in ribbon.actions {
+                                match action {
+                                    RibbonAction::Tool(tool) => self.set_tool(tool),
+                                    RibbonAction::Arc(mode) => {
+                                        self.arc_mode = mode;
+                                        self.pending_points.clear();
+                                    }
+                                }
+                            }
+                        },
+                    );
+                });
+            });
+        if let Some(error) = &self.error {
+            ui.colored_label(ui.visuals().error_fg_color, error);
+        }
+        // The note sits directly under the error slot and is styled as a warning
+        // rather than an error: the Apply succeeded and this is the one follow-up
+        // that did not happen. Rendering it in the error colour would make a
+        // successful save look like a failed one.
+        if let Some(note) = &self.note {
+            ui.colored_label(ui.visuals().warn_fg_color, note);
+        }
+        if !self.resize_invalid_lines.is_empty() {
+            ui.colored_label(
+                ui.visuals().error_fg_color,
+                format!(
+                    "{} line(s) need a new direction before export",
+                    self.resize_invalid_lines.len()
+                ),
+            );
+        }
+        if self.pending_pat_export {
+            ui.separator();
+            ui.label("PAT export converts native curves and line styles to line families and may approximate tile repetition.");
+            ui.checkbox(
+                &mut self.suppress_lossy_export_warning,
+                "Don't show this warning again",
+            );
+            ui.horizontal(|ui| {
+                if ui.button("Continue").clicked() {
+                    self.pending_pat_export = false;
+                    self.export_pat(ui.ctx(), host);
+                }
+                if ui.button("Cancel").clicked() {
+                    self.pending_pat_export = false;
+                }
+            });
+        }
+        if self.export_in_progress {
+            ui.weak(format!("Writing {} file…", self.export_kind));
+        }
+        if let Some(message) = &self.export_message {
+            match message {
+                Ok(path) => {
+                    ui.weak(format!("{} exported to {path}", self.export_kind));
+                }
+                Err(error) => {
+                    ui.colored_label(ui.visuals().error_fg_color, error);
+                }
+            }
+        }
+    }
+
+    fn tile_canvas(
+        &mut self,
+        ui: &egui::Ui,
+        host: &dyn HatchHost,
+        rect: egui::Rect,
+        response: &egui::Response,
+        units: TileUnitPreference,
+    ) {
+        let surface = host.theme().surface;
+        let painter = ui.painter().with_clip_rect(rect);
+        painter.rect_filled(rect, PANE_RADIUS, surface);
+        let fit_base = self.resize_origin.as_ref().unwrap_or(&self.tile);
+        // Fit below the floating mini-ribbon (when there is one), so it never
+        // covers the tile; the canvas itself still runs under the ribbon.
+        let mut fit_bounds = rect;
+        fit_bounds.min.y = (rect.min.y + self.tile_fit_top_inset).min(rect.max.y - 40.0);
+        let fit_rect = fitted_tile_rect(
+            fit_bounds,
+            fit_base.width,
+            fit_base.height,
+            self.tile_zoom,
+            self.tile_pan,
+        );
+        self.mm_per_px = fit_base.width / (fit_rect.width() as f64).max(1.0);
+        let tile_rect = self
+            .resize_origin
+            .as_ref()
+            .map(|origin| resize_display_rect(fit_rect, origin, &self.tile, self.gesture))
+            .unwrap_or(fit_rect);
+        // Faint copies of the neighbouring repeats, so lines visibly run on
+        // past the tile edge the way they will in the hatch (as in the sketch).
+        let (w, h) = (tile_rect.width().max(1.0), tile_rect.height().max(1.0));
+        let reach_x = (((tile_rect.left() - rect.left()).max(rect.right() - tile_rect.right())) / w)
+            .ceil()
+            .clamp(1.0, 4.0) as i32;
+        let reach_y = (((tile_rect.top() - rect.top()).max(rect.bottom() - tile_rect.bottom())) / h)
+            .ceil()
+            .clamp(1.0, 4.0) as i32;
+        let faint = geometry_tone(ui, surface, 0.3);
+        for row in -reach_y..=reach_y {
+            for col in -reach_x..=reach_x {
+                if row == 0 && col == 0 {
+                    continue;
+                }
+                let neighbour = tile_rect.translate(egui::vec2(col as f32 * w, row as f32 * h));
+                if !neighbour.intersects(rect) {
+                    continue;
+                }
+                for index in 0..self.tile.elements().len() {
+                    draw_styled_element(host, &painter, neighbour, &self.tile, index, faint);
+                }
+            }
+        }
+        tile_border(&painter, tile_rect, 1.0, true);
+        if let Some(pos) = response.hover_pos().filter(|_| response.hovered()) {
+            match hit_resize_edge(fit_rect, pos) {
+                Some(ResizeEdge::Left | ResizeEdge::Right) => {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal)
+                }
+                Some(ResizeEdge::Top | ResizeEdge::Bottom) => {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical)
+                }
+                None => {}
+            }
+        }
+        for index in 0..self.tile.elements().len() {
+            // The element being dragged by a grip is shown as its preview.
+            if self
+                .grip_drag
+                .as_ref()
+                .is_some_and(|drag| drag.index == index)
+            {
+                continue;
+            }
+            // Color only for state: an invalid line. Selection is the shared
+            // glow/dash effect drawn over the line's own colour.
+            let color = if self.resize_invalid_lines.contains(&index) {
+                ui.visuals().error_fg_color
+            } else {
+                geometry_color(ui, surface)
+            };
+            draw_styled_element(host, &painter, tile_rect, &self.tile, index, color);
+            if self.selected == Some(index) {
+                draw_selected_element(
+                    host,
+                    &painter,
+                    tile_rect,
+                    &self.tile,
+                    index,
+                    &selection_style(ui.ctx()),
+                );
+            }
+        }
+        // Grips of the selected element, or the live preview of one being moved.
+        let sel_style = selection_style(ui.ctx());
+        let grip_colour = rgb_to_color32(sel_style.highlight_color, 1.0);
+        let shown_selection = match &self.grip_drag {
+            Some(drag) => apply_grip(&drag.original, drag.kind, drag.from, drag.to)
+                .or_else(|| Some(drag.original.clone())),
+            None if self.tool == PatternEditorTool::Select => self
+                .selected
+                .and_then(|i| self.tile.elements().get(i).cloned()),
+            None => None,
+        };
+        if let Some(element) = shown_selection {
+            if self.grip_drag.is_some() {
+                draw_element(
+                    &painter.with_clip_rect(rect),
+                    tile_rect,
+                    self.tile.width,
+                    self.tile.height,
+                    &element,
+                    grip_colour.gamma_multiply(0.4),
+                );
+                for piece in crate::model::editor::clip::clip_to_tile(
+                    &element,
+                    self.tile.width,
+                    self.tile.height,
+                ) {
+                    draw_element(
+                        &painter.with_clip_rect(rect),
+                        tile_rect,
+                        self.tile.width,
+                        self.tile.height,
+                        &piece,
+                        grip_colour,
+                    );
+                }
+            }
+            for (_, at) in element_grips(&element) {
+                let centre = model_to_screen(tile_rect, self.tile.width, self.tile.height, at);
+                let square = egui::Rect::from_center_size(centre, egui::vec2(9.0, 9.0));
+                painter.rect_filled(square, 1.0, surface);
+                painter.rect_stroke(
+                    square,
+                    1.0,
+                    egui::Stroke::new(1.5, grip_colour),
+                    egui::StrokeKind::Inside,
+                );
+            }
+        }
+        if let Some(pos) = response.hover_pos().filter(|_| response.hovered()) {
+            if self.grip_at(tile_rect, pos).is_some() || self.grip_drag.is_some() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+            }
+        }
+        if let Some(point) = self.hover_point {
+            if let Some(candidate) = self.pending_element_preview(point) {
+                let old_point_count = self.tile.boundary_points().len();
+                let mut candidate_tile = self.tile.clone();
+                // What would actually be committed: the part inside the tile.
+                let pieces = crate::model::editor::clip::clip_to_tile(
+                    &candidate,
+                    self.tile.width,
+                    self.tile.height,
+                );
+                let mut all_fit = !pieces.is_empty();
+                for piece in pieces {
+                    all_fit &= candidate_tile.try_add(piece).is_ok();
+                }
+                let candidate_points = if all_fit {
+                    candidate_tile
+                        .boundary_points()
+                        .into_iter()
+                        .skip(old_point_count)
+                        .collect::<Vec<_>>()
+                } else {
+                    Vec::new()
+                };
+                if candidate_points.iter().any(|snap| !snap.is_continuation) {
+                    let crossing_since =
+                        *self.pending_crossing_since.get_or_insert_with(Instant::now);
+                    let delayed = crossing_since.elapsed() >= BOUNDARY_DOT_DELAY;
+                    if !delayed {
+                        ui.ctx()
+                            .request_repaint_after(BOUNDARY_DOT_DELAY - crossing_since.elapsed());
+                    }
+                    for snap in candidate_points {
+                        if self.boundary_hints && (!snap.is_continuation || delayed) {
+                            let p = model_to_screen(
+                                tile_rect,
+                                self.tile.width,
+                                self.tile.height,
+                                snap.point,
+                            );
+                            let dot = if snap.is_continuation {
+                                BOUNDARY_DOT_COLOR.gamma_multiply(0.5)
+                            } else {
+                                BOUNDARY_DOT_COLOR
+                            };
+                            glow_dot(&painter, p, BOUNDARY_DOT_RADIUS, dot, 0.5);
+                        }
+                    }
+                } else {
+                    self.pending_crossing_since = None;
+                }
+                // The whole thing faintly, so the user sees what they are
+                // drawing even where it leaves the tile; the part that will be
+                // kept, in full strength.
+                let colour = if candidate_tile.elements().len() > self.tile.elements().len() {
+                    ui.visuals().weak_text_color()
+                } else {
+                    ui.visuals().error_fg_color
+                };
+                draw_element(
+                    &painter.with_clip_rect(rect),
+                    tile_rect,
+                    self.tile.width,
+                    self.tile.height,
+                    &candidate,
+                    colour.gamma_multiply(0.35),
+                );
+                for piece in crate::model::editor::clip::clip_to_tile(
+                    &candidate,
+                    self.tile.width,
+                    self.tile.height,
+                ) {
+                    draw_element(
+                        &painter.with_clip_rect(rect),
+                        tile_rect,
+                        self.tile.width,
+                        self.tile.height,
+                        &piece,
+                        colour,
+                    );
+                }
+            } else {
+                self.pending_crossing_since = None;
+            }
+        } else {
+            self.pending_crossing_since = None;
+        }
+        if self.boundary_hints {
+            let now = Instant::now();
+            for (index, snap) in self.tile.boundary_points().iter().enumerate() {
+                let ready_at = self.continuation_ready_at.get(index).copied().flatten();
+                let visible = !snap.is_continuation || ready_at.is_some_and(|at| now >= at);
+                if !visible {
+                    if let Some(at) = ready_at {
+                        ui.ctx()
+                            .request_repaint_after(at.saturating_duration_since(now));
+                    }
+                }
+                if visible {
+                    let p =
+                        model_to_screen(tile_rect, self.tile.width, self.tile.height, snap.point);
+                    glow_dot(&painter, p, BOUNDARY_DOT_RADIUS, BOUNDARY_DOT_COLOR, 0.5);
+                }
+            }
+        }
+        if self.assists.grid_snap {
+            let step = self.grid_spacing();
+            let dot = geometry_tone(ui, surface, 0.35);
+            let (mut x, mut ix) = (0.0, 0);
+            while x <= self.tile.width + 1e-9 && ix < 200 {
+                let (mut y, mut iy) = (0.0, 0);
+                while y <= self.tile.height + 1e-9 && iy < 200 {
+                    let p = model_to_screen(
+                        tile_rect,
+                        self.tile.width,
+                        self.tile.height,
+                        Coordinate::new(x, y),
+                    );
+                    painter.circle_filled(p, 1.0, dot);
+                    y += step;
+                    iy += 1;
+                }
+                x += step;
+                ix += 1;
+            }
+        }
+        self.assist_toolbar(ui.ctx(), host, rect);
+        for &placed in &self.pending_points {
+            let at = model_to_screen(tile_rect, self.tile.width, self.tile.height, placed);
+            painter.circle_filled(at, 3.0, ui.visuals().weak_text_color());
+        }
+        let hover_pos = response.hover_pos();
+        self.hover_point = if response.hovered() {
+            hover_pos.and_then(|pos| {
+                (rect.contains(pos) && (tile_rect.contains(pos) || self.draws_anywhere()))
+                    .then(|| screen_to_model(tile_rect, self.tile.width, self.tile.height, pos))
+            })
+        } else {
+            None
+        };
+        // Object snap preview: a marker where the cursor will land when snap
+        // moves it (onto a pink boundary dot, a tile edge, ...).
+        if let Some(hover) = self.hover_point.filter(|_| self.assists.object_snap) {
+            let snapped = self.assist_point(hover);
+            if (snapped.x() - hover.x()).hypot(snapped.y() - hover.y()) > 1e-9 {
+                let at = model_to_screen(tile_rect, self.tile.width, self.tile.height, snapped);
+                let marker = egui::Rect::from_center_size(at, egui::vec2(12.0, 12.0));
+                painter.rect_stroke(
+                    marker,
+                    1.0,
+                    egui::Stroke::new(2.0, BOUNDARY_DOT_COLOR),
+                    egui::StrokeKind::Middle,
+                );
+            }
+        }
+        if response.hovered() {
+            let scroll = ui.input(|input| input.smooth_scroll_delta.y);
+            if scroll.abs() > 0.0 {
+                self.tile_zoom = (self.tile_zoom * (1.0 + scroll * 0.001)).clamp(0.25, 8.0);
+            }
+        }
+        if let Some(pos) = response.interact_pointer_pos() {
+            if response.clicked()
+                && rect.contains(pos)
+                && (tile_rect.contains(pos) || self.draws_anywhere())
+                && self.grip_at(tile_rect, pos).is_none()
+            {
+                self.click_tile(screen_to_model(
+                    tile_rect,
+                    self.tile.width,
+                    self.tile.height,
+                    pos,
+                ));
+            }
+            if response.drag_started_by(egui::PointerButton::Primary) && rect.contains(pos) {
+                let pressed = ui
+                    .input(|input| input.pointer.press_origin())
+                    .unwrap_or(pos);
+                if self.tool == PatternEditorTool::Sketch
+                    && (tile_rect.contains(pressed) || rect.contains(pressed))
+                {
+                    self.pending_points = vec![screen_to_model(
+                        tile_rect,
+                        self.tile.width,
+                        self.tile.height,
+                        pressed,
+                    )];
+                } else if let Some(kind) = self.grip_at(tile_rect, pressed) {
+                    if let Some(index) = self.selected {
+                        let at =
+                            screen_to_model(tile_rect, self.tile.width, self.tile.height, pressed);
+                        if let Some(original) = self.tile.elements().get(index).cloned() {
+                            // Start from the grip's own position, not the
+                            // pointer's, so the element does not jump.
+                            let grip_at = element_grips(&original)
+                                .into_iter()
+                                .find(|(k, _)| *k == kind)
+                                .map_or(at, |(_, p)| p);
+                            self.grip_drag = Some(GripDrag {
+                                index,
+                                kind,
+                                original,
+                                from: grip_at,
+                                to: grip_at,
+                            });
+                        }
+                    }
+                } else if let Some(edge) = hit_resize_edge(fit_rect, pressed) {
+                    self.begin_resize(edge);
+                }
+            }
+            if self.grip_drag.is_some() {
+                if response.dragged() {
+                    let model = screen_to_model(tile_rect, self.tile.width, self.tile.height, pos);
+                    let snapped = self.assist_point(model);
+                    if let Some(drag) = self.grip_drag.as_mut() {
+                        drag.to = snapped;
+                    }
+                }
+                if response.drag_stopped() {
+                    self.finish_grip_drag();
+                }
+            }
+            if self.tool == PatternEditorTool::Sketch && !self.is_resizing() {
+                if response.dragged_by(egui::PointerButton::Primary)
+                    && !self.pending_points.is_empty()
+                {
+                    let clamped = pos.clamp(rect.min, rect.max);
+                    let point =
+                        screen_to_model(tile_rect, self.tile.width, self.tile.height, clamped);
+                    if self.pending_points.last().is_none_or(|last| {
+                        (point.x() - last.x()).hypot(point.y() - last.y())
+                            > self.tile.width.max(self.tile.height) * 0.001
+                    }) {
+                        self.pending_points.push(point);
+                    }
+                }
+                if response.drag_stopped_by(egui::PointerButton::Primary)
+                    && self.pending_points.len() >= 2
+                {
+                    let points = std::mem::take(&mut self.pending_points);
+                    self.add_element(TileElement::Sketch { points });
+                }
+            }
+            if response.dragged_by(egui::PointerButton::Middle) {
+                self.tile_pan += response.drag_delta();
+            }
+            if self.is_resizing() && response.dragged() {
+                let Some(origin) = self.resize_origin.as_ref() else {
+                    return;
+                };
+                let origin_rect = fit_rect;
+                let model = screen_to_model(origin_rect, origin.width, origin.height, pos);
+                let target = match self.gesture {
+                    PointerGesture::Resize(ResizeEdge::Left) => origin.width - model.x(),
+                    PointerGesture::Resize(ResizeEdge::Right) => model.x(),
+                    PointerGesture::Resize(ResizeEdge::Top) => model.y(),
+                    PointerGesture::Resize(ResizeEdge::Bottom) => origin.height - model.y(),
+                    _ => return,
+                };
+                self.update_resize(target, units);
+            }
+            if response.drag_stopped() {
+                self.finish_resize();
+            }
+        }
+    }
+
+    fn preview_canvas(
+        &mut self,
+        ui: &egui::Ui,
+        host: &dyn HatchHost,
+        rect: egui::Rect,
+        response: &egui::Response,
+    ) {
+        let surface = host.theme().surface;
+        let painter = ui.painter().with_clip_rect(rect);
+        painter.rect_filled(rect, PANE_RADIUS, surface);
+        let tile = self.preview_tile();
+        let scale = ((rect.width() / 4.0) / tile.width as f32)
+            .min((rect.height() / 4.0) / tile.height as f32)
+            .max(0.01)
+            * self.preview_zoom;
+        let w = tile.width as f32 * scale;
+        let h = tile.height as f32 * scale;
+        let pan = egui::vec2(
+            self.preview_pan.x.rem_euclid(w),
+            self.preview_pan.y.rem_euclid(h),
+        );
+        let origin = rect.center() + pan;
+        let columns = (rect.width() / w).ceil() as i32 + 2;
+        let rows = (rect.height() / h).ceil() as i32 + 2;
+        let cell_at = |col: i32, row: i32| {
+            egui::Rect::from_min_size(
+                origin + egui::vec2(col as f32 * w - w / 2.0, row as f32 * h - h / 2.0),
+                egui::vec2(w, h),
+            )
+        };
+        let color = geometry_tone(ui, surface, 0.6);
+        for row in -rows..=rows {
+            for col in -columns..=columns {
+                let cell = cell_at(col, row);
+                if !cell.intersects(rect) {
+                    continue;
+                }
+                for index in 0..tile.elements().len() {
+                    draw_styled_element(host, &painter, cell, tile, index, color);
+                }
+            }
+        }
+        // One dashed box marks a single repeat; the rest of the field is the
+        // pattern as it will hatch, with no seams drawn into it.
+        tile_border(&painter, cell_at(0, 0), 0.6, false);
+        if response.dragged() {
+            self.preview_pan += response.drag_delta();
+        } else if response.hovered() {
+            let scroll = ui.input(|input| input.smooth_scroll_delta.y);
+            if scroll.abs() > 0.0 {
+                self.preview_zoom = (self.preview_zoom * (1.0 + scroll * 0.001)).clamp(0.25, 8.0);
+            }
+        }
+    }
+
+    /// Writes the tile as an SVG. Unlike `.pat` there is no direction rule and
+    /// no lossy conversion (curves and line types survive), so this needs no
+    /// validation or warning, only a name for the title and file.
+    fn export_svg(&mut self, ctx: &egui::Context) {
+        let name = self.name.trim().to_owned();
+        if name.is_empty() {
+            self.error = Some("Enter a pattern name before exporting".into());
+            return;
+        }
+        let mut file_name = name.replace(['\\', '/', ':', '*', '?', '"', '<', '>', '|'], "_");
+        if !file_name.to_ascii_lowercase().ends_with(".svg") {
+            file_name.push_str(".svg");
+        }
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("SVG drawing", &["svg"])
+            .set_file_name(&file_name)
+            .save_file()
+        else {
+            return;
+        };
+        let tile = self.tile.clone();
+        let result_id = pat_export_result_id(self.session_id);
+        let repaint_ctx = ctx.clone();
+        self.export_in_progress = true;
+        self.export_kind = "SVG";
+        self.export_message = None;
+        // One tile, so the text is built on the thread only to keep the file
+        // write and the build together; there is nothing to partition.
+        std::thread::spawn(move || {
+            let result = std::fs::write(&path, crate::model::editor::tile_to_svg(&tile, &name))
+                .map(|()| path.display().to_string())
+                .map_err(|error| format!("Could not write the SVG file: {error}"));
+            repaint_ctx.data_mut(|data| {
+                data.insert_temp(result_id, result);
+            });
+            repaint_ctx.request_repaint();
+        });
+    }
+
+    /// Asks for a file, then hands the export to the app. The app compiles the
+    /// tile and writes the DWG off the UI thread; the one-line loss note lives
+    /// in the export menu.
+    fn export_dwg(&mut self) {
+        let Some(name) = self.dwg_export_name() else {
+            return;
+        };
+        let mut file_name = name.replace(['\\', '/', ':', '*', '?', '"', '<', '>', '|'], "_");
+        if !file_name.to_ascii_lowercase().ends_with(".dwg") {
+            file_name.push_str(".dwg");
+        }
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("AutoCAD drawing", &["dwg"])
+            .set_file_name(&file_name)
+            .save_file()
+        else {
+            return;
+        };
+        self.export_in_progress = true;
+        self.export_kind = "DWG";
+        self.export_message = None;
+        let event = self.dwg_event(name, path);
+        self.pending_events.push(event);
+    }
+
+    /// The name a DWG export writes under. `None` sets the error the user
+    /// sees when the tile cannot be exported yet.
+    fn dwg_export_name(&mut self) -> Option<String> {
+        self.resize_invalid_lines =
+            validate_exportable(&self.tile, self.tile.width, self.tile.height);
+        if !self.resize_invalid_lines.is_empty() {
+            self.error = Some("Resize or redraw the lines that no longer tile cleanly".into());
+            return None;
+        }
+        let name = self.name.trim().to_owned();
+        if name.is_empty() {
+            self.error = Some("Enter a pattern name before exporting".into());
+            return None;
+        }
+        if self.tile.elements().is_empty() {
+            self.error = Some("Draw something in the tile before exporting".into());
+            return None;
+        }
+        Some(name)
+    }
+
+    /// The event that asks the app to write this tile as a DWG at `path`.
+    fn dwg_event(&self, name: String, path: PathBuf) -> HatchEvent {
+        HatchEvent::ExportDwg {
+            name,
+            tile: self.tile.clone(),
+            chord_tolerance_mm: self.chord_tolerance_mm,
+            path,
+        }
+    }
+
+    fn export_pat(&mut self, ctx: &egui::Context, host: &dyn HatchHost) {
+        self.resize_invalid_lines =
+            validate_exportable(&self.tile, self.tile.width, self.tile.height);
+        if !self.resize_invalid_lines.is_empty() {
+            self.error = Some("Resize or redraw the lines that no longer tile cleanly".into());
+            return;
+        }
+        let name = self.name.trim();
+        if name.is_empty() || name.chars().any(|ch| matches!(ch, ',' | '\r' | '\n')) {
+            self.error = Some("Enter a pattern name without commas or line breaks".into());
+            return;
+        }
+        let mut file_name = name.replace(['\\', '/', ':', '*', '?', '"', '<', '>', '|'], "_");
+        if !file_name.to_ascii_lowercase().ends_with(".pat") {
+            file_name.push_str(".pat");
+        }
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("Hatch pattern", &["pat"])
+            .set_file_name(&file_name)
+            .save_file()
+        else {
+            return;
+        };
+        let tile = self.tile.clone();
+        let name = name.to_string();
+        let tolerance = self.chord_tolerance_mm;
+        let session_id = self.session_id;
+        let result_id = pat_export_result_id(session_id);
+        let repaint_ctx = ctx.clone();
+        let description = host.pat_description().to_owned();
+        let unit = host.pattern_unit();
+        self.export_in_progress = true;
+        self.export_kind = "PAT";
+        self.export_message = None;
+        std::thread::spawn(move || {
+            let text = pattern_tile_pat_text_for(&tile, &name, tolerance, &description, unit);
+            let result = std::fs::write(&path, text)
+                .map(|()| path.display().to_string())
+                .map_err(|error| format!("Could not write the PAT file: {error}"));
+            repaint_ctx.data_mut(|data| {
+                data.insert_temp(result_id, result);
+            });
+            repaint_ctx.request_repaint();
+        });
+    }
+}
+
+/// Width of the pattern list column on the window's left.
+const LIST_COLUMN_WIDTH: f32 = 262.0;
+
+/// Renders the Pattern Editor inside its native viewport: the pattern list
+/// column on the left, the editor beside it.
+///
+/// Draws the pattern list and the editor. `host` supplies the palette, the
+/// glyph art and the delete rule; `catalog` holds the saved patterns. Returns
+/// what the user asked for, for the app to carry out.
+pub fn render_viewport(
+    ui: &mut egui::Ui,
+    req: &HatchEditorRequest,
+    host: &dyn HatchHost,
+    catalog: &dyn PatternCatalog,
+    units: TileUnitPreference,
+) -> Vec<HatchEvent> {
+    let ctx = ui.ctx().clone();
+    // A copy of X is a different session from editing X in place.
+    let session_key = match (req.editing.as_deref(), req.copy) {
+        (Some(name), true) => format!("copy:{name}"),
+        (Some(name), false) => name.to_string(),
+        (None, _) => "<new>".to_string(),
+    };
+    let existing = req.editing.as_deref().and_then(|name| catalog.find(name));
+    let source_tile = existing.and_then(|pattern| pattern.source_tile.as_ref());
+    let mut state = ctx
+        .data(|data| data.get_temp::<(String, PatternEditorState)>(egui::Id::new(SESSION_ID)))
+        .filter(|(key, _)| *key == session_key)
+        .map(|(_, state)| state)
+        .unwrap_or_else(|| {
+            let mut state = PatternEditorState::new_square(
+                existing
+                    .map(|pattern| pattern.name.as_str())
+                    .or(req.editing.as_deref())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| super::list::new_draft_name(catalog)),
+                100.0,
+            );
+            state.assists = seeded_drawing_assists(&ctx);
+            state.arc_mode = ArcMode::from_main_setting(state.assists.arc_entry_mode);
+            if let (true, Some(pattern), Some(tile)) = (req.copy, existing, source_tile) {
+                // The list's Copy: the same drawn tile under a fresh name,
+                // unsaved until Apply (document_name stays None, so Apply adds
+                // it). No banner: nothing here needs explaining.
+                state.name = super::list::copy_draft_name(catalog, &pattern.name);
+                state.tile = tile.clone();
+                state.continuation_ready_at = tile
+                    .boundary_points()
+                    .iter()
+                    .map(|point| point.is_continuation.then(Instant::now))
+                    .collect();
+            } else if let Some(tile) = source_tile {
+                // Source geometry is authoritative: PAT line families cannot
+                // recover the original arcs or independently resized tile edges.
+                state.tile = tile.clone();
+                state.continuation_ready_at = tile
+                    .boundary_points()
+                    .iter()
+                    .map(|point| point.is_continuation.then(Instant::now))
+                    .collect();
+                state.document_name = existing.map(|pattern| pattern.name.clone());
+            } else if let Some(pattern) = existing {
+                if pattern.is_solid() {
+                    // A solid has no line families to rebuild and no tile, so
+                    // there is nothing to draw here at all. Do NOT fall through
+                    // to the rebuild below: it would report a conversion failure
+                    // for geometry that was never missing. Open a blank draft
+                    // under a fresh name instead, so Apply adds a new pattern and
+                    // the original is never mutated.
+                    state.name = catalog.unique_copy_name(&pattern.name);
+                    state.copy_notice = Some(CopyNotice::Solid {
+                        original: pattern.name.clone(),
+                    });
+                } else {
+                    // Built-in/imported pattern: line families only. Never a dead
+                    // end, never a mutation of the original: edit a copy under a
+                    // fresh name (document_name stays None, so Apply adds it).
+                    state.name = catalog.unique_copy_name(&pattern.name);
+                    state.copy_notice = Some(
+                        match crate::model::editor::tile_from_fill_pattern_def(&pattern.def) {
+                            Ok(tile) => {
+                                state.continuation_ready_at = tile
+                                    .boundary_points()
+                                    .iter()
+                                    .map(|point| point.is_continuation.then(Instant::now))
+                                    .collect();
+                                state.tile = tile;
+                                CopyNotice::Copied {
+                                    original: pattern.name.clone(),
+                                }
+                            }
+                            Err(error) => CopyNotice::Blank {
+                                original: pattern.name.clone(),
+                                reason: error.to_string(),
+                            },
+                        },
+                    );
+                }
+            } else if let Some(missing) = req.editing.as_deref() {
+                state.name = catalog.unique_name("New Pattern");
+                state.copy_notice = Some(CopyNotice::Blank {
+                    original: missing.to_owned(),
+                    reason: "it is no longer in this drawing".into(),
+                });
+            }
+            state.mark_saved();
+            state
+        });
+    let mut events: Vec<HatchEvent> = Vec::new();
+    let result_id = pat_export_result_id(state.session_id);
+    let export_result = ctx.data(|data| data.get_temp::<Result<String, String>>(result_id));
+    if let Some(result) = export_result {
+        state.export_in_progress = false;
+        state.export_message = Some(result);
+        ctx.data_mut(|data| data.remove::<Result<String, String>>(result_id));
+    }
+    let surface = host.theme().surface;
+    // Which list row is highlighted: the pattern being edited in place, or an
+    // unsaved New/Copy draft shown as a last row.
+    let in_place = req.editing.as_deref().filter(|_| !req.copy);
+    let selected_row = state
+        .document_name
+        .clone()
+        .or_else(|| in_place.map(str::to_owned));
+    let draft_row = (state.document_name.is_none() && (req.editing.is_none() || req.copy))
+        .then(|| state.name.clone());
+    // The footer owns the window's whole bottom row, right-aligned, with
+    // nothing from the list column beside it. Shown before the side panels so
+    // it spans the full width beneath them.
+    egui::Panel::bottom("hatch_editor_footer")
+        .resizable(false)
+        .show_separator_line(false)
+        .frame(egui::Frame::new().fill(surface).inner_margin(egui::Margin {
+            left: 14,
+            right: 14,
+            top: 4,
+            bottom: 14,
+        }))
+        .show(ui, |ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 12.0;
+                if pill_button(ui, !state.is_resizing(), "Apply", APPLY_FILL).clicked() {
+                    events.push(state.begin_apply());
+                }
+                if pill_button(ui, true, "Reset", SECONDARY_FILL).clicked() {
+                    state.restore_saved();
+                }
+                if pill_button(ui, true, "Cancel", SECONDARY_FILL).clicked() {
+                    events.push(HatchEvent::Close);
+                }
+            });
+        });
+    // The frame around the panes ends about 4 points lower than its nominal
+    // reserve (stroke and item spacing), so the list column stops that much
+    // short of it to land level.
+    let bottom_inset = (state.bottom_reserve() - 4.0).max(0.0);
+    egui::Panel::left("hatch_pattern_list_column")
+        .exact_size(LIST_COLUMN_WIDTH)
+        .resizable(false)
+        .show_separator_line(false)
+        .frame(egui::Frame::new().fill(surface).inner_margin(egui::Margin {
+            left: 14,
+            right: 0,
+            top: 14,
+            bottom: 14,
+        }))
+        .show(ui, |ui| {
+            let mut list_events = Vec::new();
+            super::list::show(
+                ui,
+                host,
+                catalog,
+                &super::list::ListInput {
+                    selected: selected_row.as_deref(),
+                    draft: draft_row.as_deref(),
+                    bottom_inset,
+                },
+                &mut state,
+                &mut list_events,
+            );
+            events.extend(list_events);
+        });
+    egui::CentralPanel::default()
+        .frame(
+            egui::Frame::central_panel(ui.style())
+                .fill(surface)
+                .inner_margin(egui::Margin::same(14)),
+        )
+        .show(ui, |ui| {
+        // The sketch rounds everything: inputs, the dropdown, buttons.
+        let widgets = &mut ui.visuals_mut().widgets;
+        for widget in [
+            &mut widgets.inactive,
+            &mut widgets.hovered,
+            &mut widgets.active,
+            &mut widgets.open,
+            &mut widgets.noninteractive,
+        ] {
+            widget.corner_radius = egui::CornerRadius::same(8);
+        }
+        if state.document_name.is_none() {
+            if let Some(notice) = state.copy_notice.clone() {
+                let new_name = catalog.unique_name("New Pattern");
+                egui::Frame::group(ui.style()).show(ui, |ui| match &notice {
+                    CopyNotice::Copied { original } => {
+                        // The second sentence is the one that was wrong. Apply
+                        // now retargets the layer this editor was opened from, so
+                        // there is nothing left to do by hand; and when there is
+                        // no such layer -- opened from a menu -- the old
+                        // instruction is still true, so it is kept for that case
+                        // rather than dropped.
+                        let retargets = req.retargets;
+                        ui.label(if retargets {
+                            format!(
+                                "'{original}' is a built-in pattern without a drawn tile, so you are editing a copy. The original is not changed. Apply saves the copy as a new pattern and points this layer at it."
+                            )
+                        } else {
+                            format!(
+                                "'{original}' is a built-in pattern without a drawn tile, so you are editing a copy. The original is not changed. Apply saves the copy as a new pattern; then choose it in the layer's Pattern list."
+                            )
+                        });
+                    }
+                    CopyNotice::Blank { original, reason } => {
+                        ui.label(format!(
+                            "'{original}' cannot be turned into a drawn tile because {reason}. The original is not changed; draw a new pattern below."
+                        ));
+                        if ui.button("New pattern").clicked() {
+                            state.reset_to_blank(new_name);
+                        }
+                    }
+                    CopyNotice::Solid { original } => {
+                        ui.label(format!(
+                            "'{original}' is a solid fill. Solid has no tile to edit, because it has no lines. The original is not changed. Draw a new pattern below, or start an editable copy to hatch out."
+                        ));
+                        ui.horizontal(|ui| {
+                            if ui.button("New pattern").clicked() {
+                                state.reset_to_blank(new_name);
+                            }
+                            if ui.button("Edit a copy").clicked() {
+                                // Already a fresh, unmutated copy name; just give
+                                // it a tile to draw into.
+                                let name = state.name.clone();
+                                state.reset_to_blank(name);
+                            }
+                        });
+                    }
+                });
+                ui.add_space(6.0);
+            }
+        }
+        state.show(ui, host, units);
+    });
+    events.append(&mut state.pending_events);
+    ctx.data_mut(|data| data.insert_temp(egui::Id::new(SESSION_ID), (session_key, state)));
+    events
+}
+
+/// Accepts the app's document transaction result only for the matching draft.
+pub fn is_current_session(ctx: &egui::Context, session_id: u64) -> bool {
+    ctx.data(|data| {
+        data.get_temp::<(String, PatternEditorState)>(egui::Id::new(SESSION_ID))
+            .is_some_and(|(_, state)| state.session_id == session_id)
+    })
+}
+
+/// Accepts the app's document transaction result only for the matching draft.
+pub fn apply_result(
+    ctx: &egui::Context,
+    session_id: u64,
+    submitted_tile: &PatternTile,
+    submitted_tolerance: f64,
+    result: Result<String, String>,
+) {
+    ctx.data_mut(|data| {
+        if let Some((key, mut state)) =
+            data.get_temp::<(String, PatternEditorState)>(egui::Id::new(SESSION_ID))
+        {
+            if state.session_id != session_id {
+                return;
+            }
+            state.apply_in_flight = false;
+            match result {
+                Ok(name) => {
+                    state.name = name.clone();
+                    state.document_name = Some(name.clone());
+                    // The floating editor may advance while the app processes Apply.
+                    // Reset must restore the committed payload, not a later draft.
+                    state.saved = Some((name, submitted_tile.clone(), submitted_tolerance));
+                    state.error = None;
+                    state.note = None;
+                }
+                Err(error) => state.error = Some(error),
+            }
+            data.insert_temp(egui::Id::new(SESSION_ID), (key, state));
+        }
+    });
+}
+
+/// Records that the copy was saved but its layer was not retargeted.
+///
+/// Separate from `error` on purpose: the pattern is in the library and the
+/// Apply worked. What did not happen is the convenience step, so it is reported
+/// as a note, and the old "choose it in the layer's Pattern list" advice still
+/// applies.
+pub fn note_unretargeted(ctx: &egui::Context, session_id: u64) {
+    ctx.data_mut(|data| {
+        if let Some((key, mut state)) =
+            data.get_temp::<(String, PatternEditorState)>(egui::Id::new(SESSION_ID))
+            && state.session_id == session_id
+        {
+            state.note = Some(
+                "Saved as a new pattern, but the layer could not be pointed at it \
+                 automatically: that style is no longer being edited. Choose it in \
+                 the layer's Pattern list."
+                    .into(),
+            );
+            data.insert_temp(egui::Id::new(SESSION_ID), (key, state));
+        }
+    });
+}
+
+/// Converts one tile into PAT text through the shared core conversion path,
+/// with the description and unit the host supplies.
+pub fn pattern_tile_pat_text_for(
+    tile: &PatternTile,
+    name: &str,
+    chord_tolerance_mm: f64,
+    description: &str,
+    unit: PatternUnit,
+) -> String {
+    let definition = crate::model::editor::to_fill_pattern_def(tile, chord_tolerance_mm);
+    crate::model::editor::pattern_def_to_pat_text(name, description, &definition, Some(unit))
+}
+
+/// Clears the editor session so a new window open starts from a clean tile.
+/// Switches the pattern list between List and Thumbnails. Headless render checks
+/// use this; the user does it from the list's own pulldown.
+pub fn set_list_thumbnails(ctx: &egui::Context, thumbnails: bool) {
+    super::list::set_thumbnails(ctx, thumbnails);
+}
+
+/// Shows the outcome of a list action the app carried out (delete, import) in
+/// the pattern list column.
+pub fn set_list_notice(ctx: &egui::Context, result: Result<String, String>) {
+    super::list::set_notice(ctx, result);
+}
+
+/// Delivers the outcome of a DWG export the app ran for the editor. While an
+/// editor is open its status line shows it, as a `.pat` export does; otherwise
+/// the list's notice does.
+pub fn finish_export(ctx: &egui::Context, result: Result<String, String>) {
+    let session = ctx.data(|data| {
+        data.get_temp::<(String, PatternEditorState)>(egui::Id::new(SESSION_ID))
+            .map(|(_, state)| state.session_id)
+    });
+    match session {
+        Some(session_id) => ctx.data_mut(|data| {
+            data.insert_temp(pat_export_result_id(session_id), result);
+        }),
+        None => set_list_notice(ctx, result.map(|path| format!("DWG exported to {path}"))),
+    }
+}
+
+/// Hands the editor the app-wide selection effect (Settings > Selection
+/// Highlight) so a selected line looks like a selected object in the main
+/// views. The app sets it every frame; until it does, the default applies.
+pub fn set_selection_style(ctx: &egui::Context, style: SelectionStyle) {
+    ctx.data_mut(|data| data.insert_temp(egui::Id::new("pattern_editor_selection_style"), style));
+}
+
+/// The selection style the app last set. Until it sets one, use the kit's
+/// default, converted, so the look does not change.
+fn selection_style(ctx: &egui::Context) -> SelectionStyle {
+    ctx.data(|data| data.get_temp(egui::Id::new("pattern_editor_selection_style")))
+        .unwrap_or_default()
+}
+
+/// How far a glow reaches past the element, in multiples of the element's own
+/// width: a hairline gets a tight halo and a heavy line a wide one, so no
+/// setting has to name a pixel count (Chris, 2026-10-15).
+const GLOW_REACH: f32 = 3.5;
+
+/// Number of stacked translucent strokes that make the falloff smooth.
+const GLOW_STEPS: u32 = 8;
+
+fn rgb_to_color32(c: [f32; 3], a: f32) -> egui::Color32 {
+    egui::Color32::from_rgba_unmultiplied(
+        (c[0] * 255.0) as u8,
+        (c[1] * 255.0) as u8,
+        (c[2] * 255.0) as u8,
+        (a * 255.0) as u8,
+    )
+}
+
+/// A neon halo around a polyline of stroke `width`: wide faint strokes
+/// stacked under narrower ones, so brightness falls off smoothly with distance.
+fn glow_polyline(painter: &egui::Painter, chain: &[egui::Pos2], width: f32, glow: [f32; 3]) {
+    for step in (1..=GLOW_STEPS).rev() {
+        let t = step as f32 / GLOW_STEPS as f32;
+        painter.add(egui::Shape::line(
+            chain.to_vec(),
+            egui::Stroke::new(width * (1.0 + GLOW_REACH * t), rgb_to_color32(glow, 0.08)),
+        ));
+    }
+}
+
+/// A neon halo around a dot of `radius`, same falloff as `glow_polyline`.
+/// `strength` is 0..=1: how much of the full halo to draw.
+fn glow_dot(
+    painter: &egui::Painter,
+    center: egui::Pos2,
+    radius: f32,
+    color: egui::Color32,
+    strength: f32,
+) {
+    let [r, g, b, _] = color.to_array();
+    for step in (1..=GLOW_STEPS).rev() {
+        let t = step as f32 / GLOW_STEPS as f32;
+        painter.circle_filled(
+            center,
+            radius * (1.0 + GLOW_REACH * 0.5 * t),
+            egui::Color32::from_rgba_unmultiplied(r, g, b, (14.0 * strength) as u8),
+        );
+    }
+    painter.circle_filled(center, radius, color);
+}
+
+/// A selected element: the shared selection colours as a neon tube -- a solid
+/// bright core under a halo that scales with the element's own width. The
+/// element's own colour is untouched; the glow marks the state.
+fn draw_selected_element(
+    host: &dyn HatchHost,
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    tile: &PatternTile,
+    index: usize,
+    style: &SelectionStyle,
+) {
+    if let Some(TileElement::Point { at }) = tile.elements().get(index) {
+        let center = model_to_screen(rect, tile.width, tile.height, *at);
+        glow_dot(
+            painter,
+            center,
+            2.0,
+            rgb_to_color32(style.highlight_color, 1.0),
+            1.0,
+        );
+        return;
+    }
+    let tolerance = tile.width.max(tile.height) / rect.width().max(rect.height()) as f64 * 0.15;
+    // Chain the segments back into polylines so the glow runs along the whole
+    // curve instead of beading on every tiny segment.
+    let mut chains: Vec<Vec<egui::Pos2>> = Vec::new();
+    for (a, b) in host.stroke_segments(tile, index, tolerance) {
+        let a = model_to_screen(rect, tile.width, tile.height, a);
+        let b = model_to_screen(rect, tile.width, tile.height, b);
+        match chains.last_mut() {
+            Some(chain) if chain.last().is_some_and(|p| p.distance(a) < 0.01) => chain.push(b),
+            _ => chains.push(vec![a, b]),
+        }
+    }
+    // The marked state copies the element's own line type: its stroke
+    // segments already carry the dashes of a dashed line, so a dashed line
+    // lights up dashed and a continuous one lights up continuous.
+    let core = egui::Stroke::new(LINE_WIDTH + 0.5, rgb_to_color32(style.highlight_color, 1.0));
+    for chain in &chains {
+        glow_polyline(painter, chain, LINE_WIDTH, style.glow_color);
+    }
+    for chain in chains {
+        painter.add(egui::Shape::line(chain, core));
+    }
+}
+
+/// Selects element `index` in the open editor session. Headless render checks
+/// use this to look at the selection effect without driving the pointer.
+pub fn select_element_in_session(ctx: &egui::Context, index: usize) {
+    ctx.data_mut(|data| {
+        let id = egui::Id::new(SESSION_ID);
+        if let Some((key, mut state)) = data.get_temp::<(String, PatternEditorState)>(id) {
+            state.selected = Some(index);
+            data.insert_temp(id, (key, state));
+        }
+    });
+}
+
+pub fn reset(ctx: &egui::Context) {
+    super::list::reset(ctx);
+    ctx.data_mut(|data| {
+        let session = data.get_temp::<(String, PatternEditorState)>(egui::Id::new(SESSION_ID));
+        if let Some((_, state)) = session {
+            data.remove::<Result<String, String>>(pat_export_result_id(state.session_id));
+        }
+        data.remove::<(String, PatternEditorState)>(egui::Id::new(SESSION_ID));
+    });
+}
+
+fn pat_export_result_id(session_id: u64) -> egui::Id {
+    egui::Id::new((PAT_EXPORT_RESULT_KEY, session_id))
+}
+
+/// The editor's own surface color -- the window background behind the panes
+/// and the canvases inside them. The chrome surface token (1E1E23 in dark,
+/// the sketch's window color) rather than egui's near-black
+/// `extreme_bg_color`, which made the panes read as holes in the window.
+/// Light strokes for the tile's own geometry.
+fn geometry_color(ui: &egui::Ui, surface: egui::Color32) -> egui::Color32 {
+    geometry_tone(ui, surface, 0.85)
+}
+
+/// The geometry color at `strength` (0 = the canvas, 1 = full strength), as
+/// an *opaque* blend. A translucent stroke would double its alpha wherever
+/// two short segments of one curve overlap at a joint, which beads every
+/// polyline into what reads as a dotted line type.
+fn geometry_tone(ui: &egui::Ui, surface: egui::Color32, strength: f32) -> egui::Color32 {
+    let (bg, fg) = (surface, ui.visuals().strong_text_color());
+    let mix = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * strength).round() as u8;
+    egui::Color32::from_rgb(
+        mix(bg.r(), fg.r()),
+        mix(bg.g(), fg.g()),
+        mix(bg.b(), fg.b()),
+    )
+}
+
+/// A pane's caption ("Tiled Pattern Preview", "Pattern Editor"): small and
+/// grey, left-aligned above its frame whatever the column's own alignment.
+fn pane_caption(ui: &mut egui::Ui, text: &str, height: f32) {
+    let width = ui.available_width();
+    ui.allocate_ui_with_layout(
+        egui::vec2(width, height),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.add_space(6.0);
+            ui.label(egui::RichText::new(text).color(ui.visuals().weak_text_color()));
+        },
+    );
+}
+
+/// Rounds a pane's corners over whatever its canvas drew (canvases paint
+/// clipped to a plain rectangle, so lines would otherwise poke into the
+/// rounded corners), then outlines it.
+fn finish_pane(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    background: egui::Color32,
+    stroke: egui::Stroke,
+) {
+    let radius = PANE_RADIUS as f32;
+    let corners = [
+        (rect.left_top(), egui::vec2(1.0, 1.0)),
+        (rect.right_top(), egui::vec2(-1.0, 1.0)),
+        (rect.right_bottom(), egui::vec2(-1.0, -1.0)),
+        (rect.left_bottom(), egui::vec2(1.0, -1.0)),
+    ];
+    let mut mesh = egui::Mesh::default();
+    for (corner, inward) in corners {
+        // Fan from the square corner over the quarter arc: the region between
+        // them is star-shaped from the corner, so a fan covers it exactly.
+        let center = corner + inward * radius;
+        let base = mesh.vertices.len() as u32;
+        mesh.colored_vertex(corner, background);
+        const STEPS: u32 = 8;
+        for step in 0..=STEPS {
+            let t = step as f32 / STEPS as f32 * std::f32::consts::FRAC_PI_2;
+            let point = center - egui::vec2(inward.x * t.cos(), inward.y * t.sin()) * radius;
+            mesh.colored_vertex(point, background);
+        }
+        for step in 0..STEPS {
+            mesh.add_triangle(base, base + 1 + step, base + 2 + step);
+        }
+    }
+    painter.add(egui::Shape::mesh(mesh));
+    painter.rect_stroke(rect, PANE_RADIUS, stroke, egui::StrokeKind::Inside);
+}
+
+/// The editable tile's border: a thick, glowing dashed outline with a square
+/// grip at the middle of each edge, so it reads as something to drag. The
+/// pointer turns into a resize arrow over an edge (see `tile_canvas`).
+fn tile_border(painter: &egui::Painter, rect: egui::Rect, scale: f32, grips: bool) {
+    let path = [
+        rect.left_top(),
+        rect.right_top(),
+        rect.right_bottom(),
+        rect.left_bottom(),
+        rect.left_top(),
+    ];
+    let c = TILE_BOUNDARY_COLOR;
+    let glow = [
+        c.r() as f32 / 255.0,
+        c.g() as f32 / 255.0,
+        c.b() as f32 / 255.0,
+    ];
+    glow_polyline(painter, &path, 2.5 * scale, glow);
+    painter.extend(egui::Shape::dashed_line(
+        &path,
+        egui::Stroke::new(2.5 * scale, c),
+        TILE_BORDER_DASH.0 * scale,
+        TILE_BORDER_DASH.1 * scale,
+    ));
+    if !grips {
+        return;
+    }
+    for mid in [
+        rect.center_top(),
+        rect.center_bottom(),
+        rect.left_center(),
+        rect.right_center(),
+    ] {
+        let grip = egui::Rect::from_center_size(mid, egui::vec2(10.0, 10.0));
+        painter.rect_filled(grip, 1.0, egui::Color32::from_rgb(0x1E, 0x1E, 0x23));
+        painter.rect_stroke(
+            grip,
+            1.0,
+            egui::Stroke::new(2.0, c),
+            egui::StrokeKind::Inside,
+        );
+    }
+}
+
+/// Pill-shaped footer button (Cancel / Reset / Apply), per the sketch.
+pub(crate) fn pill_button(
+    ui: &mut egui::Ui,
+    enabled: bool,
+    text: &str,
+    fill: egui::Color32,
+) -> egui::Response {
+    ui.add_enabled(
+        enabled,
+        egui::Button::new(egui::RichText::new(text).color(egui::Color32::WHITE))
+            .fill(fill)
+            .stroke(egui::Stroke::NONE)
+            .corner_radius(11)
+            .min_size(egui::vec2(120.0, 30.0)),
+    )
+}
+
+fn fitted_tile_rect(
+    bounds: egui::Rect,
+    width: f64,
+    height: f64,
+    zoom: f32,
+    pan: egui::Vec2,
+) -> egui::Rect {
+    let scale = ((bounds.width() - 28.0) / width as f32)
+        .min((bounds.height() - 28.0) / height as f32)
+        .max(0.01)
+        * zoom;
+    egui::Rect::from_center_size(
+        bounds.center() + pan,
+        egui::vec2(width as f32 * scale, height as f32 * scale),
+    )
+}
+
+fn resize_display_rect(
+    origin_rect: egui::Rect,
+    origin: &PatternTile,
+    current: &PatternTile,
+    gesture: PointerGesture,
+) -> egui::Rect {
+    let PointerGesture::Resize(edge) = gesture else {
+        return origin_rect;
+    };
+    let scale_x = origin_rect.width() / origin.width as f32;
+    let scale_y = origin_rect.height() / origin.height as f32;
+    let width = current.width as f32 * scale_x;
+    let height = current.height as f32 * scale_y;
+    let left = match edge {
+        ResizeEdge::Left => origin_rect.right() - width,
+        _ => origin_rect.left(),
+    };
+    let right = match edge {
+        ResizeEdge::Right => origin_rect.left() + width,
+        _ => origin_rect.right(),
+    };
+    let top = match edge {
+        ResizeEdge::Top => origin_rect.bottom() - height,
+        _ => origin_rect.top(),
+    };
+    let bottom = match edge {
+        ResizeEdge::Bottom => origin_rect.top() + height,
+        _ => origin_rect.bottom(),
+    };
+    egui::Rect::from_min_max(egui::pos2(left, top), egui::pos2(right, bottom))
+}
+
+fn snap_to_existing_boundary(
+    tile: &PatternTile,
+    mut point: Coordinate,
+    tolerance: f64,
+) -> Coordinate {
+    if let Some(snap) = tile.nearest_snap_point(point, tolerance) {
+        return snap.point;
+    }
+    if point.x().abs() <= tolerance {
+        point = Coordinate::new(0.0, point.y());
+    } else if (point.x() - tile.width).abs() <= tolerance {
+        point = Coordinate::new(tile.width, point.y());
+    }
+    if point.y().abs() <= tolerance {
+        point = Coordinate::new(point.x(), 0.0);
+    } else if (point.y() - tile.height).abs() <= tolerance {
+        point = Coordinate::new(point.x(), tile.height);
+    }
+    point
+}
+
+fn model_to_screen(rect: egui::Rect, width: f64, height: f64, p: Coordinate) -> egui::Pos2 {
+    egui::pos2(
+        rect.left() + (p.x() / width) as f32 * rect.width(),
+        rect.bottom() - (p.y() / height) as f32 * rect.height(),
+    )
+}
+
+fn screen_to_model(rect: egui::Rect, width: f64, height: f64, p: egui::Pos2) -> Coordinate {
+    Coordinate::new(
+        ((p.x - rect.left()) / rect.width()) as f64 * width,
+        ((rect.bottom() - p.y) / rect.height()) as f64 * height,
+    )
+}
+
+fn draw_styled_element(
+    host: &dyn HatchHost,
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    tile: &PatternTile,
+    index: usize,
+    color: egui::Color32,
+) {
+    let tolerance = tile.width.max(tile.height) / rect.width().max(rect.height()) as f64 * 0.15;
+    if let Some(TileElement::Point { at }) = tile.elements().get(index) {
+        draw_point_dot(
+            painter,
+            model_to_screen(rect, tile.width, tile.height, *at),
+            color,
+        );
+        return;
+    }
+    for (a, b) in host.stroke_segments(tile, index, tolerance) {
+        painter.line_segment(
+            [
+                model_to_screen(rect, tile.width, tile.height, a),
+                model_to_screen(rect, tile.width, tile.height, b),
+            ],
+            egui::Stroke::new(1.5, color),
+        );
+    }
+}
+
+/// A stipple dot: the 1.5 px line weight as a filled disc, never smaller than
+/// two pixels across so a lone point stays visible.
+fn draw_point_dot(painter: &egui::Painter, center: egui::Pos2, color: egui::Color32) {
+    painter.circle_filled(center, 2.0, color);
+}
+
+fn draw_element(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    width: f64,
+    height: f64,
+    element: &TileElement,
+    color: egui::Color32,
+) {
+    match element {
+        TileElement::Point { at } => {
+            draw_point_dot(painter, model_to_screen(rect, width, height, *at), color)
+        }
+        TileElement::Spline { .. } | TileElement::Sketch { .. } => {
+            let tolerance = width.max(height) / rect.width().max(rect.height()) as f64 * 0.5;
+            let points = element
+                .stroke_points(tolerance)
+                .into_iter()
+                .map(|point| model_to_screen(rect, width, height, point))
+                .collect();
+            painter.add(egui::Shape::line(points, egui::Stroke::new(1.5, color)));
+        }
+        TileElement::Line { p0, p1 } => {
+            painter.line_segment(
+                [
+                    model_to_screen(rect, width, height, *p0),
+                    model_to_screen(rect, width, height, *p1),
+                ],
+                egui::Stroke::new(1.5, color),
+            );
+        }
+        TileElement::Arc {
+            center,
+            radius,
+            start_angle,
+            end_angle,
+        } => {
+            let steps = (((end_angle - start_angle).abs() * radius / width.max(height)
+                * rect.width().max(rect.height()) as f64)
+                / 3.0)
+                .ceil()
+                .clamp(8.0, 128.0) as usize;
+            let points: Vec<_> = (0..=steps)
+                .map(|i| {
+                    let a = start_angle + (end_angle - start_angle) * i as f64 / steps as f64;
+                    model_to_screen(
+                        rect,
+                        width,
+                        height,
+                        Coordinate::new(
+                            center.x() + radius * a.cos(),
+                            center.y() + radius * a.sin(),
+                        ),
+                    )
+                })
+                .collect();
+            painter.add(egui::Shape::line(points, egui::Stroke::new(1.5, color)));
+        }
+    }
+}
+
+fn hit_resize_edge(rect: egui::Rect, pos: egui::Pos2) -> Option<ResizeEdge> {
+    // Only the grip squares at the edge mid-points resize the tile; anywhere
+    // else along an edge is canvas, so drawing can start and end on it.
+    const REACH: f32 = 9.0;
+    [
+        (rect.left_center(), ResizeEdge::Left),
+        (rect.right_center(), ResizeEdge::Right),
+        (rect.center_top(), ResizeEdge::Top),
+        (rect.center_bottom(), ResizeEdge::Bottom),
+    ]
+    .into_iter()
+    .find(|(mid, _)| (pos.x - mid.x).abs() <= REACH && (pos.y - mid.y).abs() <= REACH)
+    .map(|(_, edge)| edge)
+}
+
+#[cfg(test)]
+mod existing_pattern_tests {
+    use super::*;
+    use crate::model::catalog::FillPatternDefData;
+    use crate::model::fill::{FillPatternDef, FillPatternLine};
+    use crate::model::line_pattern::LinePatternElement;
+    use crate::ui::HatchTheme;
+
+    /// The catalog these tests build: a plain list of entries, the contract
+    /// every host implements. Each host's own library stays out of the kit.
+    #[derive(Clone, Debug, PartialEq, Default)]
+    struct TestCatalog {
+        patterns: Vec<FillPatternDefData>,
+    }
+
+    impl PatternCatalog for TestCatalog {
+        fn patterns(&self) -> &[FillPatternDefData] {
+            &self.patterns
+        }
+    }
+
+    /// Line types for the tests: continuous, a dashed type, and a named
+    /// "Hidden" type. Hosts supply their own list; these are only test data.
+    fn test_lines() -> Vec<LinePattern> {
+        let named = |name: &str, elements: Vec<LinePatternElement>| LinePattern {
+            name: name.into(),
+            description: String::new(),
+            elements,
+            builtin: false,
+        };
+        vec![
+            LinePattern::continuous(),
+            named(
+                "Dashed",
+                vec![
+                    LinePatternElement::Dash { length_mm: 6.0 },
+                    LinePatternElement::Space { length_mm: 3.0 },
+                ],
+            ),
+            named(
+                "Hidden",
+                vec![
+                    LinePatternElement::Dash { length_mm: 2.0 },
+                    LinePatternElement::Space { length_mm: 2.0 },
+                ],
+            ),
+        ]
+    }
+
+    /// A tile-less entry with one horizontal line family: the kind a `.pat`
+    /// import produces, which the editor converts into a drawn tile.
+    fn hatch_entry(name: &str) -> FillPatternDefData {
+        FillPatternDefData {
+            name: name.into(),
+            def: FillPatternDef {
+                lines: vec![FillPatternLine {
+                    angle: 0.0,
+                    origin: Coordinate::new(0.0, 0.0),
+                    offset: Coordinate::new(0.0, 5.0),
+                    dash_lengths: Vec::new(),
+                }],
+            },
+            source_tile: None,
+            solid: false,
+        }
+    }
+
+    /// The editor's host in these tests: the kit's own contract, with the
+    /// test line types and the DWG option the test chooses.
+    struct TestHost {
+        lines: Vec<LinePattern>,
+        dwg: bool,
+    }
+
+    impl HatchHost for TestHost {
+        fn theme(&self) -> HatchTheme {
+            HatchTheme {
+                surface: egui::Color32::from_gray(30),
+                border: egui::Color32::from_gray(60),
+                border_width: 1.0,
+                label_foreground: egui::Color32::WHITE,
+                label_background: egui::Color32::BLACK,
+                tool_accent: egui::Color32::from_rgb(0x40, 0xE0, 0xD0),
+            }
+        }
+        fn line_patterns(&self) -> &[LinePattern] {
+            &self.lines
+        }
+        fn pattern_unit(&self) -> PatternUnit {
+            PatternUnit::Millimeters
+        }
+        fn pat_description(&self) -> &str {
+            "test host"
+        }
+        fn can_export_dwg(&self) -> bool {
+            self.dwg
+        }
+    }
+
+    fn test_host(dwg: bool) -> TestHost {
+        TestHost {
+            lines: test_lines(),
+            dwg,
+        }
+    }
+
+    #[test]
+    fn three_point_arc_runs_through_the_middle_click_either_way_round() {
+        let (a, b, c) = (
+            Coordinate::new(10.0, 0.0),
+            Coordinate::new(0.0, 10.0),
+            Coordinate::new(-10.0, 0.0),
+        );
+        // Counter-clockwise over the top: stored start-to-end as clicked.
+        let (centre, radius, start, end) = arc_from_clicks(ArcMode::ThreePoint, [a, b, c]).unwrap();
+        assert!(centre.x().abs() < 1e-9 && centre.y().abs() < 1e-9);
+        assert!((radius - 10.0).abs() < 1e-9);
+        assert!(start.abs() < 1e-9 && (end - std::f64::consts::PI).abs() < 1e-9);
+        // The same end points but through the bottom: clockwise, so it is
+        // stored counter-clockwise from the far end.
+        let below = Coordinate::new(0.0, -10.0);
+        let (_, _, start, end) = arc_from_clicks(ArcMode::ThreePoint, [a, below, c]).unwrap();
+        assert!((start - std::f64::consts::PI).abs() < 1e-9);
+        assert!((end - std::f64::consts::TAU).abs() < 1e-9);
+        // Collinear points are not an arc.
+        let line = [a, Coordinate::new(0.0, 0.0), c];
+        assert!(arc_from_clicks(ArcMode::ThreePoint, line).is_none());
+    }
+
+    #[test]
+    fn resize_only_answers_over_the_mid_point_grips() {
+        let rect = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(100.0, 100.0));
+        assert_eq!(
+            hit_resize_edge(rect, egui::pos2(100.0, 50.0)),
+            Some(ResizeEdge::Right)
+        );
+        assert_eq!(
+            hit_resize_edge(rect, egui::pos2(50.0, 0.0)),
+            Some(ResizeEdge::Top)
+        );
+        // Along the edge but away from the grip: just canvas.
+        assert_eq!(hit_resize_edge(rect, egui::pos2(100.0, 20.0)), None);
+        assert_eq!(hit_resize_edge(rect, egui::pos2(10.0, 0.0)), None);
+    }
+
+    #[test]
+    fn drawing_may_start_and_end_outside_the_tile_and_keeps_the_inside_part() {
+        let mut state = PatternEditorState::default();
+        state.assists = DrawingAssists {
+            angle_snap: false,
+            object_snap: false,
+            ..DrawingAssists::default()
+        };
+        state.set_tool(PatternEditorTool::Line);
+        state.click_tile(Coordinate::new(-50.0, -50.0));
+        state.click_tile(Coordinate::new(150.0, 150.0));
+        let [TileElement::Line { p0, p1 }] = state.tile.elements() else {
+            panic!("one clipped line, got {:?}", state.tile.elements());
+        };
+        assert!(p0.x().abs() < 1e-6 && p0.y().abs() < 1e-6);
+        assert!((p1.x() - 100.0).abs() < 1e-6 && (p1.y() - 100.0).abs() < 1e-6);
+        // Both ends land on corners, and a corner touches two edges, so each
+        // gives two boundary points plus their mirrors.
+        assert_eq!(state.tile.boundary_points().len(), 8);
+
+        // A circle centred on a corner keeps its quarter inside.
+        let mut state = PatternEditorState::default();
+        state.set_tool(PatternEditorTool::Circle);
+        state.click_tile(Coordinate::new(100.0, 100.0));
+        state.click_tile(Coordinate::new(140.0, 100.0));
+        assert_eq!(state.tile.elements().len(), 1);
+
+        // Entirely outside: nothing added, and it says so.
+        let mut state = PatternEditorState::default();
+        state.set_tool(PatternEditorTool::Line);
+        state.click_tile(Coordinate::new(-30.0, 10.0));
+        state.click_tile(Coordinate::new(-10.0, 90.0));
+        assert!(state.tile.elements().is_empty());
+        assert!(state.error.is_some());
+    }
+
+    #[test]
+    fn grips_move_ends_bend_arcs_and_keep_the_line_type() {
+        let c = |x: f64, y: f64| Coordinate::new(x, y);
+        let line = TileElement::Line {
+            p0: c(20.0, 20.0),
+            p1: c(60.0, 20.0),
+        };
+        // A line has two end grips and a middle one.
+        assert_eq!(element_grips(&line).len(), 3);
+        assert_eq!(
+            apply_grip(&line, GripKind::End, c(60.0, 20.0), c(80.0, 50.0)),
+            Some(TileElement::Line {
+                p0: c(20.0, 20.0),
+                p1: c(80.0, 50.0)
+            })
+        );
+        assert_eq!(
+            apply_grip(&line, GripKind::Mid, c(40.0, 20.0), c(40.0, 30.0)),
+            Some(TileElement::Line {
+                p0: c(20.0, 30.0),
+                p1: c(60.0, 30.0)
+            })
+        );
+        // Dragging an arc's middle bends it through the dragged point.
+        let arc = TileElement::Arc {
+            center: c(50.0, 50.0),
+            radius: 30.0,
+            start_angle: 0.0,
+            end_angle: std::f64::consts::PI,
+        };
+        let top = c(50.0, 80.0);
+        let flatter = c(50.0, 60.0);
+        let Some(TileElement::Arc { radius, .. }) = apply_grip(&arc, GripKind::Mid, top, flatter)
+        else {
+            panic!("an arc bends to an arc");
+        };
+        assert!(
+            radius > 30.0,
+            "a flatter arc has a bigger radius, got {radius}"
+        );
+        // A whole circle's one grip changes its radius.
+        let circle = TileElement::Arc {
+            center: c(50.0, 50.0),
+            radius: 10.0,
+            start_angle: 0.0,
+            end_angle: std::f64::consts::TAU,
+        };
+        assert_eq!(element_grips(&circle).len(), 1);
+
+        // Through the state: the line's type survives a grip move, and moving
+        // an end out of the tile clips it at the edge.
+        let mut state = PatternEditorState::default();
+        state.tile.try_add(line.clone()).unwrap();
+        let dashed = test_lines()
+            .into_iter()
+            .find(|p| !p.elements.is_empty())
+            .expect("a built-in dashed pattern");
+        state.tile.set_style(0, dashed.clone());
+        state.selected = Some(0);
+        state.grip_drag = Some(GripDrag {
+            index: 0,
+            kind: GripKind::End,
+            original: line,
+            from: c(60.0, 20.0),
+            to: c(160.0, 20.0),
+        });
+        state.finish_grip_drag();
+        assert_eq!(
+            state.tile.elements(),
+            &[TileElement::Line {
+                p0: c(20.0, 20.0),
+                p1: c(100.0, 20.0)
+            }]
+        );
+        assert_eq!(state.tile.style(0), dashed);
+    }
+
+    #[test]
+    fn editor_opens_in_select_and_delete_removes_the_selected_line() {
+        let mut state = PatternEditorState::default();
+        assert_eq!(state.tool, PatternEditorTool::Select);
+        for y in [20.0, 60.0] {
+            state
+                .tile
+                .try_add(TileElement::Line {
+                    p0: Coordinate::new(20.0, y),
+                    p1: Coordinate::new(40.0, y),
+                })
+                .unwrap();
+        }
+        state.click_tile(Coordinate::new(30.0, 60.0));
+        assert_eq!(state.selected, Some(1));
+        state.delete_selected();
+        assert_eq!(state.tile.elements().len(), 1);
+        assert_eq!(state.selected, None);
+        state.delete_selected();
+        assert_eq!(state.tile.elements().len(), 1);
+    }
+
+    #[test]
+    fn selected_line_can_move_copy_rotate_and_mirror_without_leaving_tile() {
+        let mut state = PatternEditorState::default();
+        state
+            .tile
+            .try_add(TileElement::Line {
+                p0: Coordinate::new(20.0, 20.0),
+                p1: Coordinate::new(40.0, 20.0),
+            })
+            .unwrap();
+        state.set_tool(PatternEditorTool::Select);
+        state.click_tile(Coordinate::new(30.0, 20.0));
+        assert_eq!(state.selected, Some(0));
+        state.set_tool(PatternEditorTool::Move);
+        state.click_tile(Coordinate::new(20.0, 20.0));
+        state.click_tile(Coordinate::new(30.0, 30.0));
+        assert_eq!(
+            state.tile.elements()[0],
+            TileElement::Line {
+                p0: Coordinate::new(30.0, 30.0),
+                p1: Coordinate::new(50.0, 30.0)
+            }
+        );
+        state.set_tool(PatternEditorTool::Copy);
+        state.click_tile(Coordinate::new(30.0, 30.0));
+        state.click_tile(Coordinate::new(30.0, 40.0));
+        assert_eq!(state.tile.elements().len(), 2);
+        state.set_tool(PatternEditorTool::Rotate);
+        state.click_tile(Coordinate::new(30.0, 30.0));
+        state.click_tile(Coordinate::new(50.0, 30.0));
+        state.click_tile(Coordinate::new(30.0, 50.0));
+        let (a, b) = state.tile.elements()[0].endpoints().unwrap();
+        assert!(
+            a.distance_to(&Coordinate::new(30.0, 30.0)) < 1e-9
+                && b.distance_to(&Coordinate::new(30.0, 50.0)) < 1e-9
+        );
+        state.set_tool(PatternEditorTool::Mirror);
+        state.click_tile(Coordinate::new(50.0, 0.0));
+        state.click_tile(Coordinate::new(50.0, 100.0));
+        let (a, b) = state.tile.elements()[0].endpoints().unwrap();
+        assert!(
+            a.distance_to(&Coordinate::new(70.0, 30.0)) < 1e-9
+                && b.distance_to(&Coordinate::new(70.0, 50.0)) < 1e-9
+        );
+    }
+
+    #[test]
+    fn headless_pointer_drag_commits_a_native_sketch_stroke() {
+        let ctx = egui::Context::default();
+        let mut state = PatternEditorState::default();
+        state.set_tool(PatternEditorTool::Sketch);
+        let host = test_host(true);
+        let rect = egui::Rect::from_min_size(egui::pos2(20.0, 20.0), egui::vec2(500.0, 400.0));
+        let frames = [
+            vec![egui::Event::PointerMoved(egui::pos2(200.0, 150.0))],
+            vec![egui::Event::PointerButton {
+                pos: egui::pos2(200.0, 150.0),
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            vec![egui::Event::PointerMoved(egui::pos2(240.0, 200.0))],
+            vec![egui::Event::PointerMoved(egui::pos2(280.0, 180.0))],
+            vec![egui::Event::PointerButton {
+                pos: egui::pos2(280.0, 180.0),
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        ];
+        for events in frames {
+            let _ = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let response = ui.allocate_rect(rect, egui::Sense::click_and_drag());
+                    state.tile_canvas(ui, &host, rect, &response, TileUnitPreference::Centimeters);
+                },
+            );
+        }
+        assert!(
+            matches!(&state.tile.elements()[0], TileElement::Sketch { points } if points.len() >= 3)
+        );
+        assert!(state.pending_points.is_empty());
+    }
+
+    #[test]
+    fn editor_trim_extend_gestures_and_creation_styles_reach_native_tile() {
+        let mut state = PatternEditorState::default();
+        state.creation_style = find_line(&test_lines(), "Hidden").unwrap().clone();
+        state.set_tool(PatternEditorTool::Line);
+        state.click_tile(Coordinate::new(20.0, 50.0));
+        state.click_tile(Coordinate::new(60.0, 50.0));
+        assert_eq!(state.tile.style(0).name, "Hidden");
+        state.set_tool(PatternEditorTool::Extend);
+        state.click_tile(Coordinate::new(100.0, 50.0));
+        state.click_tile(Coordinate::new(60.0, 50.0));
+        assert!(
+            state.tile.elements()[0]
+                .endpoints()
+                .unwrap()
+                .1
+                .distance_to(&Coordinate::new(100.0, 50.0))
+                < 1e-9
+        );
+        state
+            .tile
+            .try_add(TileElement::Line {
+                p0: Coordinate::new(40.0, 10.0),
+                p1: Coordinate::new(40.0, 90.0),
+            })
+            .unwrap();
+        state.selected = Some(0);
+        state.set_tool(PatternEditorTool::Trim);
+        state.click_tile(Coordinate::new(40.0, 50.0));
+        state.click_tile(Coordinate::new(80.0, 50.0));
+        assert!(
+            state.tile.elements()[0]
+                .endpoints()
+                .unwrap()
+                .0
+                .distance_to(&Coordinate::new(40.0, 50.0))
+                < 1e-9
+        );
+        assert_eq!(state.tile.style(0).name, "Hidden");
+        assert!(state.pending_points.is_empty());
+    }
+
+    #[test]
+    fn circle_and_spline_creation_preserve_native_geometry() {
+        let mut state = PatternEditorState::default();
+        state.set_tool(PatternEditorTool::Circle);
+        state.click_tile(Coordinate::new(50.0, 50.0));
+        state.click_tile(Coordinate::new(60.0, 50.0));
+        assert!(
+            matches!(state.tile.elements()[0], TileElement::Arc { radius, end_angle, .. } if radius == 10.0 && end_angle == std::f64::consts::TAU)
+        );
+        state.set_tool(PatternEditorTool::Spline);
+        let control = [
+            Coordinate::new(10.0, 10.0),
+            Coordinate::new(30.0, 80.0),
+            Coordinate::new(70.0, 20.0),
+            Coordinate::new(90.0, 90.0),
+        ];
+        for point in control {
+            state.click_tile(point);
+        }
+        assert_eq!(state.tile.elements()[1], TileElement::Spline { control });
+        assert!(state.pending_points.is_empty());
+    }
+
+    #[test]
+    fn point_tool_places_dots_selects_them_and_refuses_the_edge() {
+        let mut state = PatternEditorState::default();
+        state.set_tool(PatternEditorTool::Point);
+        state.click_tile(Coordinate::new(25.0, 25.0));
+        state.click_tile(Coordinate::new(75.0, 60.0));
+        assert_eq!(
+            state.tile.elements(),
+            &[
+                TileElement::Point {
+                    at: Coordinate::new(25.0, 25.0)
+                },
+                TileElement::Point {
+                    at: Coordinate::new(75.0, 60.0)
+                }
+            ]
+        );
+        assert!(state.error.is_none());
+        // Each click commits at once; nothing is left pending.
+        assert!(state.pending_points.is_empty());
+        // The tile edge is refused (it would double across repeats).
+        state.click_tile(Coordinate::new(0.0, 40.0));
+        assert_eq!(state.tile.elements().len(), 2);
+        assert!(state.error.is_some());
+        // Select can pick a lone point.
+        state.set_tool(PatternEditorTool::Select);
+        state.click_tile(Coordinate::new(76.0, 61.0));
+        assert_eq!(state.selected, Some(1));
+        // Trim/Extend refuse it rather than corrupting the tile.
+        state.set_tool(PatternEditorTool::Trim);
+        state.click_tile(Coordinate::new(100.0, 60.0));
+        state.click_tile(Coordinate::new(75.0, 60.0));
+        assert!(state.error.is_some());
+        assert_eq!(state.tile.elements().len(), 2);
+    }
+
+    #[test]
+    fn apply_acknowledgment_controls_reset_baseline_and_ignores_old_sessions() {
+        let ctx = egui::Context::default();
+        let library = library_with_tile();
+        let output = render(&ctx, Some("Drawn Tile"), &library);
+        let labels = visible_text(&output);
+        assert!(labels.contains("Cancel") && labels.contains("Reset") && labels.contains("Apply"));
+        let initial = state(&ctx);
+        let mut draft = initial.clone();
+        draft.tile = PatternTile::new_square(25.0);
+        ctx.data_mut(|data| {
+            data.insert_temp(
+                egui::Id::new(SESSION_ID),
+                ("Drawn Tile".to_string(), draft.clone()),
+            )
+        });
+        apply_result(
+            &ctx,
+            draft.session_id + 1,
+            &draft.tile,
+            draft.chord_tolerance_mm,
+            Ok("Wrong session".into()),
+        );
+        assert_eq!(state(&ctx).name, "Drawn Tile");
+        apply_result(
+            &ctx,
+            draft.session_id,
+            &draft.tile,
+            draft.chord_tolerance_mm,
+            Err("Rejected".into()),
+        );
+        let mut rejected = state(&ctx);
+        rejected.restore_saved();
+        assert_eq!(rejected.tile, initial.tile);
+        // Simulate another edit after enqueueing Apply but before its acknowledgment.
+        ctx.data_mut(|data| {
+            let mut newer = draft.clone();
+            newer.tile = PatternTile::new_square(35.0);
+            data.insert_temp(egui::Id::new(SESSION_ID), ("Drawn Tile".to_string(), newer));
+        });
+        apply_result(
+            &ctx,
+            draft.session_id,
+            &draft.tile,
+            draft.chord_tolerance_mm,
+            Ok("Drawn Tile".into()),
+        );
+        let mut accepted = state(&ctx);
+        assert_eq!(accepted.tile, PatternTile::new_square(35.0));
+        accepted.tile = PatternTile::new_square(50.0);
+        accepted.restore_saved();
+        assert_eq!(accepted.tile, draft.tile);
+    }
+
+    /// A solid entry has nothing to edit, so the editor must say so plainly and
+    /// offer a way out -- not report a tile-conversion failure for geometry that
+    /// was never missing, and not open a draft that would overwrite Solid.
+    #[test]
+    fn a_solid_entry_says_it_has_no_tile_and_never_mutates_the_original() {
+        let ctx = egui::Context::default();
+        let library = TestCatalog {
+            patterns: vec![FillPatternDefData {
+                name: "Solid".into(),
+                def: FillPatternDef { lines: Vec::new() },
+                source_tile: None,
+                solid: true,
+            }],
+        };
+        let before = library.clone();
+        let output = render(&ctx, Some("Solid"), &library);
+
+        let text = visible_text(&output);
+        assert!(
+            text.contains("Solid has no tile to edit"),
+            "the note must say why there is nothing to edit: {text}"
+        );
+        assert!(
+            text.contains("New pattern"),
+            "offers a fresh pattern: {text}"
+        );
+        assert!(
+            text.contains("Edit a copy"),
+            "offers an editable copy: {text}"
+        );
+
+        let editor = state(&ctx);
+        assert_eq!(
+            editor.document_name, None,
+            "Apply must ADD a pattern; retargeting Solid would overwrite it"
+        );
+        assert_ne!(
+            editor.name, "Solid",
+            "the draft carries a copy name, not the original's"
+        );
+        assert_eq!(library, before, "opening Solid never mutates the library");
+    }
+
+    /// The Export to menu lists DWG only when the host can write one.
+    #[test]
+    fn no_dwg_item_without_host_support() {
+        let ctx = egui::Context::default();
+        let host = test_host(false);
+        let mut state = PatternEditorState::default();
+        let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| state.export_menu(ui, &host));
+        });
+        let text = visible_text(&output);
+        assert!(!text.contains("AutoCAD drawing"), "no DWG item: {text}");
+        assert!(!text.contains("DWG:"), "no DWG note either: {text}");
+        assert!(text.contains("SVG  scalable"), "other formats stay: {text}");
+    }
+
+    #[test]
+    fn dwg_item_is_listed_when_the_host_can_write_one() {
+        let ctx = egui::Context::default();
+        let host = test_host(true);
+        let mut state = PatternEditorState::default();
+        let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| state.export_menu(ui, &host));
+        });
+        let text = visible_text(&output);
+        assert!(text.contains("AutoCAD drawing"), "DWG item: {text}");
+    }
+
+    /// Export to DWG asks the app for the write. The event carries the drawn
+    /// tile, the name, the tolerance and the path; the editor compiles nothing.
+    #[test]
+    fn dwg_export_request_carries_the_tile_not_compiled_hatch() {
+        assert!(
+            PatternEditorState::default().dwg_export_name().is_none(),
+            "an empty tile cannot export"
+        );
+        let mut state = PatternEditorState::default();
+        state.name = "Brick".into();
+        state.chord_tolerance_mm = 0.02;
+        state
+            .tile
+            .try_add(TileElement::Line {
+                p0: Coordinate::new(0.0, 0.0),
+                p1: Coordinate::new(10.0, 0.0),
+            })
+            .unwrap();
+        let name = state
+            .dwg_export_name()
+            .expect("a named, drawn tile can export");
+        let path = PathBuf::from("brick.dwg");
+        assert_eq!(
+            state.dwg_event(name, path.clone()),
+            HatchEvent::ExportDwg {
+                name: "Brick".into(),
+                tile: state.tile.clone(),
+                chord_tolerance_mm: 0.02,
+                path,
+            },
+        );
+    }
+
+    fn library_with_tile() -> TestCatalog {
+        let mut tile = PatternTile::new_rectangular(80.0, 40.0);
+        tile.try_add(TileElement::Line {
+            p0: Coordinate::new(0.0, 20.0),
+            p1: Coordinate::new(80.0, 20.0),
+        })
+        .unwrap();
+        tile.try_add(TileElement::Arc {
+            center: Coordinate::new(40.0, 20.0),
+            radius: 10.0,
+            start_angle: 0.0,
+            end_angle: std::f64::consts::PI,
+        })
+        .unwrap();
+        TestCatalog {
+            patterns: vec![FillPatternDefData {
+                name: "Drawn Tile".into(),
+                def: crate::model::editor::to_fill_pattern_def(&tile, 0.05),
+                source_tile: Some(tile),
+
+                solid: false,
+            }],
+        }
+    }
+
+    fn render(
+        ctx: &egui::Context,
+        editing: Option<&str>,
+        library: &TestCatalog,
+    ) -> egui::FullOutput {
+        let host = test_host(false);
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            render_viewport(
+                ui,
+                &HatchEditorRequest {
+                    editing: editing.map(str::to_owned),
+                    copy: false,
+                    retargets: false,
+                },
+                &host,
+                library,
+                TileUnitPreference::Centimeters,
+            );
+        })
+    }
+
+    fn state(ctx: &egui::Context) -> PatternEditorState {
+        ctx.data(|data| {
+            data.get_temp::<(String, PatternEditorState)>(egui::Id::new(SESSION_ID))
+                .unwrap()
+                .1
+        })
+    }
+
+    fn visible_text(output: &egui::FullOutput) -> String {
+        fn append(shape: &egui::Shape, text: &mut String) {
+            match shape {
+                egui::Shape::Text(shape) => {
+                    text.push_str(shape.galley.text());
+                    text.push('\n');
+                }
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        append(shape, text);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut text = String::new();
+        for shape in &output.shapes {
+            append(&shape.shape, &mut text);
+        }
+        text
+    }
+
+    #[test]
+    fn existing_request_draws_the_exact_source_tile_and_both_canvases() {
+        let ctx = egui::Context::default();
+        let library = library_with_tile();
+        let output = render(&ctx, Some("drawn tile"), &library);
+        let loaded = state(&ctx);
+        assert_eq!(loaded.name, "Drawn Tile");
+        assert_eq!(
+            loaded.tile,
+            *library.patterns[0].source_tile.as_ref().unwrap()
+        );
+        assert_eq!(loaded.preview_tile(), &loaded.tile);
+        assert!(loaded.continuation_ready_at.iter().any(Option::is_some));
+        let text = visible_text(&output);
+        assert!(text.contains("Pattern Editor"), "{text}");
+        assert!(text.contains("Tiled Pattern Preview"), "{text}");
+        assert!(!text.contains("Pattern source geometry unavailable"));
+        // Opening and drawing never changes the document library.
+        assert_eq!(library, library_with_tile());
+    }
+
+    fn render_request(ctx: &egui::Context, request: HatchEditorRequest, library: &TestCatalog) {
+        let host = test_host(false);
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            render_viewport(
+                ui,
+                &request,
+                &host,
+                library,
+                TileUnitPreference::Centimeters,
+            );
+        });
+    }
+
+    #[test]
+    fn list_copy_opens_an_unsaved_copy_of_the_drawn_tile_under_a_fresh_name() {
+        let ctx = egui::Context::default();
+        let library = library_with_tile();
+        render_request(
+            &ctx,
+            HatchEditorRequest {
+                editing: Some("Drawn Tile".into()),
+                retargets: false,
+                copy: true,
+            },
+            &library,
+        );
+        let copy = state(&ctx);
+        assert_eq!(copy.name, "Drawn Tile copy");
+        assert_eq!(copy.document_name, None, "Apply must add it, not overwrite");
+        assert_eq!(
+            copy.tile,
+            *library.patterns[0].source_tile.as_ref().unwrap()
+        );
+        assert!(
+            !copy.is_dirty(),
+            "a freshly opened copy has nothing to lose"
+        );
+        // A copy and an in-place edit of the same pattern are different sessions.
+        render_request(
+            &ctx,
+            HatchEditorRequest {
+                editing: Some("Drawn Tile".into()),
+                retargets: false,
+                copy: false,
+            },
+            &library,
+        );
+        assert_eq!(state(&ctx).document_name.as_deref(), Some("Drawn Tile"));
+    }
+
+    #[test]
+    fn list_new_opens_a_blank_tile_with_a_unique_name_and_edits_make_it_dirty() {
+        let ctx = egui::Context::default();
+        let mut library = library_with_tile();
+        library.patterns[0].name = "New Pattern".into();
+        render_request(
+            &ctx,
+            HatchEditorRequest {
+                editing: None,
+                retargets: false,
+                copy: false,
+            },
+            &library,
+        );
+        let mut fresh = state(&ctx);
+        assert_eq!(fresh.name, "New Pattern 2");
+        assert!(fresh.tile.elements().is_empty());
+        assert!(!fresh.is_dirty());
+        fresh.set_tool(PatternEditorTool::Line);
+        fresh.click_tile(Coordinate::new(10.0, 10.0));
+        fresh.click_tile(Coordinate::new(40.0, 40.0));
+        assert!(fresh.is_dirty());
+        fresh.mark_saved();
+        assert!(!fresh.is_dirty());
+    }
+
+    #[test]
+    fn pattern_without_source_opens_an_editable_exact_copy() {
+        let ctx = egui::Context::default();
+        // Tile-less, built from line families only: the path a `.pat` import
+        // takes, which has no drawn source to reopen.
+        let library = TestCatalog {
+            patterns: vec![hatch_entry("Brick")],
+        };
+        let before = library.clone();
+        let output = render(&ctx, Some("Brick"), &library);
+        let copy = state(&ctx);
+        assert_eq!(copy.name, "Brick copy");
+        assert_eq!(copy.document_name, None, "Apply must add a new pattern");
+        assert!(!copy.tile.elements().is_empty());
+        assert_eq!(
+            crate::model::editor::validate_exportable(
+                &copy.tile,
+                copy.tile.width,
+                copy.tile.height
+            ),
+            Vec::<usize>::new()
+        );
+        let text = visible_text(&output);
+        assert!(text.contains("editing a copy"), "{text}");
+        assert!(
+            text.contains("Pattern Editor") && text.contains("Tiled Pattern Preview"),
+            "{text}"
+        );
+        assert!(!text.contains("unavailable"), "{text}");
+        assert_eq!(library, before, "the original is never mutated");
+    }
+
+    #[test]
+    fn copy_name_avoids_existing_names() {
+        let ctx = egui::Context::default();
+        let mut library = TestCatalog {
+            patterns: vec![hatch_entry("Brick")],
+        };
+        library.patterns.push(hatch_entry("Brick copy"));
+        render(&ctx, Some("Brick"), &library);
+        assert_eq!(state(&ctx).name, "Brick copy 2");
+    }
+
+    #[test]
+    fn unconvertible_pattern_falls_back_to_a_blank_editor_with_a_message() {
+        let ctx = egui::Context::default();
+        let mut library = library_with_tile();
+        library.patterns[0].source_tile = None;
+        for name in ["Drawn Tile", "Missing"] {
+            reset(&ctx);
+            let output = render(&ctx, Some(name), &library);
+            let text = visible_text(&output);
+            assert!(
+                text.contains("cannot be turned into a drawn tile"),
+                "{text}"
+            );
+            assert!(text.contains("New pattern"), "{text}");
+            assert!(text.contains("Pattern Editor"), "never a dead end: {text}");
+            let blank = state(&ctx);
+            assert_eq!(blank.tile, PatternTile::new_square(100.0));
+            assert_eq!(blank.document_name, None);
+        }
+    }
+
+    #[test]
+    fn new_pattern_button_state_clears_the_draft_and_picks_a_free_name() {
+        let mut draft = PatternEditorState::new_square("Old", 40.0);
+        draft
+            .tile
+            .try_add(TileElement::Line {
+                p0: Coordinate::new(0.0, 0.0),
+                p1: Coordinate::new(10.0, 0.0),
+            })
+            .unwrap();
+        draft.reset_to_blank("New Pattern".into());
+        assert_eq!(draft.tile, PatternTile::new_square(100.0));
+        assert_eq!(draft.name, "New Pattern");
+    }
+
+    #[test]
+    fn repeated_frames_keep_draft_edits_and_reset_reloads_the_source() {
+        let ctx = egui::Context::default();
+        let library = library_with_tile();
+        render(&ctx, Some("Drawn Tile"), &library);
+        let mut draft = state(&ctx);
+        draft.preview_zoom = 2.0;
+        draft
+            .tile
+            .try_add(TileElement::Line {
+                p0: Coordinate::new(10.0, 10.0),
+                p1: Coordinate::new(20.0, 10.0),
+            })
+            .unwrap();
+        let expected = draft.tile.clone();
+        ctx.data_mut(|data| {
+            data.insert_temp(egui::Id::new(SESSION_ID), ("Drawn Tile".to_owned(), draft));
+        });
+        render(&ctx, Some("Drawn Tile"), &library);
+        assert_eq!(state(&ctx).tile, expected);
+        assert_eq!(state(&ctx).preview_zoom, 2.0);
+        reset(&ctx);
+        render(&ctx, Some("Drawn Tile"), &library);
+        assert_eq!(
+            state(&ctx).tile,
+            *library.patterns[0].source_tile.as_ref().unwrap()
+        );
+        render(&ctx, None, &library);
+        let new = state(&ctx);
+        assert_eq!(new.name, "New Pattern");
+        assert_eq!(new.tile, PatternTile::new_square(100.0));
+    }
+}

@@ -67,7 +67,7 @@ pub enum HatchEvent {
     /// Write one pattern to an AutoCAD DWG file as a sample hatch.
     ///
     /// The tile travels, not its compiled hatch lines: compiling a tile can
-    /// take a while, and the host does it on its worker thread (ADR 0015).
+    /// take a while, and the host does it on its worker thread.
     ExportDwg {
         /// The pattern's name, written into the DWG.
         name: String,
