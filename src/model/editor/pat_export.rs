@@ -121,6 +121,11 @@ pub fn family_contains_point(line: &FillPatternLine, point: Coordinate, tol_mm: 
         return true;
     }
     let mut phase = along.rem_euclid(period);
+    // A point a rounding error before a dash's start wraps to just under the
+    // full period; that is the dash's start, not the gap before it.
+    if period - phase <= tol_mm {
+        phase = 0.0;
+    }
     for dash in &line.dash_lengths {
         let len = dash.abs();
         if phase < len {

@@ -21,14 +21,23 @@
 //! tile is comfortable to edit), and draws every chord of every family
 //! inside it as an exact `Line` element.
 //!
-//! Single-angle families, crosshatches (0/90, 45/135, ...) and mixtures with
-//! compatible spacing all convert.
+//! Dashed families convert as individual segments: one `Line` element per
+//! drawn dash, clipped to the tile. A dot (a zero-length dash) becomes a
+//! `Point` element, or a very short `Line` when it sits on a tile edge, where
+//! a `Point` is refused. A tile repeats a dashed family only when its edges
+//! are whole multiples of the spacing and of the dash period (see
+//! [`translation_ok`]), so the search also tries those multiples.
 //!
 //! ## What does not (and why)
 //!
-//! - Dashed families: a dash phase would need to line up with the tile edge
-//!   to be reproduced as drawn lines, and the repeat can become very long.
+//! - Dashed families whose dashes do not repeat in any rectangular tile within
+//!   the search limits, and dashed families whose exact tile would hold more
+//!   than [`MAX_DASH_ELEMENTS`] elements. The whole pattern is then imported
+//!   **solid**: the same lines, with no dashes. The model cannot keep those
+//!   dashes exactly, so this is the one place the import draws geometry the
+//!   original does not have.
 //! - Families with no spacing, or spacing under [`MIN_SPACING_MM`].
+//! - Dash patterns whose dashes have no length at all.
 //! - Mixtures that share no common tile within the search limits (for example
 //!   0.1 mm and 7.3 mm spacings, or two unrelated slopes).
 //! - Anything needing more than [`MAX_CHORDS`] lines or a tile over
@@ -46,10 +55,10 @@
 
 use super::convert::to_fill_pattern_def;
 use super::pat_export::pattern_contains_point;
-use super::tile::{PatternTile, TileElement};
+use super::tile::{BOUNDARY_EPSILON_MM, PatternTile, TileElement};
 use super::{DEFAULT_CHORD_TOLERANCE_MM, is_exportable_direction};
 use crate::model::Coordinate;
-use crate::model::fill::FillPatternDef;
+use crate::model::fill::{FillPatternDef, FillPatternLine};
 
 /// Spacings below this cannot be told apart from float noise.
 pub const MIN_SPACING_MM: f64 = 0.05;
@@ -57,24 +66,32 @@ pub const MIN_SPACING_MM: f64 = 0.05;
 pub const MAX_TILE_MM: f64 = 400.0;
 /// Most lines a converted tile may hold.
 pub const MAX_CHORDS: usize = 600;
+/// Most elements a tile may hold when any family is dashed. A dashed tile
+/// draws one element per dash, so a dash that is tiny next to the tile hits
+/// this limit quickly.
+pub const MAX_DASH_ELEMENTS: usize = 2000;
+/// Length of the short segment that stands in for a dot on a tile edge.
+const EDGE_DOT_LENGTH_MM: f64 = 5e-7;
 /// Smallest comfortable tile edge; smaller solutions are only used if nothing
 /// larger fits.
 const COMFORT_TILE_MM: f64 = 5.0;
-/// Whole multiples of each family's minimal tile edge to try.
+/// Whole multiples of each continuous family's minimal tile edge to try.
 const MAX_MULTIPLE: usize = 12;
+/// Whole multiples of each dashed family's line spacing or dash period to try.
+const MAX_DASH_MULTIPLE: usize = 24;
 
 /// Why a pattern could not be turned into an editable tile.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CopyTileError {
     /// The pattern has no line families at all.
     Empty,
-    /// A family is dashed.
+    /// A family's dash pattern has no length, so it cannot repeat.
     Dashed,
     /// A family has no spacing between lines, or one too small to be real.
     NoSpacing,
     /// No common rectangular tile reproduces every family.
     NoCommonTile,
-    /// The exact tile would be too large or hold too many lines.
+    /// The exact tile would be too large or hold too many elements.
     TooLarge,
     /// The built tile failed the exactness check (never returned as a guess).
     NotExact,
@@ -84,7 +101,7 @@ impl std::fmt::Display for CopyTileError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Empty => "it has no lines",
-            Self::Dashed => "it uses dashed lines",
+            Self::Dashed => "its dash pattern has no length",
             Self::NoSpacing => "its line spacing is missing or too small",
             Self::NoCommonTile => "its lines do not repeat in one simple tile",
             Self::TooLarge => "an exact copy would be too large",
@@ -93,52 +110,124 @@ impl std::fmt::Display for CopyTileError {
     }
 }
 
+/// The drawn runs of one dash period. A dot is a run with `start == end`.
+struct Dashes {
+    period: f64,
+    runs: Vec<(f64, f64)>,
+}
+
 struct Family {
     dir: (f64, f64),
     normal: (f64, f64),
-    /// Offset of the line set along `normal`, `c0 + k * spacing`.
+    /// Signed distance of the line through `origin`, measured along `normal`.
     c0: f64,
+    /// Distance between neighbouring lines. Always positive.
     spacing: f64,
-    /// Minimal tile width/height that map this family onto itself.
-    min_w: Option<f64>,
-    min_h: Option<f64>,
+    origin: (f64, f64),
+    /// Offset from line `k` to line `k + 1`, flipped so that `step . normal`
+    /// is `spacing`. Line `k` passes through `origin + k * step`.
+    step: (f64, f64),
+    /// `None` for a continuous family.
+    dashes: Option<Dashes>,
+}
+
+/// One drawn piece of a family inside a box.
+enum Piece {
+    Run(Coordinate, Coordinate),
+    Dot(Coordinate),
+}
+
+fn decode_dashes(lengths: &[f64]) -> Result<Dashes, CopyTileError> {
+    let period: f64 = lengths.iter().map(|d| d.abs()).sum();
+    if !period.is_finite() || period < 1e-9 {
+        return Err(CopyTileError::Dashed);
+    }
+    let mut start = 0.0;
+    let mut runs = Vec::new();
+    for &dash in lengths {
+        if dash > 0.0 {
+            runs.push((start, start + dash));
+        } else if dash == 0.0 {
+            runs.push((start, start));
+        }
+        start += dash.abs();
+    }
+    Ok(Dashes { period, runs })
 }
 
 fn families(def: &FillPatternDef) -> Result<Vec<Family>, CopyTileError> {
     if def.lines.is_empty() {
         return Err(CopyTileError::Empty);
     }
-    def.lines
-        .iter()
-        .map(|line| {
-            if !line.dash_lengths.is_empty() {
-                return Err(CopyTileError::Dashed);
-            }
-            let (sin, cos) = line.angle.sin_cos();
-            let normal = (-sin, cos);
-            let step = line.offset.x() * normal.0 + line.offset.y() * normal.1;
-            let spacing = step.abs();
-            if !spacing.is_finite() || spacing < MIN_SPACING_MM {
-                return Err(CopyTileError::NoSpacing);
-            }
-            let c0 = line.origin.x() * normal.0 + line.origin.y() * normal.1;
-            Ok(Family {
-                dir: (cos, sin),
-                normal,
-                c0,
-                spacing,
-                min_w: (sin.abs() > 1e-9).then(|| spacing / sin.abs()),
-                min_h: (cos.abs() > 1e-9).then(|| spacing / cos.abs()),
-            })
-        })
-        .collect()
+    def.lines.iter().map(family).collect()
 }
 
-fn is_multiple(value: f64, unit: Option<f64>) -> bool {
-    unit.is_none_or(|unit| {
-        let ratio = value / unit;
-        (ratio - ratio.round()).abs() < 1e-6 && ratio.round() >= 1.0
+fn family(line: &FillPatternLine) -> Result<Family, CopyTileError> {
+    let (sin, cos) = line.angle.sin_cos();
+    let normal = (-sin, cos);
+    let (dx, dy) = (line.offset.x(), line.offset.y());
+    let signed = dx * normal.0 + dy * normal.1;
+    let spacing = signed.abs();
+    if !spacing.is_finite() || spacing < MIN_SPACING_MM {
+        return Err(CopyTileError::NoSpacing);
+    }
+    let flip = signed.signum();
+    let dashes = if line.dash_lengths.is_empty() {
+        None
+    } else {
+        Some(decode_dashes(&line.dash_lengths)?)
+    };
+    Ok(Family {
+        dir: (cos, sin),
+        normal,
+        c0: line.origin.x() * normal.0 + line.origin.y() * normal.1,
+        spacing,
+        origin: (line.origin.x(), line.origin.y()),
+        step: (flip * dx, flip * dy),
+        dashes,
     })
+}
+
+/// Whether translating the whole family by `t` maps it onto itself. The lines
+/// must land on lines (`t . normal` a whole number of spacings), and for a
+/// dashed family the dashes must land on dashes (the shift along the line,
+/// after accounting for the line change, a whole number of dash periods).
+fn translation_ok(f: &Family, t: (f64, f64)) -> bool {
+    let across = (t.0 * f.normal.0 + t.1 * f.normal.1) / f.spacing;
+    let lines = across.round();
+    if (across - lines).abs() > 1e-6 {
+        return false;
+    }
+    match &f.dashes {
+        None => true,
+        Some(dashes) => {
+            let along = ((t.0 - lines * f.step.0) * f.dir.0 + (t.1 - lines * f.step.1) * f.dir.1)
+                / dashes.period;
+            (along - along.round()).abs() <= 1e-6
+        }
+    }
+}
+
+/// Translation lengths along one tile axis that can map `f` onto itself.
+/// Every candidate is checked later by [`translation_ok`]; this only lists
+/// whole multiples of the family's spacing, or of its dash period when the
+/// family runs parallel to the axis.
+fn axis_candidates(f: &Family, axis: (f64, f64)) -> Vec<f64> {
+    let across = (f.normal.0 * axis.0 + f.normal.1 * axis.1).abs();
+    let along = (f.dir.0 * axis.0 + f.dir.1 * axis.1).abs();
+    match &f.dashes {
+        None if across > 1e-9 => (1..=MAX_MULTIPLE)
+            .map(|m| m as f64 * f.spacing / across)
+            .collect(),
+        None => Vec::new(),
+        Some(_) if across > 1e-9 => (1..=MAX_DASH_MULTIPLE)
+            .map(|m| m as f64 * f.spacing / across)
+            .collect(),
+        Some(dashes) if along > 1e-9 => (1..=MAX_DASH_MULTIPLE)
+            .map(|m| m as f64 * dashes.period / along)
+            .collect(),
+        Some(_) => Vec::new(),
+    }
 }
 
 fn dedup(mut values: Vec<f64>) -> Vec<f64> {
@@ -148,16 +237,16 @@ fn dedup(mut values: Vec<f64>) -> Vec<f64> {
 }
 
 fn candidate_tiles(fams: &[Family]) -> Vec<(f64, f64)> {
-    let multiples = |pick: fn(&Family) -> Option<f64>| {
+    let edges = |axis: (f64, f64)| {
         dedup(
             fams.iter()
-                .filter_map(pick)
-                .flat_map(|unit| (1..=MAX_MULTIPLE).map(move |m| unit * m as f64))
+                .flat_map(|f| axis_candidates(f, axis))
+                .filter(|v| *v <= MAX_TILE_MM)
                 .collect(),
         )
     };
-    let mut widths = multiples(|f| f.min_w);
-    let mut heights = multiples(|f| f.min_h);
+    let mut widths = edges((1.0, 0.0));
+    let mut heights = edges((0.0, 1.0));
     // An unconstrained edge (all-horizontal or all-vertical patterns) may be
     // anything; reuse the constrained edge's sizes so the tile is squarish.
     if widths.is_empty() {
@@ -172,8 +261,8 @@ fn candidate_tiles(fams: &[Family]) -> Vec<(f64, f64)> {
         .filter(|(w, h)| *w <= MAX_TILE_MM && *h <= MAX_TILE_MM)
         .filter(|(w, h)| {
             fams.iter().all(|f| {
-                is_multiple(*w, f.min_w)
-                    && is_multiple(*h, f.min_h)
+                translation_ok(f, (*w, 0.0))
+                    && translation_ok(f, (0.0, *h))
                     && is_exportable_direction(f.dir, *w, *h)
             })
         })
@@ -225,28 +314,157 @@ fn clip_line(f: &Family, c: f64, w: f64, h: f64) -> Option<(Coordinate, Coordina
     (!on_top && !on_right).then_some((a, b))
 }
 
-fn build_tile(fams: &[Family], w: f64, h: f64) -> Result<PatternTile, CopyTileError> {
+/// Parameter range of `base + t * dir` inside `[0,w] x [0,h]`.
+fn line_span(base: (f64, f64), dir: (f64, f64), w: f64, h: f64) -> Option<(f64, f64)> {
+    let (mut lo, mut hi) = (f64::NEG_INFINITY, f64::INFINITY);
+    for (b, d, limit) in [(base.0, dir.0, w), (base.1, dir.1, h)] {
+        if d.abs() < 1e-12 {
+            if b < -1e-9 || b > limit + 1e-9 {
+                return None;
+            }
+        } else {
+            let (t0, t1) = ((0.0 - b) / d, (limit - b) / d);
+            lo = lo.max(t0.min(t1));
+            hi = hi.min(t0.max(t1));
+        }
+    }
+    (hi >= lo).then_some((lo, hi))
+}
+
+fn point_on(base: (f64, f64), dir: (f64, f64), t: f64) -> Coordinate {
+    Coordinate::new(base.0 + dir.0 * t, base.1 + dir.1 * t)
+}
+
+/// Every drawn piece of `f` inside `[0,w] x [0,h]`, or `TooLarge` once there
+/// are more than `limit`. Continuous families yield their clipped chords;
+/// dashed families yield one run per dash and one dot per zero-length dash.
+fn family_pieces(f: &Family, w: f64, h: f64, limit: usize) -> Result<Vec<Piece>, CopyTileError> {
+    let projections: Vec<f64> = [(0.0, 0.0), (w, 0.0), (0.0, h), (w, h)]
+        .iter()
+        .map(|c| c.0 * f.normal.0 + c.1 * f.normal.1)
+        .collect();
+    let lo = projections.iter().copied().fold(f64::INFINITY, f64::min);
+    let hi = projections
+        .iter()
+        .copied()
+        .fold(f64::NEG_INFINITY, f64::max);
+    let k_lo = ((lo - f.c0) / f.spacing).ceil() as i64 - 1;
+    let k_hi = ((hi - f.c0) / f.spacing).floor() as i64 + 1;
+    let mut pieces = Vec::new();
+    for k in k_lo..=k_hi {
+        match &f.dashes {
+            None => {
+                let c = f.c0 + k as f64 * f.spacing;
+                if let Some((p0, p1)) = clip_line(f, c, w, h) {
+                    pieces.push(Piece::Run(p0, p1));
+                }
+            }
+            Some(dashes) => {
+                let base = (
+                    f.origin.0 + k as f64 * f.step.0,
+                    f.origin.1 + k as f64 * f.step.1,
+                );
+                let Some((tlo, thi)) = line_span(base, f.dir, w, h) else {
+                    continue;
+                };
+                for &(start, end) in &dashes.runs {
+                    let first = ((tlo - end) / dashes.period).floor() as i64;
+                    let last = ((thi - start) / dashes.period).ceil() as i64;
+                    for p in first..=last {
+                        let t0 = p as f64 * dashes.period + start;
+                        if end > start {
+                            let t1 = p as f64 * dashes.period + end;
+                            let (s0, s1) = (t0.max(tlo), t1.min(thi));
+                            if s1 - s0 > 1e-9 {
+                                pieces.push(Piece::Run(
+                                    point_on(base, f.dir, s0),
+                                    point_on(base, f.dir, s1),
+                                ));
+                            }
+                        } else if t0 >= tlo - 1e-9 && t0 <= thi + 1e-9 {
+                            pieces.push(Piece::Dot(point_on(base, f.dir, t0)));
+                        }
+                        if pieces.len() > limit {
+                            return Err(CopyTileError::TooLarge);
+                        }
+                    }
+                }
+            }
+        }
+        if pieces.len() > limit {
+            return Err(CopyTileError::TooLarge);
+        }
+    }
+    Ok(pieces)
+}
+
+/// Whether a segment lies on the top or right edge. Such a segment repeats as
+/// the bottom or left edge of the neighbouring tile, so it is drawn once.
+fn on_far_edge(p0: Coordinate, p1: Coordinate, w: f64, h: f64) -> bool {
+    (p0.y() >= h - 1e-9 && p1.y() >= h - 1e-9) || (p0.x() >= w - 1e-9 && p1.x() >= w - 1e-9)
+}
+
+/// The element for one dot. The tile keeps each dot once, moved by whole tile
+/// repeats into `[0,w) x [0,h)`. A `Point` is refused on the tile boundary,
+/// so a dot there becomes a very short segment leaving the dot along the
+/// family direction (or along an axis, when that would leave the tile).
+fn dot_elements(at: Coordinate, dir: (f64, f64), w: f64, h: f64) -> Vec<TileElement> {
+    let mut x = at.x().rem_euclid(w);
+    let mut y = at.y().rem_euclid(h);
+    if x >= w {
+        x = 0.0;
+    }
+    if y >= h {
+        y = 0.0;
+    }
+    let eps = BOUNDARY_EPSILON_MM;
+    if x > eps && x < w - eps && y > eps && y < h - eps {
+        return vec![TileElement::Point {
+            at: Coordinate::new(x, y),
+        }];
+    }
+    let inside =
+        |q: (f64, f64)| q.0 >= -1e-12 && q.0 <= w + 1e-12 && q.1 >= -1e-12 && q.1 <= h + 1e-12;
+    let options = [
+        dir,
+        (-dir.0, -dir.1),
+        (1.0, 0.0),
+        (0.0, 1.0),
+        (-1.0, 0.0),
+        (0.0, -1.0),
+    ];
+    options
+        .iter()
+        .map(|d| (x + d.0 * EDGE_DOT_LENGTH_MM, y + d.1 * EDGE_DOT_LENGTH_MM))
+        .find(|q| inside(*q))
+        .map(|q| TileElement::Line {
+            p0: Coordinate::new(x, y),
+            p1: Coordinate::new(q.0, q.1),
+        })
+        .into_iter()
+        .collect()
+}
+
+fn build_tile(fams: &[Family], w: f64, h: f64, limit: usize) -> Result<PatternTile, CopyTileError> {
     let mut tile = PatternTile::new_rectangular(w, h);
-    let corners = [(0.0, 0.0), (w, 0.0), (0.0, h), (w, h)];
     let mut count = 0usize;
     for f in fams {
-        let proj: Vec<f64> = corners
-            .iter()
-            .map(|c| c.0 * f.normal.0 + c.1 * f.normal.1)
-            .collect();
-        let lo = proj.iter().copied().fold(f64::INFINITY, f64::min);
-        let hi = proj.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-        let k_lo = ((lo - f.c0) / f.spacing).ceil() as i64 - 1;
-        let k_hi = ((hi - f.c0) / f.spacing).floor() as i64 + 1;
-        for k in k_lo..=k_hi {
-            let c = f.c0 + k as f64 * f.spacing;
-            if let Some((p0, p1)) = clip_line(f, c, w, h) {
+        for piece in family_pieces(f, w, h, limit)? {
+            let elements = match piece {
+                Piece::Run(p0, p1) => {
+                    if on_far_edge(p0, p1, w, h) {
+                        continue;
+                    }
+                    vec![TileElement::Line { p0, p1 }]
+                }
+                Piece::Dot(at) => dot_elements(at, f.dir, w, h),
+            };
+            for element in elements {
                 count += 1;
-                if count > MAX_CHORDS {
+                if count > limit {
                     return Err(CopyTileError::TooLarge);
                 }
-                tile.try_add(TileElement::Line { p0, p1 })
-                    .map_err(|_| CopyTileError::NotExact)?;
+                tile.try_add(element).map_err(|_| CopyTileError::NotExact)?;
             }
         }
     }
@@ -256,68 +474,85 @@ fn build_tile(fams: &[Family], w: f64, h: f64) -> Result<PatternTile, CopyTileEr
     Ok(tile)
 }
 
-/// Both directions, sampled: every drawn chord lies on an original family,
-/// and every original line is reproduced across a block of tiles.
+/// Both directions, sampled: every drawn element lies on an original family,
+/// and every original piece is reproduced across a block of tiles.
 fn verify(original: &FillPatternDef, tile: &PatternTile) -> bool {
     const TOL: f64 = 1e-3;
     let compiled = to_fill_pattern_def(tile, DEFAULT_CHORD_TOLERANCE_MM);
     for element in tile.elements() {
-        let TileElement::Line { p0, p1 } = element else {
-            return false;
+        let samples: Vec<Coordinate> = match element {
+            TileElement::Line { p0, p1 } => (0..=4)
+                .map(|i| {
+                    let t = i as f64 / 4.0;
+                    Coordinate::new(
+                        p0.x() + (p1.x() - p0.x()) * t,
+                        p0.y() + (p1.y() - p0.y()) * t,
+                    )
+                })
+                .collect(),
+            TileElement::Point { at } => vec![*at],
+            _ => return false,
         };
-        for t in [0.0, 0.25, 0.5, 0.75, 1.0] {
-            let p = Coordinate::new(
-                p0.x() + (p1.x() - p0.x()) * t,
-                p0.y() + (p1.y() - p0.y()) * t,
-            );
-            if !pattern_contains_point(original, p, TOL) {
-                return false;
-            }
+        if samples
+            .iter()
+            .any(|p| !pattern_contains_point(original, *p, TOL))
+        {
+            return false;
         }
     }
     // Original -> compiled, over a 3 x 3 block of tiles.
-    let (bw, bh) = (3.0 * tile.width, 3.0 * tile.height);
     let fams = match families(original) {
         Ok(fams) => fams,
         Err(_) => return false,
     };
+    let (bw, bh) = (3.0 * tile.width, 3.0 * tile.height);
     for f in &fams {
-        let corners = [(0.0, 0.0), (bw, 0.0), (0.0, bh), (bw, bh)];
-        let proj: Vec<f64> = corners
-            .iter()
-            .map(|c| c.0 * f.normal.0 + c.1 * f.normal.1)
-            .collect();
-        let lo = proj.iter().copied().fold(f64::INFINITY, f64::min);
-        let hi = proj.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-        let k_lo = ((lo - f.c0) / f.spacing).ceil() as i64;
-        let k_hi = ((hi - f.c0) / f.spacing).floor() as i64;
-        for k in k_lo..=k_hi {
-            let c = f.c0 + k as f64 * f.spacing;
-            let Some((a, b)) = clip_line(f, c, bw, bh) else {
-                continue;
+        let Ok(pieces) = family_pieces(f, bw, bh, usize::MAX) else {
+            return false;
+        };
+        for piece in &pieces {
+            let samples: Vec<Coordinate> = match piece {
+                Piece::Run(p0, p1) => [0.1, 0.37, 0.5, 0.83]
+                    .iter()
+                    .map(|t| {
+                        Coordinate::new(
+                            p0.x() + (p1.x() - p0.x()) * t,
+                            p0.y() + (p1.y() - p0.y()) * t,
+                        )
+                    })
+                    .collect(),
+                Piece::Dot(at) => vec![*at],
             };
-            for t in [0.1, 0.37, 0.5, 0.83] {
-                let p = Coordinate::new(a.x() + (b.x() - a.x()) * t, a.y() + (b.y() - a.y()) * t);
-                if !pattern_contains_point(&compiled, p, TOL) {
-                    return false;
-                }
+            if samples
+                .iter()
+                .any(|p| !pattern_contains_point(&compiled, *p, TOL))
+            {
+                return false;
             }
         }
     }
     true
 }
 
-/// Turns `def` into an editable tile that reproduces it exactly, or says why
-/// that is not possible. See the module documentation for the rules.
-pub fn tile_from_fill_pattern_def(def: &FillPatternDef) -> Result<PatternTile, CopyTileError> {
+/// The first exact tile for `def` within the search limits.
+fn exact_tile(def: &FillPatternDef) -> Result<PatternTile, CopyTileError> {
     let fams = families(def)?;
+    let dashed = fams.iter().any(|f| f.dashes.is_some());
+    let limit = if dashed {
+        MAX_DASH_ELEMENTS
+    } else {
+        MAX_CHORDS
+    };
     let candidates = candidate_tiles(&fams);
     if candidates.is_empty() {
         return Err(CopyTileError::NoCommonTile);
     }
+    // A dashed pattern can overflow the element budget on the larger tiles
+    // and still fit a smaller one, so every candidate is tried.
+    let tried = if dashed { candidates.len() } else { 16 };
     let mut last = CopyTileError::NoCommonTile;
-    for (w, h) in candidates.into_iter().take(16) {
-        match build_tile(&fams, w, h) {
+    for (w, h) in candidates.into_iter().take(tried) {
+        match build_tile(&fams, w, h, limit) {
             Ok(tile) if verify(def, &tile) => return Ok(tile),
             Ok(_) => last = CopyTileError::NotExact,
             Err(error) => last = error,
@@ -326,9 +561,46 @@ pub fn tile_from_fill_pattern_def(def: &FillPatternDef) -> Result<PatternTile, C
     Err(last)
 }
 
+/// The same pattern with every dash removed, so each family is a continuous line.
+fn without_dashes(def: &FillPatternDef) -> FillPatternDef {
+    FillPatternDef {
+        lines: def
+            .lines
+            .iter()
+            .map(|line| FillPatternLine {
+                dash_lengths: Vec::new(),
+                ..line.clone()
+            })
+            .collect(),
+    }
+}
+
+/// Turns `def` into an editable tile that reproduces it exactly, or says why
+/// that is not possible. See the module documentation for the rules.
+///
+/// A pattern with dashes that cannot be drawn exactly within the limits is
+/// imported solid instead of failing: the tile then has the same lines but no
+/// dashes.
+pub fn tile_from_fill_pattern_def(def: &FillPatternDef) -> Result<PatternTile, CopyTileError> {
+    let error = match exact_tile(def) {
+        Ok(tile) => return Ok(tile),
+        Err(error) => error,
+    };
+    let has_dashes = def.lines.iter().any(|line| !line.dash_lengths.is_empty());
+    match error {
+        CopyTileError::TooLarge | CopyTileError::NoCommonTile | CopyTileError::NotExact
+            if has_dashes =>
+        {
+            exact_tile(&without_dashes(def)).map_err(|_| error)
+        }
+        _ => Err(error),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::editor::tile::PatternTile;
     use crate::model::fill::FillPatternLine;
     use std::f64::consts::{FRAC_PI_2, FRAC_PI_4};
 
@@ -389,10 +661,10 @@ mod tests {
             tile_from_fill_pattern_def(&def(Vec::new())),
             Err(CopyTileError::Empty)
         );
-        let mut dashed = family(0.0, 5.0, (0.0, 0.0));
-        dashed.dash_lengths = vec![2.0, -1.0];
+        let mut dashless = family(0.0, 5.0, (0.0, 0.0));
+        dashless.dash_lengths = vec![0.0, 0.0];
         assert_eq!(
-            tile_from_fill_pattern_def(&def(vec![dashed])),
+            tile_from_fill_pattern_def(&def(vec![dashless])),
             Err(CopyTileError::Dashed)
         );
         let mut flat = family(0.0, 5.0, (0.0, 0.0));
@@ -407,5 +679,185 @@ mod tests {
             family(30f64.to_radians(), 4.0, (0.0, 0.0)),
         ]);
         assert!(tile_from_fill_pattern_def(&unrelated).is_err());
+    }
+
+    /// The first family of a `.pat` text, parsed by the real importer.
+    fn pat_def(family_line: &str) -> FillPatternDef {
+        let text = format!("*TEST\n{family_line}\n");
+        crate::model::editor::parse_pat_text(&text)
+            .patterns
+            .into_iter()
+            .next()
+            .expect("one pattern")
+            .def
+    }
+
+    /// Period and drawn runs `(start, end)` of one dash list; a dot has
+    /// `start == end`. Written apart from the import code on purpose.
+    fn dash_runs(lengths: &[f64]) -> (f64, Vec<(f64, f64)>) {
+        if lengths.is_empty() {
+            return (1.0, vec![(0.0, 1.0)]);
+        }
+        let period: f64 = lengths.iter().map(|d| d.abs()).sum();
+        let mut start = 0.0;
+        let mut runs = Vec::new();
+        for &d in lengths {
+            if d > 0.0 {
+                runs.push((start, start + d));
+            } else if d == 0.0 {
+                runs.push((start, start));
+            }
+            start += d.abs();
+        }
+        (period, runs)
+    }
+
+    /// Parameter range over which the line `base + t * dir` is inside the box.
+    fn window_span(base: (f64, f64), dir: (f64, f64), w: f64, h: f64) -> Option<(f64, f64)> {
+        let (mut lo, mut hi) = (f64::NEG_INFINITY, f64::INFINITY);
+        for (b, d, limit) in [(base.0, dir.0, w), (base.1, dir.1, h)] {
+            if d.abs() < 1e-12 {
+                if b < -1e-9 || b > limit + 1e-9 {
+                    return None;
+                }
+            } else {
+                let (t0, t1) = (-b / d, (limit - b) / d);
+                lo = lo.max(t0.min(t1));
+                hi = hi.min(t0.max(t1));
+            }
+        }
+        (lo <= hi).then_some((lo, hi))
+    }
+
+    /// Points a pattern draws inside `[0,w] x [0,h]`, sampled at the start,
+    /// middle and end of every drawn run, so a dash that is off by a
+    /// fraction of a micrometre shows up.
+    fn drawn_samples(def: &FillPatternDef, w: f64, h: f64) -> Vec<Coordinate> {
+        let mut out = Vec::new();
+        for line in &def.lines {
+            let (sin, cos) = line.angle.sin_cos();
+            let dir = (cos, sin);
+            let normal = (-sin, cos);
+            let (ox, oy) = (line.origin.x(), line.origin.y());
+            let (dx, dy) = (line.offset.x(), line.offset.y());
+            let step = dx * normal.0 + dy * normal.1;
+            assert!(step.abs() > 1e-9, "test families need a spacing");
+            let c0 = ox * normal.0 + oy * normal.1;
+            let projections: Vec<f64> = [(0.0, 0.0), (w, 0.0), (0.0, h), (w, h)]
+                .iter()
+                .map(|c| c.0 * normal.0 + c.1 * normal.1)
+                .collect();
+            let lo = projections.iter().copied().fold(f64::INFINITY, f64::min);
+            let hi = projections
+                .iter()
+                .copied()
+                .fold(f64::NEG_INFINITY, f64::max);
+            let (a, b) = ((lo - c0) / step, (hi - c0) / step);
+            let (k_min, k_max) = (a.min(b).floor() as i64 - 2, a.max(b).ceil() as i64 + 2);
+            let (period, runs) = dash_runs(&line.dash_lengths);
+            for k in k_min..=k_max {
+                let (bx, by) = (ox + k as f64 * dx, oy + k as f64 * dy);
+                let Some((tlo, thi)) = window_span((bx, by), dir, w, h) else {
+                    continue;
+                };
+                for p in ((tlo / period).floor() as i64 - 1)..=((thi / period).ceil() as i64 + 1) {
+                    for &(start, end) in &runs {
+                        for t in [start, 0.5 * (start + end), end] {
+                            let t = p as f64 * period + t;
+                            if t >= tlo - 1e-9 && t <= thi + 1e-9 {
+                                out.push(Coordinate::new(bx + t * cos, by + t * sin));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Both directions: everything `original` draws in the window is drawn by
+    /// `copy` within 1e-6 mm, and the reverse.
+    fn assert_same_drawing(original: &FillPatternDef, copy: &FillPatternDef, w: f64, h: f64) {
+        for p in drawn_samples(original, w, h) {
+            assert!(
+                pattern_contains_point(copy, p, 1e-6),
+                "original draws {p:?} inside {w} x {h}, the round trip does not"
+            );
+        }
+        for p in drawn_samples(copy, w, h) {
+            assert!(
+                pattern_contains_point(original, p, 1e-6),
+                "round trip draws {p:?} inside {w} x {h}, the original does not"
+            );
+        }
+    }
+
+    /// Imports `source`, exports the tile again, and checks the drawing over
+    /// one tile repeat and over a 3 x 3 block of repeats.
+    fn import_round_trip(source: &FillPatternDef) -> PatternTile {
+        let tile =
+            tile_from_fill_pattern_def(source).unwrap_or_else(|e| panic!("import failed: {e}"));
+        let copy = to_fill_pattern_def(&tile, DEFAULT_CHORD_TOLERANCE_MM);
+        let (w, h) = (tile.width, tile.height);
+        assert_same_drawing(source, &copy, w, h);
+        assert_same_drawing(source, &copy, 3.0 * w, 3.0 * h);
+        tile
+    }
+
+    #[test]
+    fn dashed_import_survives_a_pat_text_round_trip() {
+        let source = pat_def("45, 0.176776695,0, 0,0.25, 0.125,-0.0625");
+        let tile = import_round_trip(&source);
+        let copy = to_fill_pattern_def(&tile, DEFAULT_CHORD_TOLERANCE_MM);
+        let text = crate::model::editor::pattern_def_to_pat_text("RT", "", &copy, None);
+        let reparsed = crate::model::editor::parse_pat_text(&text)
+            .patterns
+            .into_iter()
+            .next()
+            .expect("one pattern")
+            .def;
+        assert_same_drawing(&source, &reparsed, tile.width, tile.height);
+        assert_same_drawing(&source, &reparsed, 3.0 * tile.width, 3.0 * tile.height);
+    }
+
+    #[test]
+    fn ansi33_dashed_family_imports_as_segments_and_round_trips() {
+        let source = pat_def("45, 0.176776695,0, 0,0.25, 0.125,-0.0625");
+        let tile = import_round_trip(&source);
+        assert!(tile.elements().len() > 1);
+    }
+
+    #[test]
+    fn dash_dot_family_imports_with_dots_as_points() {
+        let source = pat_def("0, 0,0, 0,0.5, 0.25,-0.125,0,-0.125");
+        let tile = import_round_trip(&source);
+        assert!(
+            tile.elements()
+                .iter()
+                .any(|e| matches!(e, TileElement::Point { .. })),
+            "the dot should be a point element"
+        );
+    }
+
+    #[test]
+    fn dot_on_the_tile_edge_is_kept_as_a_short_segment() {
+        // The dot sits on the tile corner, where a Point is refused.
+        let source = pat_def("0, 0,0, 0,0.5, 0,-0.25");
+        let tile = import_round_trip(&source);
+        assert!(tile.elements().iter().any(|e| match e {
+            TileElement::Line { p0, p1 } => {
+                (p1.x() - p0.x()).hypot(p1.y() - p0.y()) <= 1e-6
+            }
+            _ => false,
+        }));
+    }
+
+    #[test]
+    fn dashes_over_the_element_budget_fall_back_to_solid_lines() {
+        // Dashes of 1.875 um: an exact tile would hold over 2000 of them.
+        let source = pat_def("45, 0.176776695,0, 0,0.25, 0.001875,-0.001875");
+        let tile = tile_from_fill_pattern_def(&source).expect("falls back, does not fail");
+        assert!(tile.elements().len() <= MAX_DASH_ELEMENTS);
+        import_round_trip(&without_dashes(&source));
     }
 }
