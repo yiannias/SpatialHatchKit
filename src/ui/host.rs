@@ -54,6 +54,13 @@ pub enum HatchEvent {
         /// into hatch lines.
         chord_tolerance_mm: f64,
     },
+    /// The user pressed OK on a saved pattern without changing it, so no
+    /// `Apply` ran. A `Close` follows. Hosts that tie the editor to something
+    /// that uses a pattern (a fill layer) point it at `name`.
+    Use {
+        /// The saved pattern that was chosen.
+        name: String,
+    },
     /// Remove a saved pattern from the library. The host decides whether it
     /// may be removed; see [`HatchHost::delete_blocker`].
     Delete {

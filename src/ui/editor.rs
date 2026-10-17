@@ -638,17 +638,27 @@ impl PatternEditorState {
     /// nothing was ever drawn): just close. Otherwise Apply is sent now and the
     /// close follows the answer (see `finish_ok`). `None` while an earlier
     /// Apply is still waiting.
-    pub(super) fn press_ok(&mut self) -> Option<crate::ui::HatchEvent> {
+    ///
+    /// Nothing changed on a pattern that is in the library: the host is told it
+    /// was chosen (`HatchEvent::Use`) before the close, so a layer that opened the
+    /// editor can follow a pattern picked from the list even though no Apply ran.
+    pub(super) fn press_ok(&mut self) -> Vec<crate::ui::HatchEvent> {
+        use crate::ui::HatchEvent;
         if self.apply_in_flight {
-            return None;
+            return Vec::new();
         }
         if !self.is_dirty() {
-            return Some(crate::ui::HatchEvent::Close);
+            let mut events = Vec::new();
+            if let Some(name) = &self.document_name {
+                events.push(HatchEvent::Use { name: name.clone() });
+            }
+            events.push(HatchEvent::Close);
+            return events;
         }
         self.error = None;
         let event = self.try_begin_apply();
         self.close_after_apply = event.is_some();
-        event
+        event.into_iter().collect()
     }
 
     /// Called every frame: once the Apply that OK started has been answered,
@@ -2467,10 +2477,8 @@ pub fn render_viewport(
                     ui.spacing_mut().item_spacing.x = 12.0;
                     let idle = !state.is_resizing() && !state.apply_in_flight();
                     // Right to left: OK is the rightmost, then Apply, then Cancel.
-                    if pill_button(ui, idle, "OK", APPLY_FILL).clicked()
-                        && let Some(event) = state.press_ok()
-                    {
-                        events.push(event);
+                    if pill_button(ui, idle, "OK", APPLY_FILL).clicked() {
+                        events.extend(state.press_ok());
                     }
                     if pill_button(ui, idle, "Apply", SECONDARY_FILL).clicked()
                         && let Some(event) = state.try_begin_apply()
@@ -3736,7 +3744,26 @@ mod existing_pattern_tests {
     fn ok_on_an_unchanged_pattern_just_closes() {
         let mut state = PatternEditorState::default();
         state.mark_saved();
-        assert_eq!(state.press_ok(), Some(HatchEvent::Close));
+        assert_eq!(state.press_ok(), vec![HatchEvent::Close]);
+    }
+
+    /// OK on a saved pattern picked from the list, with no edits, tells the host
+    /// which pattern was chosen, then closes.
+    #[test]
+    fn ok_on_an_unchanged_saved_pattern_reports_it_as_used_then_closes() {
+        let mut state = PatternEditorState::default();
+        state.document_name = Some("Brick".into());
+        state.name = "Brick".into();
+        state.mark_saved();
+        assert_eq!(
+            state.press_ok(),
+            vec![
+                HatchEvent::Use {
+                    name: "Brick".into()
+                },
+                HatchEvent::Close
+            ]
+        );
     }
 
     #[test]
@@ -3744,19 +3771,19 @@ mod existing_pattern_tests {
         let mut state = PatternEditorState::default();
         state.mark_saved();
         state.tile = PatternTile::new_square(25.0);
-        let Some(HatchEvent::Apply { .. }) = state.press_ok() else {
+        let [HatchEvent::Apply { .. }] = state.press_ok().as_slice() else {
             panic!("a changed draft must send Apply first");
         };
         // The answer has not come back: nothing closes yet, and a second OK is ignored.
         assert_eq!(state.finish_ok(), None);
-        assert_eq!(state.press_ok(), None);
+        assert!(state.press_ok().is_empty());
         state.apply_in_flight = false;
         assert_eq!(state.finish_ok(), Some(HatchEvent::Close));
         assert_eq!(state.finish_ok(), None, "the close is sent once");
 
         // A refused Apply keeps the window open.
         state.tile = PatternTile::new_square(30.0);
-        assert!(state.press_ok().is_some());
+        assert!(!state.press_ok().is_empty());
         state.apply_in_flight = false;
         state.error = Some("There is already a pattern named \"X\"".into());
         assert_eq!(state.finish_ok(), None);
