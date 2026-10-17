@@ -16,8 +16,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 const BOUNDARY_DOT_DELAY: Duration = Duration::from_millis(350);
-const SESSION_ID: &str = "sdb_pattern_editor_session";
-const PAT_EXPORT_RESULT_KEY: &str = "sdb_pattern_editor_pat_export_result";
+const SESSION_ID: &str = "hatch_kit_pattern_editor_session";
+const PAT_EXPORT_RESULT_KEY: &str = "hatch_kit_pattern_editor_pat_export_result";
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 
 // Visual tokens from Chris's 2026-10-12 sketch (Lunacy, "Hatch Pattern
@@ -47,6 +47,7 @@ pub(crate) const APPLY_FILL: egui::Color32 = egui::Color32::from_rgb(0x55, 0x7E,
 pub(crate) const SECONDARY_FILL: egui::Color32 = egui::Color32::from_rgb(0x82, 0x82, 0x82);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// The drawing tool armed on the tile canvas; one is active at a time.
 pub enum PatternEditorTool {
     Select,
     Line,
@@ -75,11 +76,14 @@ enum PointerGesture {
 /// (`set_drawing_assists`), since that is what the user was comfortable with.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DrawingAssists {
+    /// Snap new points to the tile grid.
     pub grid_snap: bool,
+    /// Constrain new lines to horizontal and vertical.
     pub ortho: bool,
     /// Snap a new line to the angles the tile can repeat across (the editor's
     /// original always-on rule; the main drawing calls this Polar).
     pub angle_snap: bool,
+    /// Snap to existing tile geometry while drawing.
     pub object_snap: bool,
     /// The main drawing's Arc sequence, so the Arc tool opens the same way.
     pub arc_entry_mode: u8,
@@ -397,21 +401,32 @@ pub struct PatternEditorState {
     saved: Option<(String, PatternTile, f64)>,
     document_name: Option<String>,
     selected: Option<usize>,
+    /// Drawing assists (grid, ortho, snapping) for the tile canvas.
     pub assists: DrawingAssists,
     grip_drag: Option<GripDrag>,
+    /// Arc entry mode the Arc tool opens with.
     pub arc_mode: ArcMode,
     /// Millimetres per screen pixel on the editor canvas, kept current by
     /// `tile_canvas` so snap reach is a fixed number of pixels, not of mm.
     mm_per_px: f64,
     creation_style: LinePattern,
+    /// Pattern name, as shown to the user and written on save.
     pub name: String,
+    /// The tile being edited: the working copy, not yet applied.
     pub tile: PatternTile,
+    /// The armed drawing tool.
     pub tool: PatternEditorTool,
+    /// Whether the tile's boundary hint lines are drawn.
     pub boundary_hints: bool,
+    /// Zoom factor of the tile canvas.
     pub tile_zoom: f32,
+    /// Pan offset of the tile canvas, in screen points.
     pub tile_pan: egui::Vec2,
+    /// Zoom factor of the repeated-pattern preview.
     pub preview_zoom: f32,
+    /// Pan offset of the repeated-pattern preview, in screen points.
     pub preview_pan: egui::Vec2,
+    /// Chord tolerance, in mm, used when arcs are converted to line segments.
     pub chord_tolerance_mm: f64,
     pending_pat_export: bool,
     suppress_lossy_export_warning: bool,
@@ -473,6 +488,7 @@ impl Default for PatternEditorState {
 }
 
 impl PatternEditorState {
+    /// A new session on a square tile of `size_mm` per side.
     pub fn new_square(name: impl Into<String>, size_mm: f64) -> Self {
         Self {
             session_id: NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed),
@@ -538,10 +554,12 @@ impl PatternEditorState {
         })
     }
 
+    /// True while an Apply request is still running.
     pub(super) fn apply_in_flight(&self) -> bool {
         self.apply_in_flight
     }
 
+    /// True when the last action left an error showing.
     pub(super) fn has_error(&self) -> bool {
         self.error.is_some()
     }
@@ -563,6 +581,7 @@ impl PatternEditorState {
         }
     }
 
+    /// True while a tile-resize drag is in progress.
     pub fn is_resizing(&self) -> bool {
         matches!(self.gesture, PointerGesture::Resize(_))
     }
@@ -597,14 +616,17 @@ impl PatternEditorState {
         }
     }
 
+    /// The tile to draw: the snapshot taken during a resize, otherwise the working tile.
     pub fn preview_tile(&self) -> &PatternTile {
         self.preview_snapshot.as_ref().unwrap_or(&self.tile)
     }
 
+    /// Indices of lines that are invalid at the current resize, for highlighting.
     pub fn invalid_line_indices(&self) -> &[usize] {
         &self.resize_invalid_lines
     }
 
+    /// Drops any half-placed element, such as a line with one point set.
     pub fn cancel_pending_element(&mut self) {
         self.pending_points.clear();
     }
@@ -780,6 +802,7 @@ impl PatternEditorState {
         }
     }
 
+    /// Switches the armed tool, first discarding any half-placed element.
     pub fn set_tool(&mut self, tool: PatternEditorTool) {
         self.cancel_pending_element();
         self.tool = tool;
@@ -1091,6 +1114,7 @@ impl PatternEditorState {
         }
     }
 
+    /// Ends a resize gesture, if one is running, and returns to idle.
     pub fn finish_resize(&mut self) {
         if self.is_resizing() {
             self.gesture = PointerGesture::None;
@@ -2646,6 +2670,7 @@ pub fn select_element_in_session(ctx: &egui::Context, index: usize) {
     });
 }
 
+/// Clears the editor session and its pending PAT export result from this egui context.
 pub fn reset(ctx: &egui::Context) {
     super::list::reset(ctx);
     ctx.data_mut(|data| {

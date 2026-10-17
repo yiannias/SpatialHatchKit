@@ -28,6 +28,7 @@ use crate::model::PatternUnit;
 use crate::model::catalog::{ImportChoice, PatternCatalog};
 use crate::model::editor::parse_pat_text;
 use crate::session::{GuardStep, ImportSession, SwitchChoice, SwitchGuard, SwitchTarget};
+/// Draft-name helpers the list shares with the session module.
 pub(super) use crate::session::{copy_draft_name, new_draft_name};
 use crate::ui::thumbnail::paint_builtin_thumbnail;
 use crate::ui::{HatchEditorRequest, HatchEvent, HatchHost};
@@ -43,7 +44,7 @@ use spatial_ui_kit::sketch::{self as sm, ButtonKind, SketchFrame, StyleListMode,
 pub const LIST_SCALE: f32 = 0.72;
 
 const SCALE: f32 = LIST_SCALE;
-const STATE_KEY: &str = "sdb_pattern_list_state";
+const STATE_KEY: &str = "hatch_kit_pattern_list_state";
 
 // ---------------------------------------------------------------------------
 // Persisted list state

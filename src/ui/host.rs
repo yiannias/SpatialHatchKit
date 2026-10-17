@@ -33,6 +33,7 @@ pub struct HatchEditorRequest {
 /// Something the user asked the hatch UI to do. The host turns each one into
 /// its own command; the kit never mutates a document itself.
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub enum HatchEvent {
     /// Open the editor, or retarget it if it is already open.
     Open(HatchEditorRequest),

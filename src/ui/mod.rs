@@ -2,11 +2,16 @@
 //! implements, the events its list and editor emit, the two widgets that
 //! draw them, and the defaults the shared widgets fall back on.
 
+/// The pattern editor window: tile canvas, preview and footer.
 pub mod editor;
+/// The host trait and the events and requests it exchanges with the editor and list.
 pub mod host;
+/// The pattern list widget and its state.
 pub mod list;
+/// Built-in pattern thumbnails, for hosts without their own renderer.
 pub mod thumbnail;
 
+/// Host-facing types, re-exported here so hosts import them from `ui`.
 pub use host::{
     ARC_MODE_ITEMS, HatchEditorRequest, HatchEvent, HatchHost, HatchTheme, SelectionStyle,
 };
