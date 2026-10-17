@@ -1,21 +1,18 @@
-//! The Hatch Pattern Editor's left column: the pattern list (List / Thumbnails),
-//! New / Edit / Copy / Delete, and Import from... / Export to... (Chris's
-//! 2026-10-12 sketch, `docs/design/2026-10-12_hatch-editor-original-sketch.md`;
-//! plan `docs/superpowers/plans/2026-10-12-hatch-pattern-list.md`).
+//! The hatch editor's left column: the pattern list (List / Thumbnails),
+//! New / Edit / Copy / Delete, and Import from... / Export to...
 //!
 //! **Prior art, reused rather than rebuilt.** The list, its selection bar, the
-//! List / Thumbnails pulldown and the pill buttons are the Style Manager's own
-//! ([`spatial_ui_kit::sketch`]), laid out on a `SketchFrame` scaled down to this
-//! column. Thumbnails are the host's to paint, and come from the same
-//! fill-preview worker the fill style manager uses, so they render off
-//! the UI thread.
+//! List / Thumbnails pulldown and the pill buttons come from the sketch widgets
+//! in [`spatial_ui_kit::sketch`], laid out on a `SketchFrame` scaled down to this
+//! column. Thumbnails are the host's to paint, and are prepared on the existing
+//! preview worker pool, so they render off the UI thread.
 //!
 //! **Decoupled from the app.** The column speaks only the hatch kit: it reads
 //! the pattern catalog through [`PatternCatalog`], asks the [`HatchHost`] for
 //! thumbnails and delete checks, and reports what the user asked for as
 //! [`HatchEvent`]s. The caller turns those into its own actions.
 //!
-//! **Parallelization (parallelization is assessed at design time).** Thumbnails are prepared lazily, only for the
+//! **Parallelization.** Thumbnails are prepared lazily, only for the
 //! cells the list actually shows (`style_list` skips the rest), by the existing
 //! preview worker pool; no new thread infrastructure. `.pat` import and export
 //! are single-file operations on a few kilobytes of text, so they run inline.
@@ -37,13 +34,12 @@ use crate::ui::{HatchEditorRequest, HatchEvent, HatchHost};
 use egui::{Pos2, Rect, Vec2};
 use spatial_ui_kit::sketch::{self as sm, ButtonKind, SketchFrame, StyleListMode, StyleListRow};
 
-/// Sketch units to screen points for this column. The Style Manager's sketch
-/// is drawn at 1618 points wide; this column is a quarter of that.
+/// Sketch units to screen points for this column. The design sketch is drawn
+/// at 1618 points wide; this column is a quarter of that.
 ///
-/// The list's sketch scale, shared with the thumbnail corners.
-/// The pattern list's sketch scale. The list's `SketchFrame` scales every
-/// measure by this, so the list's own widths and corners come out right. A host
-/// that paints a thumbnail with a matching corner radius reads this constant too.
+/// The list's `SketchFrame` scales every measure by this, so the list's own
+/// widths and corners come out right. A host that paints a thumbnail with a
+/// matching corner radius reads this constant too.
 pub const LIST_SCALE: f32 = 0.72;
 
 const SCALE: f32 = LIST_SCALE;

@@ -17,7 +17,7 @@
 //! thumbnail whatever the pattern holds, so a dense or dashed definition cannot
 //! stall a frame.
 //!
-//! Parallelization (ADR 0015): a thumbnail is a few hundred segments on a
+//! Parallelization: a thumbnail is a few hundred segments on a
 //! single row, and the list already prepares only the visible rows. Splitting
 //! that across threads would cost more than the drawing, so it stays serial.
 
