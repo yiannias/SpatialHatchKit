@@ -5,6 +5,7 @@
 pub mod editor;
 pub mod host;
 pub mod list;
+pub mod thumbnail;
 
 pub use host::{
     ARC_MODE_ITEMS, HatchEditorRequest, HatchEvent, HatchHost, HatchTheme, SelectionStyle,

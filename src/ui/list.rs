@@ -32,6 +32,7 @@ use crate::model::catalog::{ImportChoice, PatternCatalog};
 use crate::model::editor::parse_pat_text;
 use crate::session::{GuardStep, ImportSession, SwitchChoice, SwitchGuard, SwitchTarget};
 pub(super) use crate::session::{copy_draft_name, new_draft_name};
+use crate::ui::thumbnail::paint_builtin_thumbnail;
 use crate::ui::{HatchEditorRequest, HatchEvent, HatchHost};
 use egui::{Pos2, Rect, Vec2};
 use spatial_ui_kit::sketch::{self as sm, ButtonKind, SketchFrame, StyleListMode, StyleListRow};
@@ -263,7 +264,16 @@ pub(super) fn show(
             let italic = catalog.is_reserved(name);
             if thumbnails {
                 StyleListRow::with_thumbnail(name, move |ui, rect| {
-                    host.paint_thumbnail(ui.painter(), rect, entry);
+                    // A host that paints nothing gets the kit's own preview, in
+                    // the list's text colour.
+                    if !host.paint_thumbnail(ui.painter(), rect, entry) {
+                        paint_builtin_thumbnail(
+                            ui.painter(),
+                            rect,
+                            entry,
+                            ui.visuals().text_color(),
+                        );
+                    }
                 })
                 .italic(italic)
             } else {
