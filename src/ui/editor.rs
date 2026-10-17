@@ -3266,10 +3266,14 @@ mod existing_pattern_tests {
     #[test]
     fn the_untileable_lines_warning_is_plain_and_counts_lines() {
         let many = untileable_lines_message(4);
-        assert!(many.starts_with("4 red lines are at angles that can't repeat cleanly"));
-        assert!(many.contains("POLAR"));
-        assert!(!many.contains("new direction"));
-        assert!(untileable_lines_message(1).starts_with("1 red line is at an angle"));
+        assert_eq!(
+            many,
+            "4 red lines are at angles that can't repeat cleanly across the tile, so the pattern can't be exported yet. Redraw them with POLAR on (it snaps to angles that do repeat), or change the tile size."
+        );
+        assert_eq!(
+            untileable_lines_message(1),
+            "1 red line is at an angle that can't repeat cleanly across the tile, so the pattern can't be exported yet. Redraw it with POLAR on (it snaps to angles that do repeat), or change the tile size."
+        );
     }
 
     #[test]

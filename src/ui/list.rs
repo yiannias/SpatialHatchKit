@@ -564,7 +564,10 @@ fn prompts(
             ui.label("Apply them, discard them, or stay here?");
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                if pill_button(ui, true, "Apply", APPLY_FILL).clicked() {
+                // Not while an earlier Apply awaits its answer: that request
+                // would be dropped and the switch would then go ahead past
+                // edits made since, losing them.
+                if pill_button(ui, guard_apply_enabled(editor), "Apply", APPLY_FILL).clicked() {
                     choice = Some(SwitchChoice::Apply);
                 }
                 if pill_button(ui, true, "Discard", SECONDARY_FILL).clicked() {
@@ -756,6 +759,12 @@ fn modal(ctx: &egui::Context, id: &str, content: impl FnOnce(&mut egui::Ui)) {
     });
 }
 
+/// Whether the unapplied-changes prompt may offer Apply: not while an earlier
+/// Apply awaits its answer, or the new request would be dropped.
+fn guard_apply_enabled(editor: &PatternEditorState) -> bool {
+    !editor.apply_in_flight()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -816,6 +825,14 @@ mod tests {
         fn delete_blocker(&self, name: &str) -> Option<String> {
             (name == "Brick").then(|| "Brick is used by 1 fill".to_owned())
         }
+    }
+
+    #[test]
+    fn the_switch_prompt_cannot_choose_apply_while_one_is_in_flight() {
+        let mut editor = PatternEditorState::default();
+        assert!(guard_apply_enabled(&editor));
+        editor.begin_apply();
+        assert!(!guard_apply_enabled(&editor));
     }
 
     #[test]
