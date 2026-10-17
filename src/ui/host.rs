@@ -10,7 +10,6 @@
 use crate::model::Coordinate;
 use crate::model::catalog::{FillPatternDefData, ImportChoice};
 use crate::model::editor::{ParsedPattern, PatternTile};
-use crate::model::fill::FillPatternDef;
 use crate::model::line_pattern::LinePattern;
 use crate::model::units::PatternUnit;
 use egui::{Color32, Context, Painter, Rect, Ui};
@@ -25,6 +24,10 @@ pub struct HatchEditorRequest {
     /// Open an editable copy of `editing` rather than editing it in place.
     /// Ignored when `editing` is `None`.
     pub copy: bool,
+    /// The host will point the source of this copy at the new pattern after
+    /// Apply. Only the editor's copy notice reads it, to word the note about
+    /// what happens next. `false` for a plain open from the list.
+    pub retargets: bool,
 }
 
 /// Something the user asked the hatch UI to do. The host turns each one into
@@ -62,15 +65,17 @@ pub enum HatchEvent {
         items: Vec<(ParsedPattern, ImportChoice)>,
     },
     /// Write one pattern to an AutoCAD DWG file as a sample hatch.
+    ///
+    /// The tile travels, not its compiled hatch lines: compiling a tile can
+    /// take a while, and the host does it on its worker thread (ADR 0015).
     ExportDwg {
         /// The pattern's name, written into the DWG.
         name: String,
-        /// The compiled hatch lines to write.
-        def: FillPatternDef,
-        /// The sample region the hatch fills, in millimetres. The editor
-        /// derives it from the tile size, so the kit carries it rather than
-        /// the tile: the host does not need the tile to write the file.
-        boundary: Vec<Coordinate>,
+        /// The drawn tile to compile and write.
+        tile: PatternTile,
+        /// Chord tolerance, in millimetres, used when the tile is compiled
+        /// into hatch lines.
+        chord_tolerance_mm: f64,
         /// Where to write the file.
         path: PathBuf,
     },
@@ -127,6 +132,30 @@ pub struct SelectionStyle {
     pub glow_width_px: f32,
     /// Number of glow layers; more layers give a softer edge.
     pub glow_layers: u32,
+}
+
+impl Default for SelectionStyle {
+    /// The highlight a host starts from: a teal highlight with a soft glow,
+    /// the look an app gets from its own default selection settings. A host
+    /// that keeps different defaults passes its own style instead.
+    fn default() -> Self {
+        // A teal highlight (0x40, 0xE0, 0xD0) and its glow 40% of the way to
+        // white, computed the same way the app computes them, so the two agree
+        // bit for bit.
+        let highlight_color = [
+            0x40 as f32 / 255.0,
+            0xE0 as f32 / 255.0,
+            0xD0 as f32 / 255.0,
+        ];
+        Self {
+            highlight_color,
+            dash_length_px: 6.0,
+            dash_gap_px: 4.0,
+            glow_color: highlight_color.map(|v| v + (1.0 - v) * 0.4),
+            glow_width_px: 6.0,
+            glow_layers: 3,
+        }
+    }
 }
 
 /// The Arc button's flyout: each row is `(key, label, enabled, note)`, in the
@@ -251,6 +280,7 @@ mod tests {
     use super::*;
     use crate::model::Coordinate;
     use crate::model::editor::TileElement;
+    use crate::model::fill::FillPatternDef;
 
     /// A host that supplies only the four required methods, so every default
     /// is the one under test.
