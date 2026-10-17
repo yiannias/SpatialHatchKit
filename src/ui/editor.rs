@@ -442,6 +442,9 @@ pub struct PatternEditorState {
     /// An Apply was sent and the app has not answered yet. The pattern list's
     /// unapplied-changes prompt waits on this before it switches patterns.
     apply_in_flight: bool,
+    /// OK was pressed: close the editor as soon as the Apply it started is
+    /// answered successfully. An Apply that fails leaves the editor open.
+    close_after_apply: bool,
     pending_points: Vec<Coordinate>,
     gesture: PointerGesture,
     resize_origin: Option<PatternTile>,
@@ -551,6 +554,7 @@ impl PatternEditorState {
             export_message: None,
             pending_events: Vec::new(),
             apply_in_flight: false,
+            close_after_apply: false,
             pending_points: Vec::new(),
             gesture: PointerGesture::None,
             resize_origin: None,
@@ -615,6 +619,46 @@ impl PatternEditorState {
     /// existing one; a second request sent before it would still say "new".
     pub(super) fn try_begin_apply(&mut self) -> Option<crate::ui::HatchEvent> {
         (!self.apply_in_flight).then(|| self.begin_apply())
+    }
+
+    /// What the footer's status text says about the draft.
+    pub(super) fn save_status(&self) -> SaveStatus {
+        if self.apply_in_flight {
+            SaveStatus::Saving
+        } else if self.is_dirty() {
+            SaveStatus::Unsaved
+        } else if self.document_name.is_some() {
+            SaveStatus::Saved
+        } else {
+            SaveStatus::NotSavedYet
+        }
+    }
+
+    /// OK: save the draft and close. Nothing changed since the last save (or
+    /// nothing was ever drawn): just close. Otherwise Apply is sent now and the
+    /// close follows the answer (see `finish_ok`). `None` while an earlier
+    /// Apply is still waiting.
+    pub(super) fn press_ok(&mut self) -> Option<crate::ui::HatchEvent> {
+        if self.apply_in_flight {
+            return None;
+        }
+        if !self.is_dirty() {
+            return Some(crate::ui::HatchEvent::Close);
+        }
+        self.error = None;
+        let event = self.try_begin_apply();
+        self.close_after_apply = event.is_some();
+        event
+    }
+
+    /// Called every frame: once the Apply that OK started has been answered,
+    /// close if it worked, and stay open (showing its error) if it did not.
+    pub(super) fn finish_ok(&mut self) -> Option<crate::ui::HatchEvent> {
+        if !self.close_after_apply || self.apply_in_flight {
+            return None;
+        }
+        self.close_after_apply = false;
+        (!self.has_error()).then_some(crate::ui::HatchEvent::Close)
     }
 
     fn apply_event(&self) -> crate::ui::HatchEvent {
@@ -2230,6 +2274,48 @@ impl PatternEditorState {
     }
 }
 
+/// Whether the draft is safely in the drawing, for the footer's status text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SaveStatus {
+    /// Applied, and unchanged since.
+    Saved,
+    /// Changed since the last Apply.
+    Unsaved,
+    /// An Apply is waiting for the app's answer.
+    Saving,
+    /// A new pattern nobody has applied yet.
+    NotSavedYet,
+}
+
+impl SaveStatus {
+    fn text(self) -> &'static str {
+        match self {
+            SaveStatus::Saved => "Saved",
+            SaveStatus::Unsaved => "Unsaved changes: press Apply to save",
+            SaveStatus::Saving => "Saving…",
+            SaveStatus::NotSavedYet => "Not saved yet",
+        }
+    }
+}
+
+/// Asks to close the editor window (its X). `true` means close now. `false`
+/// means there are unsaved changes: the Save / Discard / Keep editing prompt is
+/// now showing, and the editor closes itself if the answer is Save (and it
+/// worked) or Discard.
+pub fn request_close(ctx: &egui::Context) -> bool {
+    let dirty = ctx.data(|data| {
+        data.get_temp::<(String, PatternEditorState)>(egui::Id::new(SESSION_ID))
+            .map(|(_, state)| state.is_dirty())
+    });
+    match dirty {
+        None | Some(false) => true,
+        Some(true) => {
+            super::list::ask_to_close(ctx);
+            false
+        }
+    }
+}
+
 /// Width of the pattern list column on the window's left.
 const LIST_COLUMN_WIDTH: f32 = 262.0;
 
@@ -2339,6 +2425,7 @@ pub fn render_viewport(
             state
         });
     let mut events: Vec<HatchEvent> = Vec::new();
+    events.extend(state.finish_ok());
     let result_id = pat_export_result_id(state.session_id);
     let export_result = ctx.data(|data| data.get_temp::<Result<String, String>>(result_id));
     if let Some(result) = export_result {
@@ -2369,20 +2456,34 @@ pub fn render_viewport(
             bottom: 14,
         }))
         .show(ui, |ui| {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 12.0;
-                let can_apply = !state.is_resizing() && !state.apply_in_flight();
-                if pill_button(ui, can_apply, "Apply", APPLY_FILL).clicked()
-                    && let Some(event) = state.try_begin_apply()
-                {
-                    events.push(event);
-                }
-                if pill_button(ui, true, "Reset", SECONDARY_FILL).clicked() {
-                    state.restore_saved();
-                }
-                if pill_button(ui, true, "Cancel", SECONDARY_FILL).clicked() {
-                    events.push(HatchEvent::Close);
-                }
+            ui.horizontal(|ui| {
+                let status = state.save_status();
+                let color = match status {
+                    SaveStatus::Unsaved => egui::Color32::from_rgb(240, 180, 70),
+                    _ => ui.visuals().weak_text_color(),
+                };
+                ui.colored_label(color, status.text());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 12.0;
+                    let idle = !state.is_resizing() && !state.apply_in_flight();
+                    // Right to left: OK is the rightmost, then Apply, then Cancel.
+                    if pill_button(ui, idle, "OK", APPLY_FILL).clicked()
+                        && let Some(event) = state.press_ok()
+                    {
+                        events.push(event);
+                    }
+                    if pill_button(ui, idle, "Apply", SECONDARY_FILL).clicked()
+                        && let Some(event) = state.try_begin_apply()
+                    {
+                        events.push(event);
+                    }
+                    if pill_button(ui, true, "Cancel", SECONDARY_FILL).clicked() {
+                        events.push(HatchEvent::Close);
+                    }
+                    if pill_button(ui, true, "Reset", SECONDARY_FILL).clicked() {
+                        state.restore_saved();
+                    }
+                });
             });
         });
     // The frame around the panes ends about 4 points lower than its nominal
@@ -3610,13 +3711,90 @@ mod existing_pattern_tests {
         assert_eq!(state.tile.elements().len(), 2);
     }
 
+    /// Footer buttons read Cancel, Apply, OK (OK rightmost), and the status text
+    /// follows the draft: Saved for an applied, unchanged pattern.
+    #[test]
+    fn footer_offers_cancel_apply_ok_and_says_saved() {
+        let ctx = egui::Context::default();
+        let library = library_with_tile();
+        let text = visible_text(&render(&ctx, Some("Drawn Tile"), &library));
+        for word in ["Cancel", "Apply", "OK", "Saved"] {
+            assert!(text.contains(word), "missing {word}: {text}");
+        }
+        assert!(!text.contains("Unsaved"), "{text}");
+        let mut draft = state(&ctx);
+        draft.tile = PatternTile::new_square(25.0);
+        assert_eq!(draft.save_status(), SaveStatus::Unsaved);
+        ctx.data_mut(|data| {
+            data.insert_temp(egui::Id::new(SESSION_ID), ("Drawn Tile".to_string(), draft))
+        });
+        let text = visible_text(&render(&ctx, Some("Drawn Tile"), &library));
+        assert!(text.contains("Unsaved changes"), "{text}");
+    }
+
+    #[test]
+    fn ok_on_an_unchanged_pattern_just_closes() {
+        let mut state = PatternEditorState::default();
+        state.mark_saved();
+        assert_eq!(state.press_ok(), Some(HatchEvent::Close));
+    }
+
+    #[test]
+    fn ok_applies_then_closes_only_when_the_apply_worked() {
+        let mut state = PatternEditorState::default();
+        state.mark_saved();
+        state.tile = PatternTile::new_square(25.0);
+        let Some(HatchEvent::Apply { .. }) = state.press_ok() else {
+            panic!("a changed draft must send Apply first");
+        };
+        // The answer has not come back: nothing closes yet, and a second OK is ignored.
+        assert_eq!(state.finish_ok(), None);
+        assert_eq!(state.press_ok(), None);
+        state.apply_in_flight = false;
+        assert_eq!(state.finish_ok(), Some(HatchEvent::Close));
+        assert_eq!(state.finish_ok(), None, "the close is sent once");
+
+        // A refused Apply keeps the window open.
+        state.tile = PatternTile::new_square(30.0);
+        assert!(state.press_ok().is_some());
+        state.apply_in_flight = false;
+        state.error = Some("There is already a pattern named \"X\"".into());
+        assert_eq!(state.finish_ok(), None);
+        assert!(!state.close_after_apply);
+    }
+
+    #[test]
+    fn closing_with_unsaved_changes_asks_and_a_clean_editor_closes() {
+        let ctx = egui::Context::default();
+        let library = library_with_tile();
+        render(&ctx, Some("Drawn Tile"), &library);
+        assert!(request_close(&ctx), "nothing changed: close at once");
+        let mut draft = state(&ctx);
+        draft.tile = PatternTile::new_square(25.0);
+        ctx.data_mut(|data| {
+            data.insert_temp(egui::Id::new(SESSION_ID), ("Drawn Tile".to_string(), draft))
+        });
+        assert!(!request_close(&ctx), "unsaved changes: ask first");
+        // A new popup spends its first pass measuring itself, unseen.
+        render(&ctx, Some("Drawn Tile"), &library);
+        let text = visible_text(&render(&ctx, Some("Drawn Tile"), &library));
+        for word in ["Unsaved changes", "Save", "Discard", "Keep editing"] {
+            assert!(text.contains(word), "missing {word}: {text}");
+        }
+    }
+
     #[test]
     fn apply_acknowledgment_controls_reset_baseline_and_ignores_old_sessions() {
         let ctx = egui::Context::default();
         let library = library_with_tile();
         let output = render(&ctx, Some("Drawn Tile"), &library);
         let labels = visible_text(&output);
-        assert!(labels.contains("Cancel") && labels.contains("Reset") && labels.contains("Apply"));
+        assert!(
+            labels.contains("Cancel")
+                && labels.contains("Reset")
+                && labels.contains("Apply")
+                && labels.contains("OK")
+        );
         let initial = state(&ctx);
         let mut draft = initial.clone();
         draft.tile = PatternTile::new_square(25.0);

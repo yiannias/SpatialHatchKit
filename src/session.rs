@@ -21,6 +21,8 @@ pub enum SwitchTarget {
     New,
     /// An editable copy of this catalog pattern under a fresh name.
     Copy(String),
+    /// Close the editor window.
+    Close,
 }
 
 /// The user's answer to the unapplied-changes prompt.

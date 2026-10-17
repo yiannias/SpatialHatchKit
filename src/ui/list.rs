@@ -88,6 +88,15 @@ pub fn reset(ctx: &egui::Context) {
     );
 }
 
+/// The editor window's X was pressed with unsaved changes: open the
+/// Save / Discard / Keep editing prompt. Does nothing while a prompt is open.
+pub(super) fn ask_to_close(ctx: &egui::Context) {
+    let mut state = load(ctx);
+    state.guard.request(SwitchTarget::Close, true);
+    store(ctx, state);
+    ctx.request_repaint();
+}
+
 /// Sets the List / Thumbnails choice.
 pub fn set_thumbnails(ctx: &egui::Context, thumbnails: bool) {
     let mut state = load(ctx);
@@ -129,6 +138,7 @@ fn open_event(target: SwitchTarget) -> HatchEvent {
         SwitchTarget::Existing(name) => (Some(name), false),
         SwitchTarget::New => (None, false),
         SwitchTarget::Copy(name) => (Some(name), true),
+        SwitchTarget::Close => return HatchEvent::Close,
     };
     HatchEvent::Open(HatchEditorRequest {
         editing,
@@ -556,29 +566,32 @@ fn prompts(
     if let Some(target) = st.guard.asking().cloned() {
         let mut choice = None;
         modal(ctx, "hatch_list_switch", |ui| {
-            ui.heading("Unapplied changes");
+            ui.heading("Unsaved changes");
             ui.label(format!(
-                "'{}' has changes that have not been applied.",
+                "'{}' has changes that have not been saved.",
                 editor.draft_name()
             ));
-            ui.label("Apply them, discard them, or stay here?");
+            ui.label(if matches!(target, SwitchTarget::Close) {
+                "Save them, discard them, or keep editing?"
+            } else {
+                "Save them, discard them, or stay here?"
+            });
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 // Not while an earlier Apply awaits its answer: that request
                 // would be dropped and the switch would then go ahead past
                 // edits made since, losing them.
-                if pill_button(ui, guard_apply_enabled(editor), "Apply", APPLY_FILL).clicked() {
+                if pill_button(ui, guard_apply_enabled(editor), "Save", APPLY_FILL).clicked() {
                     choice = Some(SwitchChoice::Apply);
                 }
                 if pill_button(ui, true, "Discard", SECONDARY_FILL).clicked() {
                     choice = Some(SwitchChoice::Discard);
                 }
-                if pill_button(ui, true, "Cancel", SECONDARY_FILL).clicked() {
+                if pill_button(ui, true, "Keep editing", SECONDARY_FILL).clicked() {
                     choice = Some(SwitchChoice::Cancel);
                 }
             });
         });
-        let _ = target;
         if let Some(choice) = choice {
             match st.guard.choose(choice) {
                 GuardStep::StartApply => events.extend(editor.try_begin_apply()),
