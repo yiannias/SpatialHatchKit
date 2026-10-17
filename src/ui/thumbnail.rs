@@ -34,9 +34,21 @@ pub const THUMBNAIL_WINDOW_MM: f64 = 20.0;
 /// fits exactly; anything denser is cut off here rather than drawn.
 pub const MAX_THUMBNAIL_SEGMENTS: usize = 400;
 
+/// Length of a dot on screen, in points. A dot is drawn as a stroke this long,
+/// so it shows as a mark instead of vanishing.
+const DOT_LENGTH_PX: f32 = 0.25;
+
+/// Repeat length of an all-dot pattern. Its dashes sum to zero, so it has no
+/// repeat of its own; its dots are placed this far apart along each line.
+const DOT_PITCH_MM: f64 = 1.0;
+
 /// Tolerance, in millimetres, for "strictly inside the window" and for
-/// dropping zero-length dashes.
+/// deciding that a dash entry is a dot (length within this of zero).
 const EPS_MM: f64 = 1e-9;
+
+/// Most lines of one family examined per thumbnail. A family whose lines are
+/// packed tighter than this is drawn only around the middle of the window.
+const MAX_LINES_PER_FAMILY: f64 = 4.0 * MAX_THUMBNAIL_SEGMENTS as f64;
 
 /// Paints the built-in preview of `entry` into `rect`, in `ink`.
 ///
@@ -59,25 +71,28 @@ pub fn paint_builtin_thumbnail(
         return;
     }
 
-    let scale = rect.width().max(rect.height()) / THUMBNAIL_WINDOW_MM as f32;
+    let px_per_mm = rect.width().max(rect.height()) / THUMBNAIL_WINDOW_MM as f32;
     let centre = rect.center();
     let half = THUMBNAIL_WINDOW_MM / 2.0;
     // Window millimetres (y up, as in the model) to screen points (y down).
     let to_screen = |p: Coordinate| {
         Pos2::new(
-            centre.x + (p.x() - half) as f32 * scale,
-            centre.y - (p.y() - half) as f32 * scale,
+            centre.x + (p.x() - half) as f32 * px_per_mm,
+            centre.y - (p.y() - half) as f32 * px_per_mm,
         )
     };
+    // A dot is a fixed number of points on screen, so its length in
+    // millimetres depends on how far the window is scaled.
+    let dot_mm = f64::from(DOT_LENGTH_PX / px_per_mm);
     let stroke = Stroke::new(1.0, ink);
-    for (a, b) in family_segments(&entry.def, THUMBNAIL_WINDOW_MM) {
+    for (a, b) in family_segments(&entry.def, THUMBNAIL_WINDOW_MM, dot_mm) {
         painter.line_segment([to_screen(a), to_screen(b)], stroke);
     }
 }
 
 /// The segments of every family in `def` inside the square window
 /// `[0, window_mm]^2`, in window millimetres, at most
-/// [`MAX_THUMBNAIL_SEGMENTS`] of them.
+/// [`MAX_THUMBNAIL_SEGMENTS`] of them. `dot_mm` is the length a dot is drawn.
 ///
 /// Clipping rule, and why it is this one:
 /// - A family line is drawn when it crosses the window's interior. A line that
@@ -88,34 +103,48 @@ pub fn paint_builtin_thumbnail(
 /// - A dashed family is cut into its dashes. The dash phase is anchored at each
 ///   line's own anchor (`origin + k * offset`), the same anchor a hatch fill
 ///   uses, so the dashes line up with the fill.
+/// - A dash of length zero is a dot: a segment `dot_mm` long, placed where the
+///   dash starts.
 ///
 /// Line `k` of a family passes through `origin + k * offset`. The loop tries
 /// every whole `k` that can reach the window, and the interior test drops the
 /// ones that only touch it.
-fn family_segments(def: &FillPatternDef, window_mm: f64) -> Vec<(Coordinate, Coordinate)> {
+fn family_segments(
+    def: &FillPatternDef,
+    window_mm: f64,
+    dot_mm: f64,
+) -> Vec<(Coordinate, Coordinate)> {
     let mut out = Vec::new();
     for line in &def.lines {
         if out.len() >= MAX_THUMBNAIL_SEGMENTS {
             break;
         }
-        push_family(line, window_mm, &mut out);
+        push_family(line, window_mm, dot_mm, &mut out);
     }
     out
 }
 
 /// Appends the segments of one family, stopping at [`MAX_THUMBNAIL_SEGMENTS`].
-fn push_family(line: &FillPatternLine, window: f64, out: &mut Vec<(Coordinate, Coordinate)>) {
+fn push_family(
+    line: &FillPatternLine,
+    window: f64,
+    dot_mm: f64,
+    out: &mut Vec<(Coordinate, Coordinate)>,
+) {
     let (sin, cos) = line.angle.sin_cos();
     let dir = (cos, sin);
     let normal = (-sin, cos);
     // Signed distance between neighbouring lines of the family, across it.
+    // A negative step is the same family counted the other way, so its lines
+    // cover the window exactly as the positive step's do.
     let step = line.offset.x() * normal.0 + line.offset.y() * normal.1;
     if !step.is_finite() || step.abs() < EPS_MM {
         return;
     }
     let dashes = &line.dash_lengths;
-    if !dashes.is_empty() && !dashes.iter().any(|&d| d > EPS_MM) {
-        // A pattern with no drawn dash draws nothing.
+    // A dash entry draws unless it is a gap (negative, beyond EPS). Dots draw.
+    if !dashes.is_empty() && !dashes.iter().any(|&d| d >= -EPS_MM) {
+        // A pattern with nothing drawn in it draws nothing.
         return;
     }
 
@@ -133,10 +162,20 @@ fn push_family(line: &FillPatternLine, window: f64, out: &mut Vec<(Coordinate, C
     let base = line.origin.x() * normal.0 + line.origin.y() * normal.1;
     let k_a = (c_min - base) / step;
     let k_b = (c_max - base) / step;
-    let lo = k_a.min(k_b).floor() as i64;
-    let hi = k_a.max(k_b).ceil() as i64;
+    let mut lo_f = k_a.min(k_b).floor();
+    let mut hi_f = k_a.max(k_b).ceil();
+    // A tiny step puts billions of lines in the window. Keep only the band of
+    // lines nearest the window's centre, so the work stays bounded.
+    if hi_f - lo_f > MAX_LINES_PER_FAMILY {
+        let centre_k = (((c_min + c_max) / 2.0 - base) / step)
+            .round()
+            .clamp(lo_f, hi_f);
+        let half_span = MAX_LINES_PER_FAMILY / 2.0;
+        lo_f = (centre_k - half_span).max(lo_f);
+        hi_f = (centre_k + half_span).min(hi_f);
+    }
 
-    for k in lo..=hi {
+    for k in (lo_f as i64)..=(hi_f as i64) {
         if out.len() >= MAX_THUMBNAIL_SEGMENTS {
             return;
         }
@@ -154,7 +193,7 @@ fn push_family(line: &FillPatternLine, window: f64, out: &mut Vec<(Coordinate, C
         if dashes.is_empty() {
             out.push((along(anchor, dir, t0), along(anchor, dir, t1)));
         } else {
-            push_dashes(anchor, dir, (t0, t1), dashes, out);
+            push_dashes(anchor, dir, (t0, t1), dashes, dot_mm, out);
         }
     }
 }
@@ -180,23 +219,40 @@ fn clip_to_window(from: Coordinate, dir: (f64, f64), window: f64) -> Option<(f64
 }
 
 /// Cuts the line `from + t * dir`, for `t` in `range`, into its dashes. The
-/// dash pattern repeats every `sum(|d|)` from `t = 0`, and positive entries
-/// draw.
+/// dash pattern repeats every `sum(|d|)` from `t = 0`. Positive entries draw a
+/// dash, negative entries leave a gap, and entries of length zero draw a dot
+/// of `dot_mm`.
 fn push_dashes(
     from: Coordinate,
     dir: (f64, f64),
     range: (f64, f64),
     dashes: &[f64],
+    dot_mm: f64,
     out: &mut Vec<(Coordinate, Coordinate)>,
 ) {
     let (t0, t1) = range;
-    let cycle: f64 = dashes.iter().map(|d| d.abs()).sum();
+    let dash_cycle: f64 = dashes.iter().map(|d| d.abs()).sum();
+    let cycle = if dash_cycle > EPS_MM {
+        dash_cycle
+    } else {
+        DOT_PITCH_MM
+    };
     let mut cycle_start = (t0 / cycle).floor() * cycle;
     while cycle_start < t1 {
         let mut pos = cycle_start;
         for &d in dashes {
             let end = pos + d.abs();
-            if d > EPS_MM {
+            if d.abs() <= EPS_MM {
+                if pos >= t0 && pos <= t1 {
+                    let stop = (pos + dot_mm).min(t1);
+                    if stop - pos > EPS_MM {
+                        if out.len() >= MAX_THUMBNAIL_SEGMENTS {
+                            return;
+                        }
+                        out.push((along(from, dir, pos), along(from, dir, stop)));
+                    }
+                }
+            } else if d > 0.0 {
                 let a = pos.max(t0);
                 let b = end.min(t1);
                 if b - a > EPS_MM {
@@ -226,6 +282,8 @@ mod tests {
     use egui::{Shape, Vec2};
 
     const INK: Color32 = Color32::WHITE;
+    /// A dot length for the geometry tests, in millimetres.
+    const TEST_DOT_MM: f64 = 0.25;
 
     fn line(angle: f64, origin: (f64, f64), offset: (f64, f64), dashes: &[f64]) -> FillPatternLine {
         FillPatternLine {
@@ -256,6 +314,18 @@ mod tests {
         );
     }
 
+    /// Whether `p` lies on the window's border (within 1e-9) and inside it.
+    fn on_window_border(p: Coordinate) -> bool {
+        let w = THUMBNAIL_WINDOW_MM;
+        let eps = 1e-9;
+        let inside = p.x() >= -eps && p.x() <= w + eps && p.y() >= -eps && p.y() <= w + eps;
+        let on_edge = p.x().abs() < eps
+            || (p.x() - w).abs() < eps
+            || p.y().abs() < eps
+            || (p.y() - w).abs() < eps;
+        inside && on_edge
+    }
+
     /// Horizontal family, 5 mm apart, with its origin at y = 2.5. The lines
     /// sit at y = 2.5, 7.5, 12.5 and 17.5 inside the 20 mm window. The line at
     /// y = 0 or y = 20 would only touch an edge and is excluded by the rule,
@@ -266,6 +336,7 @@ mod tests {
         let segments = family_segments(
             &def(vec![line(0.0, (0.0, 2.5), (0.0, 5.0), &[])]),
             THUMBNAIL_WINDOW_MM,
+            TEST_DOT_MM,
         );
         assert_eq!(segments.len(), 4);
         for (i, (a, b)) in segments.iter().enumerate() {
@@ -284,6 +355,7 @@ mod tests {
         let segments = family_segments(
             &def(vec![line(0.0, (0.0, 0.0), (0.0, 5.0), &[])]),
             THUMBNAIL_WINDOW_MM,
+            TEST_DOT_MM,
         );
         let ys: Vec<f64> = segments.iter().map(|(a, _)| a.y()).collect();
         assert_eq!(ys.len(), 3);
@@ -300,6 +372,7 @@ mod tests {
         let segments = family_segments(
             &def(vec![line(0.0, (0.0, 2.5), (0.0, 5.0), &[2.0, -1.0])]),
             THUMBNAIL_WINDOW_MM,
+            TEST_DOT_MM,
         );
         assert_eq!(segments.len(), 28);
         let (a, b) = segments[0];
@@ -310,12 +383,43 @@ mod tests {
         assert_close(b.x(), 20.0);
     }
 
+    /// A dot-only family (dash length zero, as AutoCAD's DOT) draws marks, not
+    /// nothing. Each dot is `dot_mm` long and sits on one of the family's lines
+    /// at y = 2.5, 7.5, 12.5 or 17.5.
+    #[test]
+    fn dot_only_family_draws_dots_on_its_lines() {
+        let segments = family_segments(
+            &def(vec![line(0.0, (0.0, 2.5), (0.0, 5.0), &[0.0])]),
+            THUMBNAIL_WINDOW_MM,
+            TEST_DOT_MM,
+        );
+        assert!(!segments.is_empty());
+        let expected_ys = [2.5, 7.5, 12.5, 17.5];
+        for (a, b) in &segments {
+            assert!(
+                expected_ys.iter().any(|y| (a.y() - y).abs() < 1e-9),
+                "dot at y = {} is off every line",
+                a.y()
+            );
+            assert_close(b.y(), a.y());
+            assert_close(b.x() - a.x(), TEST_DOT_MM);
+            assert!(a.x() >= 0.0 && a.x() <= THUMBNAIL_WINDOW_MM);
+        }
+        for y in expected_ys {
+            assert!(
+                segments.iter().any(|(a, _)| (a.y() - y).abs() < 1e-9),
+                "no dot on the line at y = {y}"
+            );
+        }
+    }
+
     /// A 0.1 mm family gives 200 lines, all under the cap.
     #[test]
     fn a_dense_family_stays_under_the_cap() {
         let segments = family_segments(
             &def(vec![line(0.0, (0.0, 0.05), (0.0, 0.1), &[])]),
             THUMBNAIL_WINDOW_MM,
+            TEST_DOT_MM,
         );
         assert!(segments.len() <= MAX_THUMBNAIL_SEGMENTS);
         assert_eq!(segments.len(), 200);
@@ -337,8 +441,131 @@ mod tests {
                 ),
             ]),
             THUMBNAIL_WINDOW_MM,
+            TEST_DOT_MM,
         );
         assert_eq!(segments.len(), MAX_THUMBNAIL_SEGMENTS);
+    }
+
+    /// A step of 1e-8 mm would put two billion lines in the window. The k-range
+    /// is clamped to the band nearest the centre, so this returns at once and
+    /// draws no more than the cap, whether or not the family is dashed.
+    #[test]
+    fn a_tiny_step_returns_quickly_and_stays_under_the_cap() {
+        let dashed = family_segments(
+            &def(vec![line(0.0, (-1000.0, 0.0), (0.0, 1e-8), &[1.0, -1e6])]),
+            THUMBNAIL_WINDOW_MM,
+            TEST_DOT_MM,
+        );
+        assert!(dashed.len() <= MAX_THUMBNAIL_SEGMENTS);
+
+        let continuous = family_segments(
+            &def(vec![line(0.0, (0.0, 0.0), (0.0, 1e-8), &[])]),
+            THUMBNAIL_WINDOW_MM,
+            TEST_DOT_MM,
+        );
+        assert_eq!(continuous.len(), MAX_THUMBNAIL_SEGMENTS);
+    }
+
+    /// A 45 degree family with its origin at (-30, -30) crosses the window
+    /// diagonally. Every segment runs from one window border to another, so
+    /// both endpoints lie on the border.
+    #[test]
+    fn a_diagonal_family_meets_the_window_border() {
+        let segments = family_segments(
+            &def(vec![line(
+                std::f64::consts::FRAC_PI_4,
+                (-30.0, -30.0),
+                (0.0, 5.0),
+                &[],
+            )]),
+            THUMBNAIL_WINDOW_MM,
+            TEST_DOT_MM,
+        );
+        assert!(!segments.is_empty());
+        for (a, b) in &segments {
+            assert!(on_window_border(*a), "start {a:?} is not on the border");
+            assert!(on_window_border(*b), "end {b:?} is not on the border");
+        }
+    }
+
+    /// Offset (1, 5) moves each line's anchor 1 mm along the line. The dashes
+    /// are [2, -2], so the first full dash on each line starts 1 mm further
+    /// along than on the line below: x = 0, 1, 2 and 3 for the four lines at
+    /// y = 2.5, 7.5, 12.5 and 17.5. Only full-length dashes (2 mm) are compared.
+    /// The line at y = 17.5 also has a dash cut by the window's left edge (the
+    /// piece from x = 0 to 1, left over from the dash at x = -1 to 1); it is
+    /// clipped, so it is not a full dash and is not compared.
+    #[test]
+    fn dash_start_shifts_by_the_offset_along_the_line() {
+        let segments = family_segments(
+            &def(vec![line(0.0, (0.0, 2.5), (1.0, 5.0), &[2.0, -2.0])]),
+            THUMBNAIL_WINDOW_MM,
+            TEST_DOT_MM,
+        );
+        let first_starts: Vec<f64> = [2.5, 7.5, 12.5, 17.5]
+            .iter()
+            .map(|&y| {
+                segments
+                    .iter()
+                    .filter(|(a, _)| (a.y() - y).abs() < 1e-9)
+                    .filter(|(a, b)| (b.x() - a.x() - 2.0).abs() < 1e-9)
+                    .map(|(a, _)| a.x())
+                    .fold(f64::INFINITY, f64::min)
+            })
+            .collect();
+        assert_eq!(first_starts.len(), 4);
+        for (i, start) in first_starts.iter().enumerate() {
+            assert_close(*start, i as f64);
+        }
+    }
+
+    /// A negative step names the same family as the positive one, so it
+    /// covers the window with the same segments.
+    #[test]
+    fn a_negative_step_covers_the_window_like_a_positive_one() {
+        let positive = family_segments(
+            &def(vec![line(0.0, (0.0, 2.5), (0.0, 5.0), &[])]),
+            THUMBNAIL_WINDOW_MM,
+            TEST_DOT_MM,
+        );
+        let negative = family_segments(
+            &def(vec![line(0.0, (0.0, 2.5), (0.0, -5.0), &[])]),
+            THUMBNAIL_WINDOW_MM,
+            TEST_DOT_MM,
+        );
+        let sorted = |segments: &[(Coordinate, Coordinate)]| {
+            let mut keys: Vec<(f64, f64, f64)> = segments
+                .iter()
+                .map(|(a, b)| (a.y(), a.x(), b.x()))
+                .collect();
+            keys.sort_by(|p, q| p.partial_cmp(q).unwrap());
+            keys
+        };
+        let (p, n) = (sorted(&positive), sorted(&negative));
+        assert_eq!(p.len(), n.len());
+        for (x, y) in p.iter().zip(&n) {
+            assert_close(x.0, y.0);
+            assert_close(x.1, y.1);
+            assert_close(x.2, y.2);
+        }
+    }
+
+    /// A NaN angle gives no lines, and neither does a family with no spacing.
+    #[test]
+    fn a_nan_angle_or_zero_spacing_gives_nothing() {
+        let nan_angle = family_segments(
+            &def(vec![line(f64::NAN, (0.0, 2.5), (0.0, 5.0), &[])]),
+            THUMBNAIL_WINDOW_MM,
+            TEST_DOT_MM,
+        );
+        assert!(nan_angle.is_empty());
+
+        let zero_spacing = family_segments(
+            &def(vec![line(0.0, (0.0, 2.5), (0.0, 0.0), &[])]),
+            THUMBNAIL_WINDOW_MM,
+            TEST_DOT_MM,
+        );
+        assert!(zero_spacing.is_empty());
     }
 
     #[test]
