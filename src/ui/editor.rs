@@ -2599,7 +2599,25 @@ pub fn render_viewport(
     });
     events.append(&mut state.pending_events);
     ctx.data_mut(|data| data.insert_temp(egui::Id::new(SESSION_ID), (session_key, state)));
+    wake_for_events(&ctx, &events);
     events
+}
+
+/// Makes the host see `events` now. The editor normally runs in its own
+/// viewport, and egui repaints only the viewport that got input; a host that
+/// collects these events and applies them from its main viewport would
+/// otherwise sit on them until something else wakes the main window (seconds,
+/// on an idle app), so Duplicate / Apply / Delete appeared to lag. The
+/// editor's own viewport is woken as well, to redraw once the host has
+/// answered.
+fn wake_for_events(ctx: &egui::Context, events: &[HatchEvent]) {
+    if events.is_empty() {
+        return;
+    }
+    ctx.request_repaint_of(egui::ViewportId::ROOT);
+    ctx.request_repaint();
+    // The host answers on its next frame; look again right after it.
+    ctx.request_repaint_after(std::time::Duration::from_millis(60));
 }
 
 /// Accepts the app's document transaction result only for the matching draft.
@@ -4285,5 +4303,51 @@ mod solid_dash_text_tests {
                 "2 dashed line families were imported as solid lines because their dashes are too fine to edit. 1 dashed line family was imported as solid lines because their dashes cannot be represented exactly."
             )
         );
+    }
+}
+
+#[cfg(test)]
+mod host_wake_tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// Runs one frame in the editor's own (non-root) viewport, calling `wake`,
+    /// and returns the root viewport's requested repaint delay, if any.
+    fn root_delay_after(events: &[HatchEvent]) -> Option<Duration> {
+        let ctx = egui::Context::default();
+        let editor = egui::ViewportId::from_hash_of("pattern_editor");
+        let input = |id| egui::RawInput {
+            viewport_id: id,
+            viewports: [
+                (egui::ViewportId::ROOT, egui::ViewportInfo::default()),
+                (editor, egui::ViewportInfo::default()),
+            ]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        };
+        // Both viewports run a few frames so their first-frame repaint
+        // requests are spent, as in an idle app.
+        for _ in 0..3 {
+            let _ = ctx.run_ui(input(egui::ViewportId::ROOT), |_| {});
+            let _ = ctx.run_ui(input(editor), |_| {});
+        }
+        let _ = ctx.run_ui(input(egui::ViewportId::ROOT), |_| {});
+        let out = ctx.run_ui(input(editor), |_| wake_for_events(&ctx, events));
+        out.viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .map(|v| v.repaint_delay)
+    }
+
+    /// Duplicate (and Apply, Delete...) lagged by seconds because the host
+    /// drains the events in the main viewport, which nothing woke.
+    #[test]
+    fn events_wake_the_host_viewport_at_once() {
+        assert_eq!(root_delay_after(&[HatchEvent::Close]), Some(Duration::ZERO));
+    }
+
+    #[test]
+    fn no_events_leave_the_host_asleep() {
+        assert_ne!(root_delay_after(&[]), Some(Duration::ZERO));
     }
 }
