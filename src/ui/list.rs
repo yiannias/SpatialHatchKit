@@ -325,7 +325,7 @@ pub(super) fn show(
             st.rename = Some(editor.draft_name().to_owned());
         } else {
             st.notice = Some(Err(
-                "A saved pattern keeps its name. Copy it to make one under a new name.".into(),
+                "A saved pattern keeps its name. Duplicate it to make one under a new name.".into(),
             ));
         }
     };
@@ -420,7 +420,7 @@ pub(super) fn show(
         &sk,
         row1,
         button_gap,
-        &["New", "Edit", "Copy", "Delete"],
+        &["New", "Edit", "Duplicate", "Delete"],
         &[],
         &[true, has_selection, has_selection, has_selection],
     ) {
