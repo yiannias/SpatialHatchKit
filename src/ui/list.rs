@@ -1,4 +1,4 @@
-//! The hatch editor's left column: the pattern list (List / Thumbnails),
+//! The hatch editor's left column: the pattern list (List / Thumbnails icons),
 //! New / Edit / Copy / Delete, and Import from... / Export to...
 //!
 //! **Prior art, reused rather than rebuilt.** The list, its selection bar, the
@@ -251,7 +251,7 @@ pub(super) fn show(
     }
 
     sm::framed_region(ui, &sk, frame, Some("Hatch Patterns"));
-    list_tabs(
+    view_mode_switch(
         ui,
         Rect::from_min_size(
             Pos2::new(frame.left() + 10.0, frame.top() + 3.0),
@@ -706,62 +706,97 @@ fn prompts(
     }
 }
 
-/// The List / Thumbnail switch: two folder-style tabs across the top of the
-/// list, the chosen one lit and joined to the list below (Chris's sketch).
-fn list_tabs(ui: &mut egui::Ui, rect: Rect, mode: &mut StyleListMode) {
-    let tab_w = 96.0;
-    for (i, (label, value)) in [
-        ("List", StyleListMode::List),
-        ("Thumbnail", StyleListMode::Thumbnails),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let tab = Rect::from_min_size(
-            Pos2::new(rect.left() + i as f32 * (tab_w + 4.0), rect.top()),
-            Vec2::new(tab_w, rect.height()),
-        );
-        let response = ui.interact(
-            tab,
-            ui.id().with(("hatch_list_tab", i)),
-            egui::Sense::click(),
-        );
-        let active = *mode == value;
-        let painter = ui.painter();
-        let radius = egui::CornerRadius {
-            nw: 8,
-            ne: 8,
-            sw: 0,
-            se: 0,
-        };
-        let fill = if active {
-            ui.visuals().widgets.inactive.weak_bg_fill
-        } else if response.hovered() {
-            ui.visuals().widgets.hovered.weak_bg_fill
-        } else {
-            egui::Color32::TRANSPARENT
-        };
-        painter.rect_filled(tab, radius, fill);
-        painter.rect_stroke(
-            tab,
-            radius,
-            egui::Stroke::new(1.0, ui.visuals().widgets.noninteractive.bg_stroke.color),
-            egui::StrokeKind::Inside,
-        );
-        painter.text(
-            tab.center(),
-            egui::Align2::CENTER_CENTER,
-            label,
-            egui::FontId::proportional(15.0),
-            if active || response.hovered() {
-                sm::palette::BRIGHT
-            } else {
-                sm::palette::MUTED
-            },
-        );
-        if response.clicked() {
-            *mode = value;
+/// Side of one view-mode button, in screen points.
+const VIEW_SWITCH_BUTTON: f32 = 18.0;
+
+/// The two button rects of [`view_mode_switch`] (list, thumbnails), packed
+/// against the right edge of `area` and centred on its height.
+fn view_mode_switch_rects(area: Rect) -> [Rect; 2] {
+    let side = VIEW_SWITCH_BUTTON.min(area.height());
+    let gap = 2.0;
+    let top = area.center().y - side / 2.0;
+    let thumbs = Rect::from_min_size(Pos2::new(area.right() - side, top), Vec2::splat(side));
+    let list = thumbs.translate(Vec2::new(-(side + gap), 0.0));
+    [list, thumbs]
+}
+
+/// Paints the list glyph (three rules) or the thumbnails glyph (2x2 squares)
+/// in `rect`. Stroke is about 7% of the icon side and never under a pixel, the
+/// same rule the sketch manager's switch follows.
+fn paint_view_mode_glyph(
+    painter: &egui::Painter,
+    rect: Rect,
+    mode: StyleListMode,
+    color: egui::Color32,
+) {
+    let size = rect.width().min(rect.height());
+    let stroke = egui::Stroke::new((size * 0.072).max(1.0), color);
+    let at = |x: f32, y: f32| rect.center() + Vec2::new(x - 50.0, y - 50.0) * (size / 100.0);
+    match mode {
+        StyleListMode::List => {
+            for y in [30.0, 50.0, 70.0] {
+                painter.line_segment([at(22.0, y), at(78.0, y)], stroke);
+            }
         }
+        StyleListMode::Thumbnails => {
+            for (x, y) in [(22.0, 22.0), (54.0, 22.0), (22.0, 54.0), (54.0, 54.0)] {
+                painter.rect_stroke(
+                    Rect::from_min_max(at(x, y), at(x + 24.0, y + 24.0)),
+                    egui::CornerRadius::ZERO,
+                    stroke,
+                    egui::StrokeKind::Middle,
+                );
+            }
+        }
+    }
+}
+
+/// The List / Thumbnails switch: two small monochrome icon buttons in the
+/// right corner of the list header, Explorer-style. Only the active mode's
+/// button carries colour (the selection blue, as a glyph colour and a faint
+/// tint); the other stays muted until hovered. Both are focusable and report
+/// their label ("List", "Thumbnails") to accessibility.
+fn view_mode_switch(ui: &mut egui::Ui, area: Rect, mode: &mut StyleListMode) {
+    let rects = view_mode_switch_rects(area);
+    for (rect, this) in rects
+        .into_iter()
+        .zip([StyleListMode::List, StyleListMode::Thumbnails])
+    {
+        let (id, tip) = match this {
+            StyleListMode::List => ("hatch_list_mode_list", "List"),
+            StyleListMode::Thumbnails => ("hatch_list_mode_thumbnails", "Thumbnails"),
+        };
+        let response = ui
+            .interact(rect, ui.id().with(id), egui::Sense::click())
+            .on_hover_text(tip);
+        let active = *mode == this;
+        response.widget_info(|| {
+            egui::WidgetInfo::selected(egui::WidgetType::Button, ui.is_enabled(), active, tip)
+        });
+        if response.clicked() {
+            *mode = this;
+        }
+        let active = *mode == this;
+        let color = if active {
+            sm::palette::PRIMARY
+        } else if response.hovered() {
+            sm::palette::BRIGHT
+        } else {
+            sm::palette::MUTED
+        };
+        let painter = ui.painter();
+        if active {
+            painter.rect_filled(rect, 4.0, sm::palette::PRIMARY.gamma_multiply(0.22));
+        }
+        if response.has_focus() {
+            painter.rect_stroke(
+                rect,
+                4.0,
+                ui.visuals().selection.stroke,
+                egui::StrokeKind::Inside,
+            );
+        }
+        paint_view_mode_glyph(painter, rect.shrink(rect.width() * 0.1), this, color);
     }
 }
 
@@ -930,5 +965,375 @@ mod tests {
             }
             other => panic!("expected an import event, got {other:?}"),
         }
+    }
+
+    // ---- List / Thumbnails icon switch ----------------------------------
+
+    const SWITCH_AREA: Rect = Rect {
+        min: Pos2::new(40.0, 40.0),
+        max: Pos2::new(240.0, 60.0),
+    };
+
+    /// A headless frame loop around [`view_mode_switch`].
+    struct SwitchHarness {
+        ctx: egui::Context,
+        mode: StyleListMode,
+        time: f64,
+        pointer: Option<Pos2>,
+    }
+
+    impl SwitchHarness {
+        fn new(mode: StyleListMode) -> Self {
+            let mut h = Self {
+                ctx: egui::Context::default(),
+                mode,
+                time: 0.0,
+                pointer: None,
+            };
+            h.frame(Vec::new());
+            h.frame(Vec::new());
+            h
+        }
+
+        fn frame(&mut self, events: Vec<egui::Event>) -> egui::FullOutput {
+            self.time += 0.1;
+            let mode = &mut self.mode;
+            self.ctx.run_ui(
+                egui::RawInput {
+                    time: Some(self.time),
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 200.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| view_mode_switch(ui, SWITCH_AREA, mode),
+            )
+        }
+
+        fn move_to(&mut self, pos: Pos2) -> egui::FullOutput {
+            self.pointer = Some(pos);
+            self.frame(vec![egui::Event::PointerMoved(pos)])
+        }
+
+        fn click(&mut self, pos: Pos2) {
+            self.move_to(pos);
+            for pressed in [true, false] {
+                self.frame(vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                }]);
+            }
+            self.frame(Vec::new());
+        }
+    }
+
+    /// Stroke colours of the shapes whose bounds sit inside `rect`.
+    fn glyph_colors(output: &egui::FullOutput, rect: Rect) -> Vec<Color32> {
+        fn walk(shape: &egui::Shape, rect: Rect, out: &mut Vec<Color32>) {
+            match shape {
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, rect, out)),
+                egui::Shape::LineSegment { points, stroke } if rect.contains(points[0]) => {
+                    out.push(stroke.color);
+                }
+                egui::Shape::Rect(r)
+                    if rect.contains_rect(r.rect) && r.fill == Color32::TRANSPARENT =>
+                {
+                    out.push(r.stroke.color);
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for clipped in &output.shapes {
+            walk(&clipped.shape, rect, &mut out);
+        }
+        out
+    }
+
+    fn painted_text(output: &egui::FullOutput) -> Vec<String> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+                egui::Shape::Text(t) => out.push(t.galley.text().to_owned()),
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for clipped in &output.shapes {
+            walk(&clipped.shape, &mut out);
+        }
+        out
+    }
+
+    #[test]
+    fn clicking_each_icon_switches_mode_and_reclick_keeps_it() {
+        let mut h = SwitchHarness::new(StyleListMode::List);
+        let [list, thumbs] = view_mode_switch_rects(SWITCH_AREA);
+        h.click(thumbs.center());
+        assert_eq!(h.mode, StyleListMode::Thumbnails);
+        h.click(thumbs.center());
+        assert_eq!(h.mode, StyleListMode::Thumbnails);
+        h.click(list.center());
+        assert_eq!(h.mode, StyleListMode::List);
+    }
+
+    #[test]
+    fn only_the_active_icon_carries_the_state_colour() {
+        let [list, thumbs] = view_mode_switch_rects(SWITCH_AREA);
+        for (mode, active, idle) in [
+            (StyleListMode::List, list, thumbs),
+            (StyleListMode::Thumbnails, thumbs, list),
+        ] {
+            let mut h = SwitchHarness::new(mode);
+            // Pointer parked away from both buttons so hover colour is out of play.
+            h.move_to(Pos2::new(5.0, 150.0));
+            let out = h.frame(Vec::new());
+            let lit = glyph_colors(&out, active);
+            let dim = glyph_colors(&out, idle);
+            assert!(!lit.is_empty() && !dim.is_empty());
+            assert!(lit.iter().all(|c| *c == sm::palette::PRIMARY), "{lit:?}");
+            assert!(dim.iter().all(|c| *c == sm::palette::MUTED), "{dim:?}");
+        }
+    }
+
+    #[test]
+    fn icons_show_list_and_thumbnails_tooltips() {
+        let [list, thumbs] = view_mode_switch_rects(SWITCH_AREA);
+        for (rect, tip) in [(list, "List"), (thumbs, "Thumbnails")] {
+            let mut h = SwitchHarness::new(StyleListMode::List);
+            h.move_to(rect.center());
+            let mut seen = false;
+            for _ in 0..12 {
+                h.time += 0.2;
+                let out = h.frame(Vec::new());
+                seen |= painted_text(&out).iter().any(|t| t == tip);
+            }
+            assert!(seen, "tooltip {tip:?} not shown");
+        }
+    }
+
+    #[test]
+    fn icons_are_focusable_and_labelled() {
+        let mut h = SwitchHarness::new(StyleListMode::List);
+        h.ctx.enable_accesskit();
+        let key = |key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        // Tab walks onto both buttons, in order.
+        h.frame(vec![key(egui::Key::Tab)]);
+        let first = h.ctx.memory(|m| m.focused());
+        h.frame(vec![key(egui::Key::Tab)]);
+        let second = h.ctx.memory(|m| m.focused());
+        assert!(first.is_some() && second.is_some() && first != second);
+        // Enter on the focused (second, Thumbnails) button switches the mode.
+        h.frame(vec![key(egui::Key::Enter)]);
+        h.frame(Vec::new());
+        assert_eq!(h.mode, StyleListMode::Thumbnails);
+        // Both buttons are exposed to accessibility under their labels.
+        let out = h.frame(Vec::new());
+        let update = out.platform_output.accesskit_update.expect("accesskit on");
+        let labels: Vec<String> = update
+            .nodes
+            .iter()
+            .filter_map(|(_, node)| node.label().map(str::to_owned))
+            .collect();
+        for want in ["List", "Thumbnails"] {
+            assert!(labels.iter().any(|l| l == want), "{want} not in {labels:?}");
+        }
+    }
+
+    #[test]
+    fn buttons_are_icon_sized_and_right_aligned() {
+        let [list, thumbs] = view_mode_switch_rects(SWITCH_AREA);
+        assert_eq!(thumbs.right(), SWITCH_AREA.right());
+        assert!(list.right() < thumbs.left());
+        assert!(thumbs.width() <= SWITCH_AREA.height());
+    }
+
+    // ---- Offscreen preview ------------------------------------------------
+
+    /// Minimal PNG writer (stored deflate blocks), so the preview needs no
+    /// image crate.
+    fn write_png(path: &std::path::Path, w: u32, h: u32, rgb: &[u8]) {
+        fn crc(data: &[u8]) -> u32 {
+            let mut c = !0u32;
+            for &b in data {
+                c ^= u32::from(b);
+                for _ in 0..8 {
+                    c = if c & 1 != 0 {
+                        0xEDB8_8320 ^ (c >> 1)
+                    } else {
+                        c >> 1
+                    };
+                }
+            }
+            !c
+        }
+        fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+            out.extend((data.len() as u32).to_be_bytes());
+            let mut body = kind.to_vec();
+            body.extend(data);
+            out.extend(&body);
+            out.extend(crc(&body).to_be_bytes());
+        }
+        let mut raw = Vec::new();
+        for row in rgb.chunks(w as usize * 3) {
+            raw.push(0);
+            raw.extend(row);
+        }
+        let mut z = vec![0x78, 0x01];
+        let mut blocks = raw.chunks(65535).peekable();
+        while let Some(block) = blocks.next() {
+            z.push(u8::from(blocks.peek().is_none()));
+            z.extend((block.len() as u16).to_le_bytes());
+            z.extend((!(block.len() as u16)).to_le_bytes());
+            z.extend(block);
+        }
+        let (mut a, mut b) = (1u32, 0u32);
+        for &x in &raw {
+            a = (a + u32::from(x)) % 65521;
+            b = (b + a) % 65521;
+        }
+        z.extend(((b << 16) | a).to_be_bytes());
+        let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        let mut ihdr = Vec::new();
+        ihdr.extend(w.to_be_bytes());
+        ihdr.extend(h.to_be_bytes());
+        ihdr.extend([8, 2, 0, 0, 0]);
+        chunk(&mut png, b"IHDR", &ihdr);
+        chunk(&mut png, b"IDAT", &z);
+        chunk(&mut png, b"IEND", &[]);
+        std::fs::write(path, png).unwrap();
+    }
+
+    /// Paints line segments and rect fills/strokes from `output` into a
+    /// supersampled CPU canvas. Enough for the icon glyphs; text is skipped.
+    fn rasterize(
+        output: &egui::FullOutput,
+        crop: Rect,
+        scale: f32,
+        bg: [f32; 3],
+    ) -> (u32, u32, Vec<u8>) {
+        fn shapes<'a>(s: &'a egui::Shape, out: &mut Vec<&'a egui::Shape>) {
+            match s {
+                egui::Shape::Vec(v) => v.iter().for_each(|s| shapes(s, out)),
+                other => out.push(other),
+            }
+        }
+        let (w, h) = (
+            (crop.width() * scale) as u32,
+            (crop.height() * scale) as u32,
+        );
+        let mut px = vec![bg; (w * h) as usize];
+        let mut blend = |x: u32, y: u32, c: Color32, cov: f32| {
+            let a = f32::from(c.a()) / 255.0 * cov.clamp(0.0, 1.0);
+            let dst = &mut px[(y * w + x) as usize];
+            // Color32 is premultiplied; undo it for a straight-alpha blend.
+            let straight = |v: u8| {
+                if c.a() == 0 {
+                    0.0
+                } else {
+                    f32::from(v) * 255.0 / f32::from(c.a())
+                }
+            };
+            for (d, v) in dst.iter_mut().zip([c.r(), c.g(), c.b()]) {
+                *d = *d * (1.0 - a) + straight(v) * a;
+            }
+        };
+        // Coverage of a thick segment from p to q at pixel centre, 1px soft edge.
+        let seg = |blend: &mut dyn FnMut(u32, u32, Color32, f32),
+                   p: Pos2,
+                   q: Pos2,
+                   width: f32,
+                   c: Color32| {
+            let (p, q) = (
+                ((p - crop.min) * scale).to_pos2(),
+                ((q - crop.min) * scale).to_pos2(),
+            );
+            let half = width * scale / 2.0;
+            let d = q - p;
+            let len2 = d.length_sq().max(1e-6);
+            for y in 0..h {
+                for x in 0..w {
+                    let c0 = Pos2::new(x as f32 + 0.5, y as f32 + 0.5);
+                    let t = (((c0 - p).dot(d)) / len2).clamp(0.0, 1.0);
+                    let dist = (c0 - (p + d * t)).length();
+                    let cov = (half + 0.5 - dist).clamp(0.0, 1.0);
+                    if cov > 0.0 {
+                        blend(x, y, c, cov);
+                    }
+                }
+            }
+        };
+        let mut flat = Vec::new();
+        for clipped in &output.shapes {
+            shapes(&clipped.shape, &mut flat);
+        }
+        for shape in flat {
+            match shape {
+                egui::Shape::LineSegment { points, stroke } => {
+                    seg(&mut blend, points[0], points[1], stroke.width, stroke.color);
+                }
+                egui::Shape::Rect(r) => {
+                    if r.fill != Color32::TRANSPARENT {
+                        for y in 0..h {
+                            for x in 0..w {
+                                let c0 =
+                                    crop.min + Vec2::new(x as f32 + 0.5, y as f32 + 0.5) / scale;
+                                if r.rect.contains(c0) {
+                                    blend(x, y, r.fill, 1.0);
+                                }
+                            }
+                        }
+                    }
+                    if r.stroke.width > 0.0 {
+                        let (a, b, c, d) = (
+                            r.rect.left_top(),
+                            r.rect.right_top(),
+                            r.rect.right_bottom(),
+                            r.rect.left_bottom(),
+                        );
+                        for (p, q) in [(a, b), (b, c), (c, d), (d, a)] {
+                            seg(&mut blend, p, q, r.stroke.width, r.stroke.color);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let rgb = px
+            .iter()
+            .flat_map(|p| p.map(|v| v.clamp(0.0, 255.0) as u8))
+            .collect();
+        (w, h, rgb)
+    }
+
+    /// Renders the switch in both modes into `docs/design/` with no window.
+    /// Run: `cargo test --features ui list_view_switch_preview -- --ignored`.
+    #[test]
+    #[ignore = "manual: writes docs/design/2026-10-18_list-view-switch.png"]
+    fn list_view_switch_preview() {
+        let bg = [32.0, 32.0, 32.0];
+        let crop = Rect::from_min_max(Pos2::new(190.0, 36.0), Pos2::new(244.0, 64.0));
+        let scale = 12.0;
+        let mut rows: Vec<u8> = Vec::new();
+        let (mut width, mut height) = (0, 0);
+        for mode in [StyleListMode::List, StyleListMode::Thumbnails] {
+            let mut h = SwitchHarness::new(mode);
+            h.move_to(Pos2::new(5.0, 150.0));
+            let out = h.frame(Vec::new());
+            let (w, hh, rgb) = rasterize(&out, crop, scale, bg);
+            (width, height) = (w, height + hh);
+            rows.extend(rgb);
+        }
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("docs/design/2026-10-18_list-view-switch.png");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        write_png(&path, width, height, &rows);
     }
 }
