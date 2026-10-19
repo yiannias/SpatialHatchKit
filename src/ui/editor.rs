@@ -2469,7 +2469,8 @@ pub fn render_viewport(
             ui.horizontal(|ui| {
                 let status = state.save_status();
                 let color = match status {
-                    SaveStatus::Unsaved => egui::Color32::from_rgb(240, 180, 70),
+                    SaveStatus::Unsaved => spatial_ui_kit::theme::warning_color(ui.visuals()),
+                    SaveStatus::Saved => spatial_ui_kit::theme::ok_color(ui.visuals()),
                     _ => ui.visuals().weak_text_color(),
                 };
                 ui.colored_label(color, status.text());
