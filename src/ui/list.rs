@@ -332,9 +332,20 @@ pub(super) fn show(
 
     let draft = input.draft;
     let allowed = |name: &str| Some(name) != draft;
-    // The name is checked for emptiness by the kit; a draft may take any other
-    // name, as the modal rename it replaces allowed.
-    let validate = |_: &str, _: &str| Ok(());
+    // The same rule as the style managers: not empty, and not another pattern's
+    // name (case-insensitively; the draft itself may change case).
+    let validate = |original: &str, new: &str| {
+        if new.trim().is_empty() {
+            return Err("A name cannot be empty".to_owned());
+        }
+        if names
+            .iter()
+            .any(|n| n.eq_ignore_ascii_case(new) && !n.eq_ignore_ascii_case(original))
+        {
+            return Err("A pattern with that name already exists".to_owned());
+        }
+        Ok(())
+    };
     let mut mode = st.mode;
     let mut extra = |ui: &mut egui::Ui, row_name: &str| -> bool {
         let mut close = false;
@@ -386,8 +397,7 @@ pub(super) fn show(
             }
             ListEvent::RenameDenied(_) => {
                 st.notice = Some(Err(
-                    "A saved pattern keeps its name. Duplicate it to make one under a new name."
-                        .into(),
+                    "A saved pattern keeps its name. Copy it to make one under a new name.".into(),
                 ));
             }
             ListEvent::Duplicate(name) => request(&mut st, SwitchTarget::Copy(name), events),

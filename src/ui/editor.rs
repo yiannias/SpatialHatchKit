@@ -4332,6 +4332,46 @@ mod existing_pattern_tests {
         assert_eq!(state(&ctx).name, "Drawn Tile");
     }
 
+    /// A draft cannot take another pattern's name (any case), or none: the editor
+    /// stays open with the reason.
+    #[test]
+    fn a_draft_rename_to_an_existing_or_empty_name_is_refused_inline() {
+        let ctx = egui::Context::default();
+        let library = library_with_tile();
+        let mut time = 0.0;
+        let req = request_for(None, false);
+        settle_list(&ctx, &req, &library, &mut time, 3);
+        for typed in ["drawn tile", "   "] {
+            spatial_ui_kit::style_list::start_rename(
+                &ctx,
+                crate::ui::list::RENAME_KEY,
+                &state(&ctx).name,
+            );
+            settle_list(&ctx, &req, &library, &mut time, 3);
+            let before = state(&ctx).name;
+            frame_with(
+                &ctx,
+                &req,
+                &library,
+                &mut time,
+                vec![egui::Event::Text(typed.into())],
+            );
+            press_key(&ctx, &req, &library, &mut time, egui::Key::Enter);
+            assert_eq!(state(&ctx).name, before, "{typed:?} must not rename");
+            assert!(spatial_ui_kit::style_list::rename_is_open(
+                &ctx,
+                crate::ui::list::RENAME_KEY
+            ));
+            let (out, _) = frame_with(&ctx, &req, &library, &mut time, Vec::new());
+            let text = visible_text(&out);
+            assert!(
+                text.contains("already exists") || text.contains("cannot be empty"),
+                "{typed:?}: {text}"
+            );
+            press_key(&ctx, &req, &library, &mut time, egui::Key::Escape);
+        }
+    }
+
     /// Copy opens a draft of the pattern and starts renaming its row at once.
     #[test]
     fn copy_starts_a_rename_on_the_new_draft() {
