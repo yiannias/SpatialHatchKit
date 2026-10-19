@@ -33,7 +33,8 @@ pub(super) use crate::session::{copy_draft_name, new_draft_name};
 use crate::ui::thumbnail::paint_builtin_thumbnail;
 use crate::ui::{HatchEditorRequest, HatchEvent, HatchHost};
 use egui::{Pos2, Rect, Vec2};
-use spatial_ui_kit::sketch::{self as sm, ButtonKind, SketchFrame, StyleListMode, StyleListRow};
+use spatial_ui_kit::sketch::{self as sm, ButtonKind, SketchFrame, StyleListMode};
+use spatial_ui_kit::style_list::{self as kit, ListEvent, ListRow, StyleList};
 
 /// Sketch units to screen points for this column. The design sketch is drawn
 /// at 1618 points wide; this column is a quarter of that.
@@ -45,6 +46,11 @@ pub const LIST_SCALE: f32 = 0.72;
 
 const SCALE: f32 = LIST_SCALE;
 const STATE_KEY: &str = "hatch_kit_pattern_list_state";
+/// Key of the list's in-place rename in the kit list widget.
+pub(super) const RENAME_KEY: &str = "hatch_pattern_list";
+/// How long a New / Copy waits for its draft before the pending rename is
+/// forgotten (a prompt may be open in between).
+const RENAME_AFTER_OPEN_SECS: f64 = 120.0;
 
 // ---------------------------------------------------------------------------
 // Persisted list state
@@ -60,10 +66,10 @@ struct ListState {
     /// The built-in default was asked to be deleted.
     built_in_delete: Option<String>,
     notice: Option<Result<String, String>>,
-    /// The draft's name while the rename box is open.
-    rename: Option<String>,
-    /// The right-click menu: the row it was opened on and where.
-    menu: Option<(usize, Pos2)>,
+    /// A New or Copy was asked for while the editor was on this session: when
+    /// a different session opens on a draft, its row starts renaming (the
+    /// session id, and the `egui` time of the request).
+    rename_after_open: Option<(u64, f64)>,
 }
 
 fn load(ctx: &egui::Context) -> ListState {
@@ -78,14 +84,18 @@ fn store(ctx: &egui::Context, state: ListState) {
 /// Forgets prompts and notices (the List / Thumbnails choice stays). Called
 /// whenever the editor is opened, retargeted or closed.
 pub fn reset(ctx: &egui::Context) {
-    let mode = load(ctx).mode;
+    let old = load(ctx);
+    // A pending rename-after-open survives: the host resets the list as it
+    // opens the very session that rename is waiting for.
     store(
         ctx,
         ListState {
-            mode,
+            mode: old.mode,
+            rename_after_open: old.rename_after_open,
             ..Default::default()
         },
     );
+    kit::cancel_rename(ctx, RENAME_KEY);
 }
 
 /// The editor window's X was pressed with unsaved changes: open the
@@ -251,26 +261,23 @@ pub(super) fn show(
     }
 
     sm::framed_region(ui, &sk, frame, Some("Hatch Patterns"));
-    view_mode_switch(
-        ui,
-        Rect::from_min_size(
-            Pos2::new(frame.left() + 10.0, frame.top() + 3.0),
-            Vec2::new(frame.width() - 20.0, 20.0),
-        ),
-        &mut st.mode,
-    );
 
-    // Rows: the catalog in its own order, then the unsaved draft, if any.
+    // Rows: the catalog in its own order, then the unsaved draft, if any. A
+    // saved pattern keeps its name (fill styles refer to it), so its rows are
+    // locked: a rename gesture on one explains that instead of opening an
+    // editor. Only the draft renames in place.
     let entries = catalog.patterns();
     let names: Vec<&str> = entries.iter().map(|p| p.name.as_str()).collect();
     let thumbnails = st.mode == StyleListMode::Thumbnails;
-    let mut rows: Vec<StyleListRow<'_>> = entries
+    let mut rows: Vec<ListRow<'_>> = entries
         .iter()
         .map(|entry| {
             let name = entry.name.as_str();
-            let italic = catalog.is_reserved(name);
+            let row = ListRow::style(name)
+                .locked()
+                .italic(catalog.is_reserved(name));
             if thumbnails {
-                StyleListRow::with_thumbnail(name, move |ui, rect| {
+                row.with_thumbnail(move |ui, rect| {
                     // A host that paints nothing gets the kit's own preview, in
                     // the list's text colour.
                     if !host.paint_thumbnail(ui.painter(), rect, entry) {
@@ -282,14 +289,13 @@ pub(super) fn show(
                         );
                     }
                 })
-                .italic(italic)
             } else {
-                StyleListRow::plain(name).italic(italic)
+                row
             }
         })
         .collect();
     if let Some(draft) = input.draft {
-        rows.push(StyleListRow::plain(draft));
+        rows.push(ListRow::style(draft));
     }
     let selected_index = if input.draft.is_some() {
         Some(rows.len() - 1)
@@ -298,40 +304,62 @@ pub(super) fn show(
             .selected
             .and_then(|sel| names.iter().position(|n| n.eq_ignore_ascii_case(sel)))
     };
-    let list = sm::style_list(ui, &sk, frame, &rows, selected_index, st.mode);
-    // Lets the host drop what it cached for patterns that are gone.
-    host.end_frame(&names);
 
     let selected_name: Option<String> = input.selected.map(str::to_owned);
     let dirty = editor.is_dirty();
+    let session = editor.session_id();
+    let now = ctx.input(|i| i.time);
+    // New and Copy open a draft; its row starts renaming once it exists.
     let request = |st: &mut ListState, target: SwitchTarget, events: &mut Vec<HatchEvent>| {
         st.notice = None;
+        if matches!(target, SwitchTarget::New | SwitchTarget::Copy(_)) {
+            st.rename_after_open = Some((session, now));
+        }
         if let Some(go) = st.guard.request(target, dirty) {
             events.push(open_event(go));
         }
     };
-
-    // Right-click a row for its menu; F2 renames straight away.
-    if let Some(index) = list.secondary_clicked {
-        let at = ctx
-            .input(|i| i.pointer.interact_pos())
-            .unwrap_or(area.center());
-        st.menu = Some((index, at));
-    }
-    let begin_rename = |st: &mut ListState, editor: &PatternEditorState, on_draft: bool| {
-        // Only the unsaved draft can be renamed here: a saved pattern's name
-        // is what fill styles refer to.
-        if on_draft {
-            st.rename = Some(editor.draft_name().to_owned());
-        } else {
-            st.notice = Some(Err(
-                "A saved pattern keeps its name. Duplicate it to make one under a new name.".into(),
-            ));
+    if let Some((from, at)) = st.rename_after_open {
+        if now - at > RENAME_AFTER_OPEN_SECS {
+            st.rename_after_open = None;
+        } else if from != session {
+            st.rename_after_open = None;
+            if let Some(draft) = input.draft {
+                kit::start_rename(&ctx, RENAME_KEY, draft);
+            }
         }
-    };
-    if !ctx.egui_wants_keyboard_input() && ctx.input(|i| i.key_pressed(egui::Key::F2)) {
-        begin_rename(&mut st, editor, input.draft.is_some());
     }
+
+    let draft = input.draft;
+    let allowed = |name: &str| Some(name) != draft;
+    // The name is checked for emptiness by the kit; a draft may take any other
+    // name, as the modal rename it replaces allowed.
+    let validate = |_: &str, _: &str| Ok(());
+    let mut mode = st.mode;
+    let mut extra = |ui: &mut egui::Ui, row_name: &str| -> bool {
+        let mut close = false;
+        ui.separator();
+        if ui.add(egui::Button::new("New").frame(false)).clicked() {
+            request(&mut st, SwitchTarget::New, events);
+            close = true;
+        }
+        let is_open_row = selected_name.as_deref() == Some(row_name);
+        ui.add_enabled_ui(is_open_row, |ui| {
+            ui.menu_button("Export to…", |ui| editor.export_menu(ui, host))
+                .response
+                .on_disabled_hover_text("Open this pattern first to export it");
+        });
+        close
+    };
+    let list = StyleList::new(RENAME_KEY, &validate)
+        .duplicate_if(&allowed)
+        .delete_if(&allowed)
+        .extra_menu(&mut extra)
+        .show(ui, &sk, frame, rows, selected_index, &mut mode);
+    st.mode = mode;
+    // Lets the host drop what it cached for patterns that are gone.
+    host.end_frame(&names);
+
     let begin_delete = |st: &mut ListState, name: &str| {
         st.notice = None;
         match delete_step(catalog, host, name) {
@@ -340,72 +368,31 @@ pub(super) fn show(
             DeleteStep::Confirm => st.confirm_delete = Some(name.to_owned()),
         }
     };
-    if let Some((row, at)) = st.menu {
-        let on_draft = input.draft.is_some() && row + 1 == rows.len();
-        let row_name: Option<String> = names.get(row).map(|n| (*n).to_owned());
-        let is_open_row = row_name
-            .as_deref()
-            .is_some_and(|n| selected_name.as_deref() == Some(n));
-        let mut chosen: Option<&'static str> = None;
-        let menu = egui::Area::new(egui::Id::new("hatch_list_context_menu"))
-            .order(egui::Order::Foreground)
-            .fixed_pos(at)
-            .show(&ctx, |ui| {
-                egui::Frame::menu(ui.style()).show(ui, |ui| {
-                    ui.set_min_width(150.0);
-                    for (label, key, enabled) in [
-                        ("Rename", "rename", true),
-                        ("Duplicate", "duplicate", row_name.is_some()),
-                        ("New", "new", true),
-                        ("Delete", "delete", row_name.is_some()),
-                    ] {
-                        if ui
-                            .add_enabled(enabled, egui::Button::new(label).frame(false))
-                            .clicked()
-                        {
-                            chosen = Some(key);
-                        }
-                    }
-                    ui.separator();
-                    ui.add_enabled_ui(is_open_row, |ui| {
-                        ui.menu_button("Export to…", |ui| editor.export_menu(ui, host))
-                            .response
-                            .on_disabled_hover_text("Open this pattern first to export it");
-                    });
-                });
-            });
-        let clicked_away = ctx.input(|i| i.pointer.any_click())
-            && !menu.response.contains_pointer()
-            && chosen.is_none()
-            && ctx
-                .input(|i| i.pointer.interact_pos())
-                .is_some_and(|p| p.distance(at) > 4.0);
-        let escape = ctx.input(|i| i.key_pressed(egui::Key::Escape));
-        if chosen.is_some() || clicked_away || escape {
-            st.menu = None;
-        }
-        match chosen {
-            Some("rename") => begin_rename(&mut st, editor, on_draft),
-            Some("duplicate") => {
-                if let Some(name) = &row_name {
-                    request(&mut st, SwitchTarget::Copy(name.clone()), events);
+    for event in list.events {
+        match event {
+            ListEvent::Select(index) => {
+                if index < names.len() && selected_index != Some(index) {
+                    request(
+                        &mut st,
+                        SwitchTarget::Existing(names[index].to_owned()),
+                        events,
+                    );
                 }
             }
-            Some("new") => request(&mut st, SwitchTarget::New, events),
-            Some("delete") => {
-                if let Some(name) = &row_name {
-                    begin_delete(&mut st, name);
+            ListEvent::RenameRequested(old, new) => {
+                if old == editor.draft_name() {
+                    editor.name = new;
                 }
             }
-            _ => {}
-        }
-    }
-
-    if let Some(index) = list.clicked.filter(|&i| i < names.len()) {
-        let name = names[index];
-        let already = selected_index == Some(index);
-        if !already {
-            request(&mut st, SwitchTarget::Existing(name.to_owned()), events);
+            ListEvent::RenameDenied(_) => {
+                st.notice = Some(Err(
+                    "A saved pattern keeps its name. Duplicate it to make one under a new name."
+                        .into(),
+                ));
+            }
+            ListEvent::Duplicate(name) => request(&mut st, SwitchTarget::Copy(name), events),
+            ListEvent::Delete(name) => begin_delete(&mut st, &name),
+            ListEvent::RenameRefused(..) | ListEvent::ViewModeChanged(_) => {}
         }
     }
 
@@ -420,7 +407,7 @@ pub(super) fn show(
         &sk,
         row1,
         button_gap,
-        &["New", "Edit", "Duplicate", "Delete"],
+        &["New", "Edit", kit::COPY_BUTTON_LABEL, "Delete"],
         &[],
         &[true, has_selection, has_selection, has_selection],
     ) {
@@ -535,34 +522,6 @@ fn prompts(
     editor: &mut PatternEditorState,
     events: &mut Vec<HatchEvent>,
 ) {
-    if let Some(mut text) = st.rename.take() {
-        let (mut accept, mut cancel) = (false, false);
-        modal(ctx, "hatch_list_rename", |ui| {
-            ui.heading("Rename pattern");
-            let response = ui.add(egui::TextEdit::singleline(&mut text).desired_width(300.0));
-            response.request_focus();
-            if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                accept = true;
-            }
-            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                cancel = true;
-            }
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                if pill_button(ui, !text.trim().is_empty(), "Rename", APPLY_FILL).clicked() {
-                    accept = true;
-                }
-                if pill_button(ui, true, "Cancel", SECONDARY_FILL).clicked() {
-                    cancel = true;
-                }
-            });
-        });
-        if accept && !text.trim().is_empty() {
-            editor.name = text.trim().to_owned();
-        } else if !cancel {
-            st.rename = Some(text);
-        }
-    }
     if let Some(target) = st.guard.asking().cloned() {
         let mut choice = None;
         modal(ctx, "hatch_list_switch", |ui| {
@@ -593,6 +552,9 @@ fn prompts(
             });
         });
         if let Some(choice) = choice {
+            if matches!(choice, SwitchChoice::Cancel) {
+                st.rename_after_open = None;
+            }
             match st.guard.choose(choice) {
                 GuardStep::StartApply => events.extend(editor.try_begin_apply()),
                 GuardStep::Go(go) => events.push(open_event(go)),
@@ -648,6 +610,7 @@ fn prompts(
         if let Some(copy) = answer {
             st.built_in_delete = None;
             if copy {
+                st.rename_after_open = Some((editor.session_id(), ctx.input(|i| i.time)));
                 if let Some(go) = st
                     .guard
                     .request(SwitchTarget::Copy(name), editor.is_dirty())
@@ -703,100 +666,6 @@ fn prompts(
                 "Importing…".into()
             }));
         }
-    }
-}
-
-/// Side of one view-mode button, in screen points.
-const VIEW_SWITCH_BUTTON: f32 = 18.0;
-
-/// The two button rects of [`view_mode_switch`] (list, thumbnails), packed
-/// against the right edge of `area` and centred on its height.
-fn view_mode_switch_rects(area: Rect) -> [Rect; 2] {
-    let side = VIEW_SWITCH_BUTTON.min(area.height());
-    let gap = 2.0;
-    let top = area.center().y - side / 2.0;
-    let thumbs = Rect::from_min_size(Pos2::new(area.right() - side, top), Vec2::splat(side));
-    let list = thumbs.translate(Vec2::new(-(side + gap), 0.0));
-    [list, thumbs]
-}
-
-/// Paints the list glyph (three rules) or the thumbnails glyph (2x2 squares)
-/// in `rect`. Stroke is about 7% of the icon side and never under a pixel, the
-/// same rule the sketch manager's switch follows.
-fn paint_view_mode_glyph(
-    painter: &egui::Painter,
-    rect: Rect,
-    mode: StyleListMode,
-    color: egui::Color32,
-) {
-    let size = rect.width().min(rect.height());
-    let stroke = egui::Stroke::new((size * 0.072).max(1.0), color);
-    let at = |x: f32, y: f32| rect.center() + Vec2::new(x - 50.0, y - 50.0) * (size / 100.0);
-    match mode {
-        StyleListMode::List => {
-            for y in [30.0, 50.0, 70.0] {
-                painter.line_segment([at(22.0, y), at(78.0, y)], stroke);
-            }
-        }
-        StyleListMode::Thumbnails => {
-            for (x, y) in [(22.0, 22.0), (54.0, 22.0), (22.0, 54.0), (54.0, 54.0)] {
-                painter.rect_stroke(
-                    Rect::from_min_max(at(x, y), at(x + 24.0, y + 24.0)),
-                    egui::CornerRadius::ZERO,
-                    stroke,
-                    egui::StrokeKind::Middle,
-                );
-            }
-        }
-    }
-}
-
-/// The List / Thumbnails switch: two small monochrome icon buttons in the
-/// right corner of the list header, Explorer-style. Only the active mode's
-/// button carries colour (the selection blue, as a glyph colour and a faint
-/// tint); the other stays muted until hovered. Both are focusable and report
-/// their label ("List", "Thumbnails") to accessibility.
-fn view_mode_switch(ui: &mut egui::Ui, area: Rect, mode: &mut StyleListMode) {
-    let rects = view_mode_switch_rects(area);
-    for (rect, this) in rects
-        .into_iter()
-        .zip([StyleListMode::List, StyleListMode::Thumbnails])
-    {
-        let (id, tip) = match this {
-            StyleListMode::List => ("hatch_list_mode_list", "List"),
-            StyleListMode::Thumbnails => ("hatch_list_mode_thumbnails", "Thumbnails"),
-        };
-        let response = ui
-            .interact(rect, ui.id().with(id), egui::Sense::click())
-            .on_hover_text(tip);
-        let active = *mode == this;
-        response.widget_info(|| {
-            egui::WidgetInfo::selected(egui::WidgetType::Button, ui.is_enabled(), active, tip)
-        });
-        if response.clicked() {
-            *mode = this;
-        }
-        let active = *mode == this;
-        let color = if active {
-            sm::palette::PRIMARY
-        } else if response.hovered() {
-            sm::palette::BRIGHT
-        } else {
-            sm::palette::MUTED
-        };
-        let painter = ui.painter();
-        if active {
-            painter.rect_filled(rect, 4.0, sm::palette::PRIMARY.gamma_multiply(0.22));
-        }
-        if response.has_focus() {
-            painter.rect_stroke(
-                rect,
-                4.0,
-                ui.visuals().selection.stroke,
-                egui::StrokeKind::Inside,
-            );
-        }
-        paint_view_mode_glyph(painter, rect.shrink(rect.width() * 0.1), this, color);
     }
 }
 
@@ -965,375 +834,5 @@ mod tests {
             }
             other => panic!("expected an import event, got {other:?}"),
         }
-    }
-
-    // ---- List / Thumbnails icon switch ----------------------------------
-
-    const SWITCH_AREA: Rect = Rect {
-        min: Pos2::new(40.0, 40.0),
-        max: Pos2::new(240.0, 60.0),
-    };
-
-    /// A headless frame loop around [`view_mode_switch`].
-    struct SwitchHarness {
-        ctx: egui::Context,
-        mode: StyleListMode,
-        time: f64,
-        pointer: Option<Pos2>,
-    }
-
-    impl SwitchHarness {
-        fn new(mode: StyleListMode) -> Self {
-            let mut h = Self {
-                ctx: egui::Context::default(),
-                mode,
-                time: 0.0,
-                pointer: None,
-            };
-            h.frame(Vec::new());
-            h.frame(Vec::new());
-            h
-        }
-
-        fn frame(&mut self, events: Vec<egui::Event>) -> egui::FullOutput {
-            self.time += 0.1;
-            let mode = &mut self.mode;
-            self.ctx.run_ui(
-                egui::RawInput {
-                    time: Some(self.time),
-                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 200.0))),
-                    events,
-                    ..Default::default()
-                },
-                |ui| view_mode_switch(ui, SWITCH_AREA, mode),
-            )
-        }
-
-        fn move_to(&mut self, pos: Pos2) -> egui::FullOutput {
-            self.pointer = Some(pos);
-            self.frame(vec![egui::Event::PointerMoved(pos)])
-        }
-
-        fn click(&mut self, pos: Pos2) {
-            self.move_to(pos);
-            for pressed in [true, false] {
-                self.frame(vec![egui::Event::PointerButton {
-                    pos,
-                    button: egui::PointerButton::Primary,
-                    pressed,
-                    modifiers: egui::Modifiers::NONE,
-                }]);
-            }
-            self.frame(Vec::new());
-        }
-    }
-
-    /// Stroke colours of the shapes whose bounds sit inside `rect`.
-    fn glyph_colors(output: &egui::FullOutput, rect: Rect) -> Vec<Color32> {
-        fn walk(shape: &egui::Shape, rect: Rect, out: &mut Vec<Color32>) {
-            match shape {
-                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, rect, out)),
-                egui::Shape::LineSegment { points, stroke } if rect.contains(points[0]) => {
-                    out.push(stroke.color);
-                }
-                egui::Shape::Rect(r)
-                    if rect.contains_rect(r.rect) && r.fill == Color32::TRANSPARENT =>
-                {
-                    out.push(r.stroke.color);
-                }
-                _ => {}
-            }
-        }
-        let mut out = Vec::new();
-        for clipped in &output.shapes {
-            walk(&clipped.shape, rect, &mut out);
-        }
-        out
-    }
-
-    fn painted_text(output: &egui::FullOutput) -> Vec<String> {
-        fn walk(shape: &egui::Shape, out: &mut Vec<String>) {
-            match shape {
-                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
-                egui::Shape::Text(t) => out.push(t.galley.text().to_owned()),
-                _ => {}
-            }
-        }
-        let mut out = Vec::new();
-        for clipped in &output.shapes {
-            walk(&clipped.shape, &mut out);
-        }
-        out
-    }
-
-    #[test]
-    fn clicking_each_icon_switches_mode_and_reclick_keeps_it() {
-        let mut h = SwitchHarness::new(StyleListMode::List);
-        let [list, thumbs] = view_mode_switch_rects(SWITCH_AREA);
-        h.click(thumbs.center());
-        assert_eq!(h.mode, StyleListMode::Thumbnails);
-        h.click(thumbs.center());
-        assert_eq!(h.mode, StyleListMode::Thumbnails);
-        h.click(list.center());
-        assert_eq!(h.mode, StyleListMode::List);
-    }
-
-    #[test]
-    fn only_the_active_icon_carries_the_state_colour() {
-        let [list, thumbs] = view_mode_switch_rects(SWITCH_AREA);
-        for (mode, active, idle) in [
-            (StyleListMode::List, list, thumbs),
-            (StyleListMode::Thumbnails, thumbs, list),
-        ] {
-            let mut h = SwitchHarness::new(mode);
-            // Pointer parked away from both buttons so hover colour is out of play.
-            h.move_to(Pos2::new(5.0, 150.0));
-            let out = h.frame(Vec::new());
-            let lit = glyph_colors(&out, active);
-            let dim = glyph_colors(&out, idle);
-            assert!(!lit.is_empty() && !dim.is_empty());
-            assert!(lit.iter().all(|c| *c == sm::palette::PRIMARY), "{lit:?}");
-            assert!(dim.iter().all(|c| *c == sm::palette::MUTED), "{dim:?}");
-        }
-    }
-
-    #[test]
-    fn icons_show_list_and_thumbnails_tooltips() {
-        let [list, thumbs] = view_mode_switch_rects(SWITCH_AREA);
-        for (rect, tip) in [(list, "List"), (thumbs, "Thumbnails")] {
-            let mut h = SwitchHarness::new(StyleListMode::List);
-            h.move_to(rect.center());
-            let mut seen = false;
-            for _ in 0..12 {
-                h.time += 0.2;
-                let out = h.frame(Vec::new());
-                seen |= painted_text(&out).iter().any(|t| t == tip);
-            }
-            assert!(seen, "tooltip {tip:?} not shown");
-        }
-    }
-
-    #[test]
-    fn icons_are_focusable_and_labelled() {
-        let mut h = SwitchHarness::new(StyleListMode::List);
-        h.ctx.enable_accesskit();
-        let key = |key| egui::Event::Key {
-            key,
-            physical_key: None,
-            pressed: true,
-            repeat: false,
-            modifiers: egui::Modifiers::NONE,
-        };
-        // Tab walks onto both buttons, in order.
-        h.frame(vec![key(egui::Key::Tab)]);
-        let first = h.ctx.memory(|m| m.focused());
-        h.frame(vec![key(egui::Key::Tab)]);
-        let second = h.ctx.memory(|m| m.focused());
-        assert!(first.is_some() && second.is_some() && first != second);
-        // Enter on the focused (second, Thumbnails) button switches the mode.
-        h.frame(vec![key(egui::Key::Enter)]);
-        h.frame(Vec::new());
-        assert_eq!(h.mode, StyleListMode::Thumbnails);
-        // Both buttons are exposed to accessibility under their labels.
-        let out = h.frame(Vec::new());
-        let update = out.platform_output.accesskit_update.expect("accesskit on");
-        let labels: Vec<String> = update
-            .nodes
-            .iter()
-            .filter_map(|(_, node)| node.label().map(str::to_owned))
-            .collect();
-        for want in ["List", "Thumbnails"] {
-            assert!(labels.iter().any(|l| l == want), "{want} not in {labels:?}");
-        }
-    }
-
-    #[test]
-    fn buttons_are_icon_sized_and_right_aligned() {
-        let [list, thumbs] = view_mode_switch_rects(SWITCH_AREA);
-        assert_eq!(thumbs.right(), SWITCH_AREA.right());
-        assert!(list.right() < thumbs.left());
-        assert!(thumbs.width() <= SWITCH_AREA.height());
-    }
-
-    // ---- Offscreen preview ------------------------------------------------
-
-    /// Minimal PNG writer (stored deflate blocks), so the preview needs no
-    /// image crate.
-    fn write_png(path: &std::path::Path, w: u32, h: u32, rgb: &[u8]) {
-        fn crc(data: &[u8]) -> u32 {
-            let mut c = !0u32;
-            for &b in data {
-                c ^= u32::from(b);
-                for _ in 0..8 {
-                    c = if c & 1 != 0 {
-                        0xEDB8_8320 ^ (c >> 1)
-                    } else {
-                        c >> 1
-                    };
-                }
-            }
-            !c
-        }
-        fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
-            out.extend((data.len() as u32).to_be_bytes());
-            let mut body = kind.to_vec();
-            body.extend(data);
-            out.extend(&body);
-            out.extend(crc(&body).to_be_bytes());
-        }
-        let mut raw = Vec::new();
-        for row in rgb.chunks(w as usize * 3) {
-            raw.push(0);
-            raw.extend(row);
-        }
-        let mut z = vec![0x78, 0x01];
-        let mut blocks = raw.chunks(65535).peekable();
-        while let Some(block) = blocks.next() {
-            z.push(u8::from(blocks.peek().is_none()));
-            z.extend((block.len() as u16).to_le_bytes());
-            z.extend((!(block.len() as u16)).to_le_bytes());
-            z.extend(block);
-        }
-        let (mut a, mut b) = (1u32, 0u32);
-        for &x in &raw {
-            a = (a + u32::from(x)) % 65521;
-            b = (b + a) % 65521;
-        }
-        z.extend(((b << 16) | a).to_be_bytes());
-        let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
-        let mut ihdr = Vec::new();
-        ihdr.extend(w.to_be_bytes());
-        ihdr.extend(h.to_be_bytes());
-        ihdr.extend([8, 2, 0, 0, 0]);
-        chunk(&mut png, b"IHDR", &ihdr);
-        chunk(&mut png, b"IDAT", &z);
-        chunk(&mut png, b"IEND", &[]);
-        std::fs::write(path, png).unwrap();
-    }
-
-    /// Paints line segments and rect fills/strokes from `output` into a
-    /// supersampled CPU canvas. Enough for the icon glyphs; text is skipped.
-    fn rasterize(
-        output: &egui::FullOutput,
-        crop: Rect,
-        scale: f32,
-        bg: [f32; 3],
-    ) -> (u32, u32, Vec<u8>) {
-        fn shapes<'a>(s: &'a egui::Shape, out: &mut Vec<&'a egui::Shape>) {
-            match s {
-                egui::Shape::Vec(v) => v.iter().for_each(|s| shapes(s, out)),
-                other => out.push(other),
-            }
-        }
-        let (w, h) = (
-            (crop.width() * scale) as u32,
-            (crop.height() * scale) as u32,
-        );
-        let mut px = vec![bg; (w * h) as usize];
-        let mut blend = |x: u32, y: u32, c: Color32, cov: f32| {
-            let a = f32::from(c.a()) / 255.0 * cov.clamp(0.0, 1.0);
-            let dst = &mut px[(y * w + x) as usize];
-            // Color32 is premultiplied; undo it for a straight-alpha blend.
-            let straight = |v: u8| {
-                if c.a() == 0 {
-                    0.0
-                } else {
-                    f32::from(v) * 255.0 / f32::from(c.a())
-                }
-            };
-            for (d, v) in dst.iter_mut().zip([c.r(), c.g(), c.b()]) {
-                *d = *d * (1.0 - a) + straight(v) * a;
-            }
-        };
-        // Coverage of a thick segment from p to q at pixel centre, 1px soft edge.
-        let seg = |blend: &mut dyn FnMut(u32, u32, Color32, f32),
-                   p: Pos2,
-                   q: Pos2,
-                   width: f32,
-                   c: Color32| {
-            let (p, q) = (
-                ((p - crop.min) * scale).to_pos2(),
-                ((q - crop.min) * scale).to_pos2(),
-            );
-            let half = width * scale / 2.0;
-            let d = q - p;
-            let len2 = d.length_sq().max(1e-6);
-            for y in 0..h {
-                for x in 0..w {
-                    let c0 = Pos2::new(x as f32 + 0.5, y as f32 + 0.5);
-                    let t = (((c0 - p).dot(d)) / len2).clamp(0.0, 1.0);
-                    let dist = (c0 - (p + d * t)).length();
-                    let cov = (half + 0.5 - dist).clamp(0.0, 1.0);
-                    if cov > 0.0 {
-                        blend(x, y, c, cov);
-                    }
-                }
-            }
-        };
-        let mut flat = Vec::new();
-        for clipped in &output.shapes {
-            shapes(&clipped.shape, &mut flat);
-        }
-        for shape in flat {
-            match shape {
-                egui::Shape::LineSegment { points, stroke } => {
-                    seg(&mut blend, points[0], points[1], stroke.width, stroke.color);
-                }
-                egui::Shape::Rect(r) => {
-                    if r.fill != Color32::TRANSPARENT {
-                        for y in 0..h {
-                            for x in 0..w {
-                                let c0 =
-                                    crop.min + Vec2::new(x as f32 + 0.5, y as f32 + 0.5) / scale;
-                                if r.rect.contains(c0) {
-                                    blend(x, y, r.fill, 1.0);
-                                }
-                            }
-                        }
-                    }
-                    if r.stroke.width > 0.0 {
-                        let (a, b, c, d) = (
-                            r.rect.left_top(),
-                            r.rect.right_top(),
-                            r.rect.right_bottom(),
-                            r.rect.left_bottom(),
-                        );
-                        for (p, q) in [(a, b), (b, c), (c, d), (d, a)] {
-                            seg(&mut blend, p, q, r.stroke.width, r.stroke.color);
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-        let rgb = px
-            .iter()
-            .flat_map(|p| p.map(|v| v.clamp(0.0, 255.0) as u8))
-            .collect();
-        (w, h, rgb)
-    }
-
-    /// Renders the switch in both modes into `docs/design/` with no window.
-    /// Run: `cargo test --features ui list_view_switch_preview -- --ignored`.
-    #[test]
-    #[ignore = "manual: writes docs/design/2026-10-18_list-view-switch.png"]
-    fn list_view_switch_preview() {
-        let bg = [32.0, 32.0, 32.0];
-        let crop = Rect::from_min_max(Pos2::new(190.0, 36.0), Pos2::new(244.0, 64.0));
-        let scale = 12.0;
-        let mut rows: Vec<u8> = Vec::new();
-        let (mut width, mut height) = (0, 0);
-        for mode in [StyleListMode::List, StyleListMode::Thumbnails] {
-            let mut h = SwitchHarness::new(mode);
-            h.move_to(Pos2::new(5.0, 150.0));
-            let out = h.frame(Vec::new());
-            let (w, hh, rgb) = rasterize(&out, crop, scale, bg);
-            (width, height) = (w, height + hh);
-            rows.extend(rgb);
-        }
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("docs/design/2026-10-18_list-view-switch.png");
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        write_png(&path, width, height, &rows);
     }
 }

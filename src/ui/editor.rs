@@ -609,6 +609,11 @@ impl PatternEditorState {
         &self.name
     }
 
+    /// Which editor session this is; changes whenever a new one is opened.
+    pub(super) fn session_id(&self) -> u64 {
+        self.session_id
+    }
+
     /// The Apply event for the current draft; marks it in flight.
     pub(super) fn begin_apply(&mut self) -> crate::ui::HatchEvent {
         self.apply_in_flight = true;
@@ -2312,28 +2317,8 @@ impl PatternEditorState {
 }
 
 /// Whether the draft is safely in the drawing, for the footer's status text.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum SaveStatus {
-    /// Applied, and unchanged since.
-    Saved,
-    /// Changed since the last Apply.
-    Unsaved,
-    /// An Apply is waiting for the app's answer.
-    Saving,
-    /// A new pattern nobody has applied yet.
-    NotSavedYet,
-}
-
-impl SaveStatus {
-    fn text(self) -> &'static str {
-        match self {
-            SaveStatus::Saved => "Saved",
-            SaveStatus::Unsaved => "Unsaved changes: press Apply to save",
-            SaveStatus::Saving => "Saving…",
-            SaveStatus::NotSavedYet => "Not saved yet",
-        }
-    }
-}
+/// One definition for every manager footer, in the shared kit.
+pub(super) use spatial_ui_kit::style_list::SaveStatus;
 
 /// Asks to close the editor window (its X). `true` means close now. `false`
 /// means there are unsaved changes: the Save / Discard / Keep editing prompt is
@@ -2495,12 +2480,7 @@ pub fn render_viewport(
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 let status = state.save_status();
-                let color = match status {
-                    SaveStatus::Unsaved => spatial_ui_kit::theme::warning_color(ui.visuals()),
-                    SaveStatus::Saved => spatial_ui_kit::theme::ok_color(ui.visuals()),
-                    _ => ui.visuals().weak_text_color(),
-                };
-                ui.colored_label(color, status.text());
+                ui.colored_label(status.color(ui.visuals()), status.text());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 12.0;
                     let idle = !state.is_resizing() && !state.apply_in_flight();
@@ -4187,6 +4167,224 @@ mod existing_pattern_tests {
             append(&shape.shape, &mut text);
         }
         text
+    }
+
+    // ---- The pattern list: one list behaviour with the style managers ----
+
+    /// One frame of the editor viewport with `events`, returning what it asked
+    /// the host to do.
+    fn frame_with(
+        ctx: &egui::Context,
+        req: &HatchEditorRequest,
+        library: &TestCatalog,
+        time: &mut f64,
+        events: Vec<egui::Event>,
+    ) -> (egui::FullOutput, Vec<HatchEvent>) {
+        *time += 1.0 / 60.0;
+        let host = test_host(false);
+        let mut asked = Vec::new();
+        let out = ctx.run_ui(
+            egui::RawInput {
+                time: Some(*time),
+                events,
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1400.0, 900.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                asked = render_viewport(ui, req, &host, library, TileUnitPreference::Centimeters);
+            },
+        );
+        (out, asked)
+    }
+
+    fn settle_list(
+        ctx: &egui::Context,
+        req: &HatchEditorRequest,
+        library: &TestCatalog,
+        time: &mut f64,
+        n: usize,
+    ) {
+        for _ in 0..n {
+            frame_with(ctx, req, library, time, Vec::new());
+        }
+    }
+
+    fn key_event(key: egui::Key, pressed: bool) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    fn press_key(
+        ctx: &egui::Context,
+        req: &HatchEditorRequest,
+        library: &TestCatalog,
+        time: &mut f64,
+        key: egui::Key,
+    ) {
+        for pressed in [true, false] {
+            frame_with(ctx, req, library, time, vec![key_event(key, pressed)]);
+        }
+        settle_list(ctx, req, library, time, 2);
+    }
+
+    /// Where the text `label` is painted.
+    fn text_center(output: &egui::FullOutput, label: &str) -> egui::Pos2 {
+        fn find(shape: &egui::Shape, label: &str) -> Option<egui::Pos2> {
+            match shape {
+                egui::Shape::Text(t) if t.galley.text() == label => {
+                    Some(t.pos + t.galley.rect.center().to_vec2())
+                }
+                egui::Shape::Vec(v) => v.iter().find_map(|s| find(s, label)),
+                _ => None,
+            }
+        }
+        output
+            .shapes
+            .iter()
+            .find_map(|s| find(&s.shape, label))
+            .unwrap_or_else(|| panic!("{label} not painted"))
+    }
+
+    fn request_for(editing: Option<&str>, copy: bool) -> HatchEditorRequest {
+        HatchEditorRequest {
+            editing: editing.map(str::to_owned),
+            copy,
+            retargets: false,
+        }
+    }
+
+    /// Chris, 2026-10-19: the list's copy button reads "Copy" ("Duplicate" is
+    /// too wide for the row); Duplicate stays the menu entry and event name.
+    #[test]
+    fn the_list_copy_button_reads_copy() {
+        let ctx = egui::Context::default();
+        let library = library_with_tile();
+        let mut time = 0.0;
+        let req = request_for(Some("Drawn Tile"), false);
+        settle_list(&ctx, &req, &library, &mut time, 3);
+        let (out, _) = frame_with(&ctx, &req, &library, &mut time, Vec::new());
+        let text = visible_text(&out);
+        assert!(text.lines().any(|l| l == "Copy"), "{text}");
+        assert!(!text.lines().any(|l| l == "Duplicate"), "{text}");
+    }
+
+    /// F2 on the draft row opens the in-place editor, and Enter gives the
+    /// draft its new name.
+    #[test]
+    fn f2_renames_the_draft_in_place() {
+        let ctx = egui::Context::default();
+        let library = library_with_tile();
+        let mut time = 0.0;
+        let req = request_for(None, false);
+        let over_list = egui::Event::PointerMoved(egui::pos2(60.0, 200.0));
+        settle_list(&ctx, &req, &library, &mut time, 3);
+        frame_with(&ctx, &req, &library, &mut time, vec![over_list]);
+        press_key(&ctx, &req, &library, &mut time, egui::Key::F2);
+        assert!(spatial_ui_kit::style_list::rename_is_open(
+            &ctx,
+            crate::ui::list::RENAME_KEY
+        ));
+        frame_with(
+            &ctx,
+            &req,
+            &library,
+            &mut time,
+            vec![egui::Event::Text("Zebra".into())],
+        );
+        press_key(&ctx, &req, &library, &mut time, egui::Key::Enter);
+        assert_eq!(state(&ctx).name, "Zebra");
+        assert!(!spatial_ui_kit::style_list::rename_is_open(
+            &ctx,
+            crate::ui::list::RENAME_KEY
+        ));
+    }
+
+    /// A saved pattern keeps its name: F2 on it explains, and opens nothing.
+    #[test]
+    fn f2_on_a_saved_pattern_explains_instead_of_renaming() {
+        let ctx = egui::Context::default();
+        let library = library_with_tile();
+        let mut time = 0.0;
+        let req = request_for(Some("Drawn Tile"), false);
+        settle_list(&ctx, &req, &library, &mut time, 3);
+        frame_with(
+            &ctx,
+            &req,
+            &library,
+            &mut time,
+            vec![egui::Event::PointerMoved(egui::pos2(60.0, 200.0))],
+        );
+        press_key(&ctx, &req, &library, &mut time, egui::Key::F2);
+        assert!(!spatial_ui_kit::style_list::rename_is_open(
+            &ctx,
+            crate::ui::list::RENAME_KEY
+        ));
+        let (out, _) = frame_with(&ctx, &req, &library, &mut time, Vec::new());
+        assert!(visible_text(&out).contains("A saved pattern keeps its name"));
+        assert_eq!(state(&ctx).name, "Drawn Tile");
+    }
+
+    /// Copy opens a draft of the pattern and starts renaming its row at once.
+    #[test]
+    fn copy_starts_a_rename_on_the_new_draft() {
+        let ctx = egui::Context::default();
+        let library = library_with_tile();
+        let mut time = 0.0;
+        let req = request_for(Some("Drawn Tile"), false);
+        settle_list(&ctx, &req, &library, &mut time, 3);
+        let (out, _) = frame_with(&ctx, &req, &library, &mut time, Vec::new());
+        let at = text_center(&out, "Copy");
+        frame_with(
+            &ctx,
+            &req,
+            &library,
+            &mut time,
+            vec![egui::Event::PointerMoved(at)],
+        );
+        let mut asked = Vec::new();
+        for pressed in [true, false] {
+            let (_, events) = frame_with(
+                &ctx,
+                &req,
+                &library,
+                &mut time,
+                vec![egui::Event::PointerButton {
+                    pos: at,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+            asked.extend(events);
+        }
+        assert!(
+            asked.iter().any(|e| matches!(
+                e,
+                HatchEvent::Open(r) if r.copy && r.editing.as_deref() == Some("Drawn Tile")
+            )),
+            "{asked:?}"
+        );
+        // The host opens the copy; its draft row is being renamed.
+        let copy = request_for(Some("Drawn Tile"), true);
+        settle_list(&ctx, &copy, &library, &mut time, 4);
+        assert!(spatial_ui_kit::style_list::rename_is_open(
+            &ctx,
+            crate::ui::list::RENAME_KEY
+        ));
+        // Enter keeps the suggested name, and the editor closes.
+        press_key(&ctx, &copy, &library, &mut time, egui::Key::Enter);
+        assert!(!spatial_ui_kit::style_list::rename_is_open(
+            &ctx,
+            crate::ui::list::RENAME_KEY
+        ));
     }
 
     #[test]
