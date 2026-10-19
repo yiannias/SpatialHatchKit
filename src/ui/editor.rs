@@ -1259,7 +1259,11 @@ impl PatternEditorState {
             }
             options.push(DropdownOption::heading("Other"));
             picks.push(None);
-            for pattern in lines {
+            for pattern in lines.iter().filter(|p| {
+                !["Continuous", "Hidden", "Dashed", "Dot"]
+                    .iter()
+                    .any(|common| p.name.eq_ignore_ascii_case(common))
+            }) {
                 options.push(DropdownOption::new(pattern.name.clone()));
                 picks.push(Some(pattern));
             }
