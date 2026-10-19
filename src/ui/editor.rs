@@ -9,6 +9,7 @@ use crate::model::editor::{
 };
 use crate::model::line_pattern::LinePattern;
 use crate::ui::{ARC_MODE_ITEMS, HatchEditorRequest, HatchEvent, HatchHost, SelectionStyle};
+use spatial_ui_kit::dropdown::{Dropdown, DropdownOption};
 use spatial_ui_kit::mini_ribbon::{
     MiniFlyoutItem, MiniRibbonGroup, MiniRibbonItem, MiniRibbonStyle,
 };
@@ -1240,41 +1241,45 @@ impl PatternEditorState {
                 .selected
                 .map(|index| self.tile.style(index))
                 .unwrap_or_else(|| self.creation_style.clone());
-            egui::ComboBox::from_id_salt("hatch_line_type")
+            // One list in the app-wide dropdown style: the four everyday types
+            // first, then every line pattern under an "Other" heading (what
+            // used to be the "Other >" submenu).
+            let mut picks: Vec<Option<&LinePattern>> = Vec::new();
+            let mut options = Vec::new();
+            for (label, name) in [
+                ("Continuous", "Continuous"),
+                ("Hidden", "Hidden"),
+                ("Dashed", "Dashed"),
+                ("Dotted", "Dot"),
+            ] {
+                if let Some(pattern) = find_line(lines, name) {
+                    options.push(DropdownOption::new(label));
+                    picks.push(Some(pattern));
+                }
+            }
+            options.push(DropdownOption::heading("Other"));
+            picks.push(None);
+            for pattern in lines {
+                options.push(DropdownOption::new(pattern.name.clone()));
+                picks.push(Some(pattern));
+            }
+            let selected = picks
+                .iter()
+                .position(|p| p.is_some_and(|p| p.name.eq_ignore_ascii_case(&chosen.name)));
+            let shown = if chosen.name == "Dot" {
+                "Dotted"
+            } else {
+                &chosen.name
+            };
+            let out = Dropdown::new("hatch_line_type")
                 .width(140.0)
-                .selected_text(if chosen.name == "Dot" {
-                    "Dotted"
-                } else {
-                    &chosen.name
-                })
-                .show_ui(ui, |ui| {
-                    for (label, name) in [
-                        ("Continuous", "Continuous"),
-                        ("Hidden", "Hidden"),
-                        ("Dashed", "Dashed"),
-                        ("Dotted", "Dot"),
-                    ] {
-                        if let Some(pattern) = find_line(lines, name) {
-                            if ui
-                                .selectable_label(chosen.name.eq_ignore_ascii_case(name), label)
-                                .clicked()
-                            {
-                                chosen = pattern.clone();
-                            }
-                        }
-                    }
-                    ui.menu_button("Other", |ui| {
-                        for pattern in lines {
-                            if ui
-                                .selectable_label(chosen.name == pattern.name, &pattern.name)
-                                .clicked()
-                            {
-                                chosen = pattern.clone();
-                                ui.close();
-                            }
-                        }
-                    });
-                });
+                .selected_text(shown)
+                .selected(selected)
+                .options(options)
+                .show(ui);
+            if let Some(pattern) = out.chosen.and_then(|i| picks[i]) {
+                chosen = pattern.clone();
+            }
             ui.label("Line Type");
             self.creation_style = chosen.clone();
             if let Some(index) = self.selected {
@@ -3261,6 +3266,97 @@ mod existing_pattern_tests {
                 ],
             ),
         ]
+    }
+
+    /// The Line Type dropdown is the app-wide one: one box that starts at the
+    /// control with the current type on top, the four everyday types, an
+    /// "Other" heading and then every line pattern; picking one sets the style
+    /// the next drawn element gets.
+    #[test]
+    fn line_type_dropdown_is_the_shared_one_box_list_and_sets_the_creation_style() {
+        use egui::{Event, PointerButton, Pos2, RawInput, Rect, Vec2};
+        let lines = test_lines();
+        let mut state = PatternEditorState::default();
+        let ctx = egui::Context::default();
+        ctx.set_pixels_per_point(1.0);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(600.0, 500.0));
+        let mut frame = 0u32;
+        let mut run = |state: &mut PatternEditorState, events: Vec<Event>| {
+            frame += 1;
+            ctx.run_ui(
+                RawInput {
+                    time: Some(f64::from(frame) / 60.0),
+                    events,
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.add_space(40.0);
+                    state.line_type_combo(ui, &lines);
+                },
+            )
+        };
+        let text_at = |out: &egui::FullOutput, label: &str| -> Option<Pos2> {
+            fn walk(shape: &egui::Shape, label: &str, found: &mut Option<Pos2>) {
+                match shape {
+                    egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, label, found)),
+                    egui::Shape::Text(t) if t.galley.text() == label && found.is_none() => {
+                        *found = Some(t.pos + t.galley.rect.center().to_vec2())
+                    }
+                    _ => {}
+                }
+            }
+            let mut found = None;
+            out.shapes
+                .iter()
+                .for_each(|c| walk(&c.shape, label, &mut found));
+            found
+        };
+        for _ in 0..3 {
+            run(&mut state, Vec::new());
+        }
+        // The combo is the first thing in the row; its label "Line Type" sits
+        // beside it. Click the closed control's text to open it.
+        let closed = run(&mut state, Vec::new());
+        let control = text_at(&closed, "Continuous").expect("closed control shows the type");
+        let click =
+            |state: &mut PatternEditorState,
+             run: &mut dyn FnMut(&mut PatternEditorState, Vec<Event>) -> egui::FullOutput,
+             at: Pos2| {
+                run(state, vec![Event::PointerMoved(at)]);
+                for pressed in [true, false] {
+                    run(
+                        state,
+                        vec![Event::PointerButton {
+                            pos: at,
+                            button: PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        }],
+                    );
+                }
+                run(state, Vec::new());
+                run(state, Vec::new())
+            };
+        let open = click(&mut state, &mut run, control);
+        for label in ["Hidden", "Dashed", "Other"] {
+            assert!(
+                text_at(&open, label).is_some(),
+                "{label} is listed: open list"
+            );
+        }
+        let top = text_at(&open, "Continuous").unwrap();
+        assert!(
+            (top.y - control.y).abs() < 1.0,
+            "the current type stays in the control row: {top:?} vs {control:?}"
+        );
+        assert!(
+            text_at(&open, "Hidden").unwrap().y > top.y,
+            "others hang below"
+        );
+        let hidden = text_at(&open, "Hidden").unwrap();
+        click(&mut state, &mut run, hidden);
+        assert_eq!(state.creation_style.name, "Hidden");
     }
 
     /// A tile-less entry with one horizontal line family: the kind a `.pat`
