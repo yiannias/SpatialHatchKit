@@ -1242,47 +1242,63 @@ impl PatternEditorState {
                 .map(|index| self.tile.style(index))
                 .unwrap_or_else(|| self.creation_style.clone());
             // One list in the app-wide dropdown style: the four everyday types
-            // first, then every line pattern under an "Other" heading (what
-            // used to be the "Other >" submenu).
-            let mut picks: Vec<Option<&LinePattern>> = Vec::new();
-            let mut options = Vec::new();
-            for (label, name) in [
-                ("Continuous", "Continuous"),
-                ("Hidden", "Hidden"),
-                ("Dashed", "Dashed"),
-                ("Dotted", "Dot"),
-            ] {
-                if let Some(pattern) = find_line(lines, name) {
-                    options.push(DropdownOption::new(label));
-                    picks.push(Some(pattern));
-                }
-            }
-            options.push(DropdownOption::heading("Other"));
-            picks.push(None);
-            for pattern in lines.iter().filter(|p| {
-                !["Continuous", "Hidden", "Dashed", "Dot"]
-                    .iter()
-                    .any(|common| p.name.eq_ignore_ascii_case(common))
-            }) {
-                options.push(DropdownOption::new(pattern.name.clone()));
-                picks.push(Some(pattern));
-            }
-            let selected = picks
-                .iter()
-                .position(|p| p.is_some_and(|p| p.name.eq_ignore_ascii_case(&chosen.name)));
+            // first, then every other line pattern under an "Other" heading
+            // (what used to be the "Other >" submenu). Built only while open.
+            let current_name = chosen.name.clone();
             let shown = if chosen.name == "Dot" {
                 "Dotted"
             } else {
                 &chosen.name
             };
+            let picked: std::rc::Rc<std::cell::RefCell<Vec<Option<LinePattern>>>> =
+                Default::default();
+            let sink = picked.clone();
             let out = Dropdown::new("hatch_line_type")
                 .width(140.0)
                 .selected_text(shown)
-                .selected(selected)
-                .options(options)
+                .lazy_options(move || {
+                    let mut picks: Vec<Option<LinePattern>> = Vec::new();
+                    let mut options = Vec::new();
+                    for (label, name) in [
+                        ("Continuous", "Continuous"),
+                        ("Hidden", "Hidden"),
+                        ("Dashed", "Dashed"),
+                        ("Dotted", "Dot"),
+                    ] {
+                        if let Some(pattern) = find_line(lines, name) {
+                            options.push(DropdownOption::new(label));
+                            picks.push(Some(pattern.clone()));
+                        }
+                    }
+                    let others: Vec<&LinePattern> = lines
+                        .iter()
+                        .filter(|p| {
+                            !["Continuous", "Hidden", "Dashed", "Dot"]
+                                .iter()
+                                .any(|common| p.name.eq_ignore_ascii_case(common))
+                        })
+                        .collect();
+                    if !others.is_empty() {
+                        options.push(DropdownOption::heading("Other"));
+                        picks.push(None);
+                    }
+                    for pattern in others {
+                        options.push(DropdownOption::new(pattern.name.clone()));
+                        picks.push(Some(pattern.clone()));
+                    }
+                    let selected = picks.iter().position(|p| {
+                        p.as_ref()
+                            .is_some_and(|p| p.name.eq_ignore_ascii_case(&current_name))
+                    });
+                    *sink.borrow_mut() = picks;
+                    (options, selected)
+                })
                 .show(ui);
-            if let Some(pattern) = out.chosen.and_then(|i| picks[i]) {
-                chosen = pattern.clone();
+            if let Some(pattern) = out
+                .chosen
+                .and_then(|i| picked.borrow().get(i).cloned().flatten())
+            {
+                chosen = pattern;
             }
             ui.label("Line Type");
             self.creation_style = chosen.clone();
@@ -1498,7 +1514,9 @@ impl PatternEditorState {
         // The pattern name lives in the list (right-click or F2 to rename).
         let name_focused = false;
         if !name_focused && !ui.ctx().egui_wants_keyboard_input() {
-            if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+            if ui.input(|input| input.key_pressed(egui::Key::Escape))
+                && !spatial_ui_kit::dropdown::dropdown_owns_escape(ui.ctx())
+            {
                 // Same ladder as the main drawing: finish the thing in
                 // progress, then clear the selection, then drop back to Select.
                 if !self.pending_points.is_empty() {
@@ -3343,7 +3361,11 @@ mod existing_pattern_tests {
                 run(state, Vec::new())
             };
         let open = click(&mut state, &mut run, control);
-        for label in ["Hidden", "Dashed", "Other"] {
+        assert!(
+            text_at(&open, "Other").is_none(),
+            "no Other heading when there is nothing under it"
+        );
+        for label in ["Hidden", "Dashed"] {
             assert!(
                 text_at(&open, label).is_some(),
                 "{label} is listed: open list"
