@@ -382,6 +382,7 @@ mod tests {
             description: String::new(),
             elements,
             builtin: false,
+            meta: Default::default(),
         }
     }
 

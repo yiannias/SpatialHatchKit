@@ -353,6 +353,7 @@ mod tests {
             def: FillPatternDef { lines: Vec::new() },
             source_tile: None,
             solid: false,
+            meta: Default::default(),
         }
     }
 

@@ -3250,6 +3250,7 @@ mod existing_pattern_tests {
             description: String::new(),
             elements,
             builtin: false,
+            meta: Default::default(),
         };
         vec![
             LinePattern::continuous(),
@@ -3380,6 +3381,7 @@ mod existing_pattern_tests {
             },
             source_tile: None,
             solid: false,
+            meta: Default::default(),
         }
     }
 
@@ -4002,6 +4004,7 @@ mod existing_pattern_tests {
                 def: FillPatternDef { lines: Vec::new() },
                 source_tile: None,
                 solid: true,
+                meta: Default::default(),
             }],
         };
         let before = library.clone();
@@ -4114,6 +4117,7 @@ mod existing_pattern_tests {
                 source_tile: Some(tile),
 
                 solid: false,
+                meta: Default::default(),
             }],
         }
     }

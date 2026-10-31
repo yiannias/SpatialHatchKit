@@ -521,6 +521,7 @@ mod tests {
                 crate::model::line_pattern::LinePatternElement::Dash { length_mm: 3.0 },
                 crate::model::line_pattern::LinePatternElement::Space { length_mm: 2.0 },
             ],
+            meta: Default::default(),
         };
         tile.set_style(0, style.clone());
         let runs = tile.stroke_segments(0, 0.01);

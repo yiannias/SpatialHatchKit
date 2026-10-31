@@ -9,6 +9,7 @@
 
 use super::editor::PatternTile;
 use super::fill::FillPatternDef;
+use super::provenance::{Fnv, PatternMeta};
 
 /// One pattern in a catalog, with its name and definition.
 #[derive(Clone, Debug, PartialEq)]
@@ -35,9 +36,35 @@ pub struct FillPatternDefData {
     /// here. Stored tiles or stray lines on a solid entry are ignored, not
     /// trusted.
     pub solid: bool,
+    /// Stable id and origin record. Last, like every field added after the
+    /// first release (the hosts store this positionally).
+    pub meta: PatternMeta,
 }
 
 impl FillPatternDefData {
+    /// A checksum of what the pattern draws: its hatch lines and the solid
+    /// flag. Not the name (a rename is not an edit), not the editable source
+    /// tile (the lines are what is drawn) and not `meta`.
+    ///
+    /// Stored in files, so the algorithm is fixed; see `Fnv`.
+    pub fn content_checksum(&self) -> u64 {
+        let mut h = Fnv::new();
+        h.tag(self.solid as u8);
+        h.len(self.def.lines.len());
+        for l in &self.def.lines {
+            h.f64(l.angle);
+            h.f64(l.origin.x());
+            h.f64(l.origin.y());
+            h.f64(l.offset.x());
+            h.f64(l.offset.y());
+            h.len(l.dash_lengths.len());
+            for d in &l.dash_lengths {
+                h.f64(*d);
+            }
+        }
+        h.finish()
+    }
+
     /// Whether this entry renders as an unbroken fill rather than hatch lines.
     /// Reads the flag only; the invariants above are enforced where entries are
     /// built, not re-derived on every read.
@@ -128,6 +155,7 @@ pub(crate) fn entry(name: &str) -> FillPatternDefData {
         def: FillPatternDef { lines: Vec::new() },
         source_tile: None,
         solid: false,
+        meta: Default::default(),
     }
 }
 

@@ -304,6 +304,7 @@ mod tests {
             def: def(lines),
             source_tile: None,
             solid,
+            meta: Default::default(),
         }
     }
 

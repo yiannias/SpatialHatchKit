@@ -17,3 +17,6 @@ spatial-geometry = { git = "https://github.com/yiannias/SpatialGeometry", rev = 
 egui = { version = "0.35", optional = true }
 rfd = { version = "0.17", optional = true }
 spatial-ui-kit = { git = "https://github.com/yiannias/SpatialUiKit", rev = "1054d3bcc4b08ceaad6efd725ce3ff111cdb4abd", optional = true }
+
+[dev-dependencies]
+rmp-serde = "1"

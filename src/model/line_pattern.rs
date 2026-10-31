@@ -1,5 +1,7 @@
 //! Line-pattern data types (AutoCAD LTYPE model), moved verbatim from `sdb_core`.
 
+use super::provenance::{Fnv, PatternMeta};
+
 /// AutoCAD LTYPE's `A=`/`R=`/`U=` distinction for an embedded `Text`/`Shape`
 /// element's rotation, preserved even while unrendered (`docs/linetype.md`
 /// §1 D5). All three carry an angle in degrees, same as LTYPE's own field.
@@ -74,6 +76,11 @@ pub struct LinePattern {
     /// blocks the CLI's own delete/rename verbs (D7) — enforced by callers
     /// in later phases; this type just carries the flag.
     pub builtin: bool,
+    /// Stable id and origin record. Last, with `#[serde(default)]`, because
+    /// `.sds` is positional MessagePack: files written before this field
+    /// existed decode with an unassigned id and no origin.
+    #[serde(default)]
+    pub meta: PatternMeta,
 }
 
 impl LinePattern {
@@ -83,6 +90,78 @@ impl LinePattern {
             description: "Solid line".to_string(),
             elements: Vec::new(),
             builtin: true,
+            meta: PatternMeta::default(),
         }
+    }
+}
+
+fn hash_rotation(h: &mut Fnv, r: &TextRotation) {
+    let (t, a) = match r {
+        TextRotation::Absolute(a) => (0, *a),
+        TextRotation::Relative(a) => (1, *a),
+        TextRotation::Upright(a) => (2, *a),
+    };
+    h.tag(t);
+    h.f64(a);
+}
+
+impl LinePattern {
+    /// A checksum of what the pattern draws: description, elements and the
+    /// built-in flag. Not the name (a rename is not an edit) and not `meta`.
+    ///
+    /// Stored in files, so the algorithm is fixed; see `Fnv`.
+    pub fn content_checksum(&self) -> u64 {
+        let mut h = Fnv::new();
+        h.str(&self.description);
+        h.tag(self.builtin as u8);
+        h.len(self.elements.len());
+        for e in &self.elements {
+            match e {
+                LinePatternElement::Dash { length_mm } => {
+                    h.tag(0);
+                    h.f64(*length_mm);
+                }
+                LinePatternElement::Dot => h.tag(1),
+                LinePatternElement::Space { length_mm } => {
+                    h.tag(2);
+                    h.f64(*length_mm);
+                }
+                LinePatternElement::Text {
+                    text,
+                    style,
+                    length_mm,
+                    scale,
+                    rotation,
+                    offset_mm,
+                } => {
+                    h.tag(3);
+                    h.str(text);
+                    h.str(style);
+                    h.f64(*length_mm);
+                    h.f64(*scale);
+                    hash_rotation(&mut h, rotation);
+                    h.f64(offset_mm[0]);
+                    h.f64(offset_mm[1]);
+                }
+                LinePatternElement::Shape {
+                    shape,
+                    shx_file,
+                    length_mm,
+                    scale,
+                    rotation,
+                    offset_mm,
+                } => {
+                    h.tag(4);
+                    h.str(shape);
+                    h.str(shx_file);
+                    h.f64(*length_mm);
+                    h.f64(*scale);
+                    hash_rotation(&mut h, rotation);
+                    h.f64(offset_mm[0]);
+                    h.f64(offset_mm[1]);
+                }
+            }
+        }
+        h.finish()
     }
 }
