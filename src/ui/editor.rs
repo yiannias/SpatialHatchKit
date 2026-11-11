@@ -1604,10 +1604,7 @@ impl PatternEditorState {
                         egui::Layout::top_down(egui::Align::Min),
                         |ui| {
                             ui.set_width(editor_width);
-                            let size = egui::vec2(
-                                editor_width,
-                                inner_height.max(180.0),
-                            );
+                            let size = egui::vec2(editor_width, inner_height.max(180.0));
                             let (rect, response) = ui.allocate_exact_size(
                                 size,
                                 egui::Sense::click_and_drag().union(egui::Sense::drag()),
@@ -2353,6 +2350,30 @@ pub fn render_viewport(
     catalog: &dyn PatternCatalog,
     units: TileUnitPreference,
 ) -> Vec<HatchEvent> {
+    render_viewport_impl(ui, req, host, catalog, units, false)
+}
+
+/// Renders the editor with larger folder-style List / Thumbnail tabs above
+/// the pattern list. This opt-in entry point lets one consumer match its
+/// editor sketch while [`render_viewport`] keeps its existing compact switch.
+pub fn render_viewport_with_folder_tabs(
+    ui: &mut egui::Ui,
+    req: &HatchEditorRequest,
+    host: &dyn HatchHost,
+    catalog: &dyn PatternCatalog,
+    units: TileUnitPreference,
+) -> Vec<HatchEvent> {
+    render_viewport_impl(ui, req, host, catalog, units, true)
+}
+
+fn render_viewport_impl(
+    ui: &mut egui::Ui,
+    req: &HatchEditorRequest,
+    host: &dyn HatchHost,
+    catalog: &dyn PatternCatalog,
+    units: TileUnitPreference,
+    folder_tabs: bool,
+) -> Vec<HatchEvent> {
     let ctx = ui.ctx().clone();
     // A copy of X is a different session from editing X in place.
     let session_key = match (req.editing.as_deref(), req.copy) {
@@ -2528,6 +2549,7 @@ pub fn render_viewport(
                 },
                 &mut state,
                 &mut list_events,
+                folder_tabs,
             );
             events.extend(list_events);
         });
@@ -4174,6 +4196,57 @@ mod existing_pattern_tests {
         })
     }
 
+    #[test]
+    fn folder_tab_render_entry_point_is_opt_in() {
+        let library = library_with_tile();
+        let request = HatchEditorRequest {
+            editing: Some("Drawn Tile".into()),
+            copy: false,
+            retargets: false,
+        };
+        let host = test_host(false);
+
+        let tab_ctx = egui::Context::default();
+        let tab_output = tab_ctx.run_ui(egui::RawInput::default(), |ui| {
+            render_viewport_with_folder_tabs(
+                ui,
+                &request,
+                &host,
+                &library,
+                TileUnitPreference::Centimeters,
+            );
+        });
+        let tab_text = visible_text(&tab_output);
+        assert!(tab_text.contains("List"), "{tab_text}");
+        assert!(tab_text.contains("Thumbnail"), "{tab_text}");
+        let heading = text_rect(&tab_output, "Hatch Patterns").expect("list heading");
+        let list_tab = text_rect(&tab_output, "List").expect("List tab");
+        let thumbnail_tab = text_rect(&tab_output, "Thumbnail").expect("Thumbnail tab");
+        let first_row = text_rect(&tab_output, "Drawn Tile").expect("first pattern row");
+        let new_button = text_rect(&tab_output, "New").expect("New button");
+        assert!(
+            heading.bottom() < list_tab.top(),
+            "{heading:?} vs {list_tab:?}"
+        );
+        assert!(
+            list_tab.bottom() < first_row.top(),
+            "{list_tab:?} vs {first_row:?}"
+        );
+        assert!(
+            thumbnail_tab.bottom() < first_row.top(),
+            "{thumbnail_tab:?} vs {first_row:?}"
+        );
+        assert!(
+            first_row.bottom() < new_button.top(),
+            "{first_row:?} vs {new_button:?}"
+        );
+
+        let default_ctx = egui::Context::default();
+        let default_output = render(&default_ctx, Some("Drawn Tile"), &library);
+        let default_text = visible_text(&default_output);
+        assert!(!default_text.contains("Thumbnail"), "{default_text}");
+    }
+
     fn state(ctx: &egui::Context) -> PatternEditorState {
         ctx.data(|data| {
             data.get_temp::<(String, PatternEditorState)>(egui::Id::new(SESSION_ID))
@@ -4202,6 +4275,22 @@ mod existing_pattern_tests {
             append(&shape.shape, &mut text);
         }
         text
+    }
+
+    fn text_rect(output: &egui::FullOutput, label: &str) -> Option<egui::Rect> {
+        fn find(shape: &egui::Shape, label: &str) -> Option<egui::Rect> {
+            match shape {
+                egui::Shape::Text(text) if text.galley.text() == label => {
+                    Some(egui::Rect::from_min_size(text.pos, text.galley.size()))
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|shape| find(shape, label)),
+                _ => None,
+            }
+        }
+        output
+            .shapes
+            .iter()
+            .find_map(|shape| find(&shape.shape, label))
     }
 
     // ---- The pattern list: one list behaviour with the style managers ----
