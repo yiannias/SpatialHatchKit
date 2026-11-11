@@ -1604,10 +1604,9 @@ impl PatternEditorState {
                         egui::Layout::top_down(egui::Align::Min),
                         |ui| {
                             ui.set_width(editor_width);
-                            pane_caption(ui, "Pattern Editor", caption_height);
                             let size = egui::vec2(
                                 editor_width,
-                                (inner_height - caption_height).max(180.0),
+                                inner_height.max(180.0),
                             );
                             let (rect, response) = ui.allocate_exact_size(
                                 size,
@@ -4477,7 +4476,7 @@ mod existing_pattern_tests {
         assert_eq!(loaded.preview_tile(), &loaded.tile);
         assert!(loaded.continuation_ready_at.iter().any(Option::is_some));
         let text = visible_text(&output);
-        assert!(text.contains("Pattern Editor"), "{text}");
+        assert!(!text.contains("Pattern Editor"), "{text}");
         assert!(text.contains("Tiled Pattern Preview"), "{text}");
         assert!(!text.contains("Pattern source geometry unavailable"));
         // Opening and drawing never changes the document library.
@@ -4584,10 +4583,8 @@ mod existing_pattern_tests {
         );
         let text = visible_text(&output);
         assert!(text.contains("editing a copy"), "{text}");
-        assert!(
-            text.contains("Pattern Editor") && text.contains("Tiled Pattern Preview"),
-            "{text}"
-        );
+        assert!(!text.contains("Pattern Editor"), "{text}");
+        assert!(text.contains("Tiled Pattern Preview"), "{text}");
         assert!(!text.contains("unavailable"), "{text}");
         assert_eq!(library, before, "the original is never mutated");
     }
@@ -4617,7 +4614,7 @@ mod existing_pattern_tests {
                 "{text}"
             );
             assert!(text.contains("New pattern"), "{text}");
-            assert!(text.contains("Pattern Editor"), "never a dead end: {text}");
+            assert!(!text.contains("Pattern Editor"), "{text}");
             let blank = state(&ctx);
             assert_eq!(blank.tile, PatternTile::new_square(100.0));
             assert_eq!(blank.document_name, None);
