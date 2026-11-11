@@ -146,6 +146,51 @@ impl PatternTile {
             .map(|(p, _)| p)
     }
 
+    /// The nearest midpoint of a finite line or partial arc within
+    /// `tolerance_mm`. Arc midpoints lie halfway along the stored sweep, matching SDB's
+    /// object-snap convention rather than using the chord midpoint. Splines
+    /// and freehand sketches are omitted because their midpoint convention
+    /// (parameter versus travelled length, and per-span versus whole stroke)
+    /// is not established for the Pattern Editor.
+    pub fn nearest_element_midpoint(
+        &self,
+        near: Coordinate,
+        tolerance_mm: f64,
+    ) -> Option<Coordinate> {
+        self.elements()
+            .iter()
+            .filter_map(|element| match element {
+                TileElement::Line { p0, p1 } => Some(Coordinate::new(
+                    (p0.x() + p1.x()) * 0.5,
+                    (p0.y() + p1.y()) * 0.5,
+                )),
+                TileElement::Arc {
+                    center,
+                    radius,
+                    start_angle,
+                    end_angle,
+                } => {
+                    // A closed circle has no distinguished midpoint (and
+                    // SDB treats Circle2D as center/quadrant snaps).
+                    if (end_angle - start_angle).abs() >= 2.0 * std::f64::consts::PI - 1e-9 {
+                        return None;
+                    }
+                    let angle = (start_angle + end_angle) * 0.5;
+                    Some(Coordinate::new(
+                        center.x() + radius * angle.cos(),
+                        center.y() + radius * angle.sin(),
+                    ))
+                }
+                TileElement::Spline { .. }
+                | TileElement::Sketch { .. }
+                | TileElement::Point { .. } => None,
+            })
+            .map(|point| (point, (point.x() - near.x()).hypot(point.y() - near.y())))
+            .filter(|(_, distance)| *distance <= tolerance_mm)
+            .min_by(|(_, a), (_, b)| a.total_cmp(b))
+            .map(|(point, _)| point)
+    }
+
     /// For a segment that exits the tile at `edge` (one endpoint sits on
     /// that edge), the ghost element as it would appear entering from the
     /// opposite edge of the *same* tile view -- i.e. `element` translated
@@ -243,6 +288,80 @@ mod tests {
         .unwrap();
         assert!(
             tile.nearest_snap_point(Coordinate::new(0.0, 9.0), 0.5)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn nearest_element_midpoint_finds_line_and_arc_midpoints_on_their_geometry() {
+        let mut tile = PatternTile::new_square(20.0);
+        tile.try_add(TileElement::Line {
+            p0: Coordinate::new(2.0, 4.0),
+            p1: Coordinate::new(10.0, 8.0),
+        })
+        .unwrap();
+        tile.try_add(TileElement::Arc {
+            center: Coordinate::new(10.0, 10.0),
+            radius: 3.0,
+            start_angle: 0.0,
+            end_angle: std::f64::consts::PI,
+        })
+        .unwrap();
+
+        assert_eq!(
+            tile.nearest_element_midpoint(Coordinate::new(6.1, 6.0), 0.5),
+            Some(Coordinate::new(6.0, 6.0))
+        );
+        let arc_mid = tile
+            .nearest_element_midpoint(Coordinate::new(10.0, 13.0), 0.5)
+            .unwrap();
+        assert!((arc_mid.x() - 10.0).abs() < 1e-9);
+        assert!((arc_mid.y() - 13.0).abs() < 1e-9);
+        assert!(
+            tile.nearest_element_midpoint(Coordinate::new(6.2, 6.0), 0.1)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn spline_sketch_and_point_do_not_get_ambiguous_midpoint_candidates() {
+        let mut tile = PatternTile::new_square(20.0);
+        tile.try_add(TileElement::Spline {
+            control: [
+                Coordinate::new(1.0, 1.0),
+                Coordinate::new(2.0, 4.0),
+                Coordinate::new(4.0, 4.0),
+                Coordinate::new(5.0, 1.0),
+            ],
+        })
+        .unwrap();
+        tile.try_add(TileElement::Sketch {
+            points: vec![Coordinate::new(1.0, 6.0), Coordinate::new(5.0, 6.0)],
+        })
+        .unwrap();
+        tile.try_add(TileElement::Point {
+            at: Coordinate::new(8.0, 8.0),
+        })
+        .unwrap();
+        assert!(
+            tile.nearest_element_midpoint(Coordinate::new(3.0, 4.0), 20.0)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn full_circle_arc_has_no_midpoint_candidate() {
+        let mut tile = PatternTile::new_square(20.0);
+        tile.try_add(TileElement::Arc {
+            center: Coordinate::new(10.0, 10.0),
+            radius: 3.0,
+            start_angle: 0.0,
+            end_angle: std::f64::consts::TAU,
+        })
+        .unwrap();
+
+        assert!(
+            tile.nearest_element_midpoint(Coordinate::new(7.0, 10.0), 0.1)
                 .is_none()
         );
     }

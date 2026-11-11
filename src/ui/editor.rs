@@ -3085,6 +3085,9 @@ fn snap_to_existing_boundary(
     if let Some(vertex) = tile.nearest_element_end(point, tolerance) {
         return vertex;
     }
+    if let Some(midpoint) = tile.nearest_element_midpoint(point, tolerance) {
+        return midpoint;
+    }
     if point.x().abs() <= tolerance {
         point = Coordinate::new(0.0, point.y());
     } else if (point.x() - tile.width).abs() <= tolerance {
@@ -3494,6 +3497,35 @@ mod existing_pattern_tests {
         // Out of reach: not snapped.
         let far = Coordinate::new(45.0, 30.0);
         assert_eq!(state.assist_point(far), far);
+    }
+
+    #[test]
+    fn object_snap_reaches_an_existing_line_midpoint() {
+        let mut state = PatternEditorState::default();
+        state.assists = DrawingAssists {
+            angle_snap: false,
+            object_snap: true,
+            ..DrawingAssists::default()
+        };
+        state.set_tool(PatternEditorTool::Line);
+        state
+            .tile
+            .try_add(TileElement::Line {
+                p0: Coordinate::new(20.0, 30.0),
+                p1: Coordinate::new(60.0, 30.0),
+            })
+            .unwrap();
+
+        let near = Coordinate::new(40.4, 30.2);
+        let snapped = state.assist_point(near);
+        assert_eq!(snapped, Coordinate::new(40.0, 30.0));
+
+        state.click_tile(Coordinate::new(70.0, 70.0));
+        state.click_tile(near);
+        let TileElement::Line { p1, .. } = state.tile.elements()[1].clone() else {
+            panic!("a line")
+        };
+        assert_eq!(p1, Coordinate::new(40.0, 30.0));
     }
 
     #[test]
