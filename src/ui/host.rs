@@ -30,7 +30,10 @@ pub struct HatchEditorRequest {
     pub retargets: bool,
 }
 
-/// What a host's DWG import produced, for the list's clash prompt.
+/// What a host's DWG or SVG pattern import produced, for the list's clash
+/// prompt. The name is DWG-flavored because that was the first file format
+/// this host seam served; SVG reuses the same shape rather than spawn a
+/// duplicate type with identical fields.
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct DwgImportOutcome {
     /// The drawing's pattern definitions, in drawing order, duplicates by the
@@ -323,6 +326,23 @@ pub trait HatchHost {
         Err("This build cannot import patterns from a DWG file.".to_string())
     }
 
+    /// Whether the host can read an SVG pattern -- only SDB's own export
+    /// dialect is meant: an arbitrary SVG has no repeat tile and is refused
+    /// by the host's reader, not half-read. The import dialog offers the
+    /// SVG filter only when this is `true`.
+    fn can_import_svg(&self) -> bool {
+        false
+    }
+
+    /// Like [`HatchHost::import_dwg`], for an SDB-exported SVG pattern file.
+    /// The host parses the file; the kit never reads it. See
+    /// [`DwgImportOutcome`]; its `skipped` says how many of the export's own
+    /// losses were notes the reader had to attach (for example dash styles
+    /// that lost their text marks), or zero when there was nothing to say.
+    fn import_svg(&self, _path: &std::path::Path) -> Result<DwgImportOutcome, String> {
+        Err("This build cannot import patterns from an SVG file.".to_string())
+    }
+
     /// Called once per frame by the list, after it has decided which pattern
     /// names it shows. A host that caches per-name work (such as thumbnail
     /// previews) drops the entries whose names are not in `live_names`, so the
@@ -414,6 +434,11 @@ mod tests {
         assert!(!host.can_import_dwg());
         let error = host
             .import_dwg(std::path::Path::new("sample.dwg"))
+            .unwrap_err();
+        assert!(error.contains("cannot import"), "{error}");
+        assert!(!host.can_import_svg());
+        let error = host
+            .import_svg(std::path::Path::new("sample.svg"))
             .unwrap_err();
         assert!(error.contains("cannot import"), "{error}");
 

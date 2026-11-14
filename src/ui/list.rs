@@ -31,7 +31,7 @@ use crate::session::{GuardStep, ImportSession, SwitchChoice, SwitchGuard, Switch
 /// Draft-name helpers the list shares with the session module.
 pub(super) use crate::session::{copy_draft_name, new_draft_name};
 use crate::ui::thumbnail::paint_builtin_thumbnail;
-use crate::ui::{HatchEditorRequest, HatchEvent, HatchHost};
+use crate::ui::{DwgImportOutcome, HatchEditorRequest, HatchEvent, HatchHost};
 use egui::{Pos2, Rect, Vec2};
 use spatial_ui_kit::sketch::{self as sm, ButtonKind, SketchFrame, StyleListMode};
 use spatial_ui_kit::style_list::{self as kit, ListEvent, ListRow, StyleList};
@@ -546,43 +546,35 @@ pub(super) fn show(
     store(&ctx, st);
 }
 
-/// Picks a `.pat` or `.dwg` file and starts an import session for it.
+/// Picks a `.pat`, `.dwg` or `.svg` file and starts an import session for
+/// it.
 ///
 /// The extension decides the reader: `.pat` is this crate's own dialect, so
-/// the kit reads it here; a DWG is the host's to parse -- the kit cannot
-/// decrypt an AutoCAD file, so hosts that can (and only they) offer the
-/// DWG filter, and choosing a DWG without that wiring says so rather than
-/// failing silently.
+/// the kit reads it here; a DWG or SDB-exported SVG is the host's to parse
+/// -- the kit cannot decrypt an AutoCAD file and holds no general SVG
+/// parser, so hosts that can (and only they) offer those filters, and a
+/// chosen file without that wiring says so rather than failing silently.
 fn import_from_file(st: &mut ListState, host: &dyn HatchHost, catalog: &dyn PatternCatalog) {
     let mut dialog = rfd::FileDialog::new().add_filter("Hatch pattern", &["pat"]);
     if host.can_import_dwg() {
         dialog = dialog.add_filter("DWG drawing", &["dwg"]);
     }
+    if host.can_import_svg() {
+        dialog = dialog.add_filter("SVG pattern", &["svg"]);
+    }
     let Some(path) = dialog.pick_file() else {
         return;
     };
-    if let Some(extension) = path.extension().and_then(|e| e.to_str())
-        && extension.eq_ignore_ascii_case("dwg")
-    {
-        match host.import_dwg(&path) {
-            Ok(outcome) => {
-                if outcome.patterns.is_empty() {
-                    st.notice = Some(Err(format!(
-                        "No hatch definitions found in that file ({} skipped).",
-                        outcome.skipped
-                    )));
-                    return;
-                }
-                st.import_to_all = false;
-                st.import = Some(ImportSession::new(
-                    outcome.patterns,
-                    outcome.skipped,
-                    catalog,
-                ));
-            }
-            Err(message) => st.notice = Some(Err(message)),
+    if let Some(extension) = path.extension().and_then(|e| e.to_str()) {
+        let extension = extension.to_ascii_lowercase();
+        if extension == "dwg" {
+            begin_pattern_import(st, catalog, host.import_dwg(&path), "DWG drawing");
+            return;
         }
-        return;
+        if extension == "svg" {
+            begin_pattern_import(st, catalog, host.import_svg(&path), "SVG pattern");
+            return;
+        }
     }
     // `.pat` files are often Latin-1 (accents in descriptions), not UTF-8.
     let text = match std::fs::read(&path) {
@@ -596,6 +588,34 @@ fn import_from_file(st: &mut ListState, host: &dyn HatchHost, catalog: &dyn Patt
         Ok(session) => {
             st.import_to_all = false;
             st.import = Some(session);
+        }
+        Err(message) => st.notice = Some(Err(message)),
+    }
+}
+
+/// The shared tail of the host-parsed imports: an empty result and host
+/// parse failures are one notice; a real reading goes to the clash prompt.
+fn begin_pattern_import(
+    st: &mut ListState,
+    catalog: &dyn PatternCatalog,
+    result: Result<DwgImportOutcome, String>,
+    kind: &str,
+) {
+    match result {
+        Ok(outcome) => {
+            if outcome.patterns.is_empty() {
+                st.notice = Some(Err(format!(
+                    "No hatch definitions found in that {kind} ({} skipped).",
+                    outcome.skipped
+                )));
+                return;
+            }
+            st.import_to_all = false;
+            st.import = Some(ImportSession::new(
+                outcome.patterns,
+                outcome.skipped,
+                catalog,
+            ));
         }
         Err(message) => st.notice = Some(Err(message)),
     }
