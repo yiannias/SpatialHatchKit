@@ -537,7 +537,7 @@ pub(super) fn show(
     .clicked()
     {
         st.notice = None;
-        import_from_file(&mut st, catalog);
+        import_from_file(&mut st, host, catalog);
     }
     let export = sm::sketch_button(ui, &sk, export_rect, "Export to…", ButtonKind::Normal, true);
     egui::Popup::menu(&export).show(|ui| editor.export_menu(ui, host));
@@ -546,14 +546,44 @@ pub(super) fn show(
     store(&ctx, st);
 }
 
-/// Picks a `.pat` file and starts an import session for it.
-fn import_from_file(st: &mut ListState, catalog: &dyn PatternCatalog) {
-    let Some(path) = rfd::FileDialog::new()
-        .add_filter("Hatch pattern", &["pat"])
-        .pick_file()
-    else {
+/// Picks a `.pat` or `.dwg` file and starts an import session for it.
+///
+/// The extension decides the reader: `.pat` is this crate's own dialect, so
+/// the kit reads it here; a DWG is the host's to parse -- the kit cannot
+/// decrypt an AutoCAD file, so hosts that can (and only they) offer the
+/// DWG filter, and choosing a DWG without that wiring says so rather than
+/// failing silently.
+fn import_from_file(st: &mut ListState, host: &dyn HatchHost, catalog: &dyn PatternCatalog) {
+    let mut dialog = rfd::FileDialog::new().add_filter("Hatch pattern", &["pat"]);
+    if host.can_import_dwg() {
+        dialog = dialog.add_filter("DWG drawing", &["dwg"]);
+    }
+    let Some(path) = dialog.pick_file() else {
         return;
     };
+    if let Some(extension) = path.extension().and_then(|e| e.to_str())
+        && extension.eq_ignore_ascii_case("dwg")
+    {
+        match host.import_dwg(&path) {
+            Ok(outcome) => {
+                if outcome.patterns.is_empty() {
+                    st.notice = Some(Err(format!(
+                        "No hatch definitions found in that file ({} skipped).",
+                        outcome.skipped
+                    )));
+                    return;
+                }
+                st.import_to_all = false;
+                st.import = Some(ImportSession::new(
+                    outcome.patterns,
+                    outcome.skipped,
+                    catalog,
+                ));
+            }
+            Err(message) => st.notice = Some(Err(message)),
+        }
+        return;
+    }
     // `.pat` files are often Latin-1 (accents in descriptions), not UTF-8.
     let text = match std::fs::read(&path) {
         Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),

@@ -30,6 +30,17 @@ pub struct HatchEditorRequest {
     pub retargets: bool,
 }
 
+/// What a host's DWG import produced, for the list's clash prompt.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct DwgImportOutcome {
+    /// The drawing's pattern definitions, in drawing order, duplicates by the
+    /// host's equality rules already collapsed. All in millimetres.
+    pub patterns: Vec<ParsedPattern>,
+    /// HATCHes in the drawing that gave no definition at all: solid fills,
+    /// gradients and line-less hatches the host refused rather than invent.
+    pub skipped: usize,
+}
+
 /// Something the user asked the hatch UI to do. The host turns each one into
 /// its own command; the kit never mutates a document itself.
 #[derive(Clone, Debug, PartialEq)]
@@ -291,6 +302,27 @@ pub trait HatchHost {
         false
     }
 
+    /// Whether the host can read pattern definitions from a DWG file. The
+    /// import dialog offers DWG files only when this is `true`.
+    fn can_import_dwg(&self) -> bool {
+        false
+    }
+
+    /// Ask the host to read pattern definitions from `path`, a DWG file the
+    /// caller picked in its own file dialog. The host parses the file; the
+    /// kit never sees DWG bytes. The DWG definitions come back in
+    /// millimetres -- the kit holds patterns in millimetres, and the host's
+    /// reader does the unit conversion once.
+    ///
+    /// Definitions an app cannot use (solid fills, gradients, hatches with no
+    /// line families) do not come back as patterns; they are counted in
+    /// [`DwgImportOutcome::skipped`] so the clash prompt can admit them, the
+    /// same way the `.pat` path reports unreadable lines. The default host
+    /// cannot import DWG patterns and returns an error meant for the user.
+    fn import_dwg(&self, _path: &std::path::Path) -> Result<DwgImportOutcome, String> {
+        Err("This build cannot import patterns from a DWG file.".to_string())
+    }
+
     /// Called once per frame by the list, after it has decided which pattern
     /// names it shows. A host that caches per-name work (such as thumbnail
     /// previews) drops the entries whose names are not in `live_names`, so the
@@ -379,6 +411,11 @@ mod tests {
         assert!(!host.paint_thumbnail(&painter, Rect::EVERYTHING, &entry()));
         assert_eq!(host.delete_blocker("Test"), None);
         assert!(!host.can_export_dwg());
+        assert!(!host.can_import_dwg());
+        let error = host
+            .import_dwg(std::path::Path::new("sample.dwg"))
+            .unwrap_err();
+        assert!(error.contains("cannot import"), "{error}");
 
         // The default assist toggles draw inside a real frame. No pointer input
         // is fed, so no toggle reports a click.
