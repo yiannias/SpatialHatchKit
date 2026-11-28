@@ -700,6 +700,7 @@ impl PatternEditorState {
         ));
     }
 
+    #[cfg(test)]
     fn restore_saved(&mut self) {
         if let Some((name, tile, tolerance)) = self.saved.clone() {
             self.name = name;
@@ -2328,7 +2329,7 @@ pub fn request_close(ctx: &egui::Context) -> bool {
     match dirty {
         None | Some(false) => true,
         Some(true) => {
-            super::list::ask_to_close(ctx);
+            super::list::ask_to_close(&ctx);
             false
         }
     }
@@ -2502,22 +2503,25 @@ fn render_viewport_impl(
                 let status = state.save_status();
                 ui.colored_label(status.color(ui.visuals()), status.text());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 12.0;
+                    ui.spacing_mut().item_spacing.x = 8.0;
                     let idle = !state.is_resizing() && !state.apply_in_flight();
-                    // Right to left: OK is the rightmost, then Apply, then Cancel.
-                    if pill_button(ui, idle, "OK", APPLY_FILL).clicked() {
-                        events.extend(state.press_ok());
-                    }
-                    if pill_button(ui, idle, "Apply", SECONDARY_FILL).clicked()
+                    // One Apply per window, bottom right, then Close (Chris
+                    // 2026-11-17, TASK-289): the same 120 x 34 buttons, 8 gap
+                    // and 24 inset as the app's shared manager footer. Close
+                    // does what the window's X does: with unsaved changes the
+                    // Save / Discard / Keep editing prompt asks first.
+                    ui.add_space(10.0);
+                    if pill_button_sized(ui, idle, "Apply", APPLY_FILL).clicked()
                         && let Some(event) = state.try_begin_apply()
                     {
                         events.push(event);
                     }
-                    if pill_button(ui, true, "Cancel", SECONDARY_FILL).clicked() {
-                        events.push(HatchEvent::Close);
-                    }
-                    if pill_button(ui, true, "Reset", SECONDARY_FILL).clicked() {
-                        state.restore_saved();
+                    if pill_button_sized(ui, true, "Close", SECONDARY_FILL).clicked() {
+                        if state.is_dirty() {
+                            super::list::ask_to_close(&ctx);
+                        } else {
+                            events.extend(state.press_ok());
+                        }
                     }
                 });
             });
@@ -3025,6 +3029,23 @@ pub(crate) fn pill_button(
             .stroke(egui::Stroke::NONE)
             .corner_radius(11)
             .min_size(egui::vec2(120.0, 30.0)),
+    )
+}
+
+/// Footer button at the app's shared manager-footer size (120 x 34).
+fn pill_button_sized(
+    ui: &mut egui::Ui,
+    enabled: bool,
+    text: &str,
+    fill: egui::Color32,
+) -> egui::Response {
+    ui.add_enabled(
+        enabled,
+        egui::Button::new(egui::RichText::new(text).color(egui::Color32::WHITE))
+            .fill(fill)
+            .stroke(egui::Stroke::NONE)
+            .corner_radius(11)
+            .min_size(egui::vec2(120.0, 34.0)),
     )
 }
 
@@ -3898,11 +3919,11 @@ mod existing_pattern_tests {
     /// Footer buttons read Cancel, Apply, OK (OK rightmost), and the status text
     /// follows the draft: Saved for an applied, unchanged pattern.
     #[test]
-    fn footer_offers_cancel_apply_ok_and_says_saved() {
+    fn footer_offers_close_apply_and_says_saved() {
         let ctx = egui::Context::default();
         let library = library_with_tile();
         let text = visible_text(&render(&ctx, Some("Drawn Tile"), &library));
-        for word in ["Cancel", "Apply", "OK", "Saved"] {
+        for word in ["Close", "Apply", "Saved"] {
             assert!(text.contains(word), "missing {word}: {text}");
         }
         assert!(!text.contains("Unsaved"), "{text}");
@@ -3993,10 +4014,10 @@ mod existing_pattern_tests {
         let output = render(&ctx, Some("Drawn Tile"), &library);
         let labels = visible_text(&output);
         assert!(
-            labels.contains("Cancel")
-                && labels.contains("Reset")
+            labels.contains("Close")
                 && labels.contains("Apply")
-                && labels.contains("OK")
+                && !labels.contains("Reset")
+                && !labels.contains("Cancel")
         );
         let initial = state(&ctx);
         let mut draft = initial.clone();
