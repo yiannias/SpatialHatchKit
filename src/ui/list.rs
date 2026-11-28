@@ -73,12 +73,12 @@ struct ListState {
 }
 
 fn load(ctx: &egui::Context) -> ListState {
-    ctx.data(|d| d.get_temp::<ListState>(egui::Id::new(STATE_KEY)))
+    ctx.data(|d| d.get_temp::<ListState>(egui::Id::unique(STATE_KEY)))
         .unwrap_or_default()
 }
 
 fn store(ctx: &egui::Context, state: ListState) {
-    ctx.data_mut(|d| d.insert_temp(egui::Id::new(STATE_KEY), state));
+    ctx.data_mut(|d| d.insert_temp(egui::Id::unique(STATE_KEY), state));
 }
 
 /// Forgets prompts and notices (the List / Thumbnails choice stays). Called
@@ -155,7 +155,7 @@ fn draw_folder_tabs(ui: &mut egui::Ui, sk: &SketchFrame, frame: Rect, mode: &mut
         );
         let response = ui.interact(
             rect,
-            ui.id().with(("hatch_pattern_list_folder_tab", index)),
+            ui.scope_id().with(("hatch_pattern_list_folder_tab", index)),
             egui::Sense::click(),
         );
         if response.clicked() {
@@ -809,7 +809,7 @@ fn prompts(
 }
 
 fn modal(ctx: &egui::Context, id: &str, content: impl FnOnce(&mut egui::Ui)) {
-    egui::Modal::new(egui::Id::new(id)).show(ctx, |ui| {
+    egui::Modal::new(egui::Id::unique(id)).show(ctx, |ui| {
         ui.set_max_width(360.0);
         content(ui);
     });
@@ -898,7 +898,7 @@ mod tests {
         let mut frame_no = 0_u32;
         let mut run = |mode: &mut StyleListMode, events: Vec<Event>| {
             frame_no += 1;
-            ctx.run_ui(
+            spatial_ui_kit::layout_output(ctx.run_ui(
                 RawInput {
                     time: Some(f64::from(frame_no) / 60.0),
                     screen_rect: Some(screen),
@@ -906,7 +906,7 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| draw_folder_tabs(ui, &sk, frame, mode),
-            )
+            ))
         };
         let click = |mode: &mut StyleListMode,
                      run: &mut dyn FnMut(&mut StyleListMode, Vec<Event>) -> egui::FullOutput,

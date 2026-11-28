@@ -387,11 +387,13 @@ fn arc_from_clicks(mode: ArcMode, p: [Coordinate; 3]) -> Option<(Coordinate, f64
 /// Seeds the editor's assists from the main drawing's. The app calls this every
 /// frame; the editor reads it once, when it opens.
 pub fn set_drawing_assists(ctx: &egui::Context, assists: DrawingAssists) {
-    ctx.data_mut(|data| data.insert_temp(egui::Id::new("pattern_editor_drawing_assists"), assists));
+    ctx.data_mut(|data| {
+        data.insert_temp(egui::Id::unique("pattern_editor_drawing_assists"), assists)
+    });
 }
 
 fn seeded_drawing_assists(ctx: &egui::Context) -> DrawingAssists {
-    ctx.data(|data| data.get_temp(egui::Id::new("pattern_editor_drawing_assists")))
+    ctx.data(|data| data.get_temp(egui::Id::unique("pattern_editor_drawing_assists")))
         .unwrap_or_default()
 }
 
@@ -742,7 +744,7 @@ impl PatternEditorState {
     /// main drawing's status buttons.
     fn assist_toolbar(&mut self, ctx: &egui::Context, host: &dyn HatchHost, canvas: egui::Rect) {
         let pos = egui::pos2(canvas.right() - 224.0, canvas.bottom() - 38.0);
-        egui::Area::new(egui::Id::new("pattern_editor_assists"))
+        egui::Area::new(egui::Id::unique("pattern_editor_assists"))
             .order(egui::Order::Foreground)
             .fixed_pos(pos)
             .show(ctx, |ui| {
@@ -2323,7 +2325,7 @@ pub(super) use spatial_ui_kit::style_list::SaveStatus;
 /// worked) or Discard.
 pub fn request_close(ctx: &egui::Context) -> bool {
     let dirty = ctx.data(|data| {
-        data.get_temp::<(String, PatternEditorState)>(egui::Id::new(SESSION_ID))
+        data.get_temp::<(String, PatternEditorState)>(egui::Id::unique(SESSION_ID))
             .map(|(_, state)| state.is_dirty())
     });
     match dirty {
@@ -2385,7 +2387,7 @@ fn render_viewport_impl(
     let existing = req.editing.as_deref().and_then(|name| catalog.find(name));
     let source_tile = existing.and_then(|pattern| pattern.source_tile.as_ref());
     let mut state = ctx
-        .data(|data| data.get_temp::<(String, PatternEditorState)>(egui::Id::new(SESSION_ID)))
+        .data(|data| data.get_temp::<(String, PatternEditorState)>(egui::Id::unique(SESSION_ID)))
         .filter(|(key, _)| *key == session_key)
         .map(|(_, state)| state)
         .unwrap_or_else(|| {
@@ -2631,7 +2633,7 @@ fn render_viewport_impl(
         state.show(ui, host, units);
     });
     events.append(&mut state.pending_events);
-    ctx.data_mut(|data| data.insert_temp(egui::Id::new(SESSION_ID), (session_key, state)));
+    ctx.data_mut(|data| data.insert_temp(egui::Id::unique(SESSION_ID), (session_key, state)));
     wake_for_events(&ctx, &events);
     events
 }
@@ -2656,7 +2658,7 @@ fn wake_for_events(ctx: &egui::Context, events: &[HatchEvent]) {
 /// Accepts the app's document transaction result only for the matching draft.
 pub fn is_current_session(ctx: &egui::Context, session_id: u64) -> bool {
     ctx.data(|data| {
-        data.get_temp::<(String, PatternEditorState)>(egui::Id::new(SESSION_ID))
+        data.get_temp::<(String, PatternEditorState)>(egui::Id::unique(SESSION_ID))
             .is_some_and(|(_, state)| state.session_id == session_id)
     })
 }
@@ -2671,7 +2673,7 @@ pub fn apply_result(
 ) {
     ctx.data_mut(|data| {
         if let Some((key, mut state)) =
-            data.get_temp::<(String, PatternEditorState)>(egui::Id::new(SESSION_ID))
+            data.get_temp::<(String, PatternEditorState)>(egui::Id::unique(SESSION_ID))
         {
             if state.session_id != session_id {
                 return;
@@ -2689,7 +2691,7 @@ pub fn apply_result(
                 }
                 Err(error) => state.error = Some(error),
             }
-            data.insert_temp(egui::Id::new(SESSION_ID), (key, state));
+            data.insert_temp(egui::Id::unique(SESSION_ID), (key, state));
         }
     });
 }
@@ -2703,7 +2705,7 @@ pub fn apply_result(
 pub fn note_unretargeted(ctx: &egui::Context, session_id: u64) {
     ctx.data_mut(|data| {
         if let Some((key, mut state)) =
-            data.get_temp::<(String, PatternEditorState)>(egui::Id::new(SESSION_ID))
+            data.get_temp::<(String, PatternEditorState)>(egui::Id::unique(SESSION_ID))
             && state.session_id == session_id
         {
             state.note = Some(
@@ -2712,7 +2714,7 @@ pub fn note_unretargeted(ctx: &egui::Context, session_id: u64) {
                  the layer's Pattern list."
                     .into(),
             );
-            data.insert_temp(egui::Id::new(SESSION_ID), (key, state));
+            data.insert_temp(egui::Id::unique(SESSION_ID), (key, state));
         }
     });
 }
@@ -2748,7 +2750,7 @@ pub fn set_list_notice(ctx: &egui::Context, result: Result<String, String>) {
 /// the list's notice does.
 pub fn finish_export(ctx: &egui::Context, result: Result<String, String>) {
     let session = ctx.data(|data| {
-        data.get_temp::<(String, PatternEditorState)>(egui::Id::new(SESSION_ID))
+        data.get_temp::<(String, PatternEditorState)>(egui::Id::unique(SESSION_ID))
             .map(|(_, state)| state.session_id)
     });
     match session {
@@ -2763,13 +2765,15 @@ pub fn finish_export(ctx: &egui::Context, result: Result<String, String>) {
 /// Highlight) so a selected line looks like a selected object in the main
 /// views. The app sets it every frame; until it does, the default applies.
 pub fn set_selection_style(ctx: &egui::Context, style: SelectionStyle) {
-    ctx.data_mut(|data| data.insert_temp(egui::Id::new("pattern_editor_selection_style"), style));
+    ctx.data_mut(|data| {
+        data.insert_temp(egui::Id::unique("pattern_editor_selection_style"), style)
+    });
 }
 
 /// The selection style the app last set. Until it sets one, use the kit's
 /// default, converted, so the look does not change.
 fn selection_style(ctx: &egui::Context) -> SelectionStyle {
-    ctx.data(|data| data.get_temp(egui::Id::new("pattern_editor_selection_style")))
+    ctx.data(|data| data.get_temp(egui::Id::unique("pattern_editor_selection_style")))
         .unwrap_or_default()
 }
 
@@ -2873,7 +2877,7 @@ fn draw_selected_element(
 /// use this to look at the selection effect without driving the pointer.
 pub fn select_element_in_session(ctx: &egui::Context, index: usize) {
     ctx.data_mut(|data| {
-        let id = egui::Id::new(SESSION_ID);
+        let id = egui::Id::unique(SESSION_ID);
         if let Some((key, mut state)) = data.get_temp::<(String, PatternEditorState)>(id) {
             state.selected = Some(index);
             data.insert_temp(id, (key, state));
@@ -2885,16 +2889,16 @@ pub fn select_element_in_session(ctx: &egui::Context, index: usize) {
 pub fn reset(ctx: &egui::Context) {
     super::list::reset(ctx);
     ctx.data_mut(|data| {
-        let session = data.get_temp::<(String, PatternEditorState)>(egui::Id::new(SESSION_ID));
+        let session = data.get_temp::<(String, PatternEditorState)>(egui::Id::unique(SESSION_ID));
         if let Some((_, state)) = session {
             data.remove::<Result<String, String>>(pat_export_result_id(state.session_id));
         }
-        data.remove::<(String, PatternEditorState)>(egui::Id::new(SESSION_ID));
+        data.remove::<(String, PatternEditorState)>(egui::Id::unique(SESSION_ID));
     });
 }
 
 fn pat_export_result_id(session_id: u64) -> egui::Id {
-    egui::Id::new((PAT_EXPORT_RESULT_KEY, session_id))
+    egui::Id::unique((PAT_EXPORT_RESULT_KEY, session_id))
 }
 
 /// The editor's own surface color -- the window background behind the panes
@@ -3331,7 +3335,7 @@ mod existing_pattern_tests {
         let mut frame = 0u32;
         let mut run = |state: &mut PatternEditorState, events: Vec<Event>| {
             frame += 1;
-            ctx.run_ui(
+            spatial_ui_kit::layout_output(ctx.run_ui(
                 RawInput {
                     time: Some(f64::from(frame) / 60.0),
                     events,
@@ -3342,7 +3346,7 @@ mod existing_pattern_tests {
                     ui.add_space(40.0);
                     state.line_type_combo(ui, &lines);
                 },
-            )
+            ))
         };
         let text_at = |out: &egui::FullOutput, label: &str| -> Option<Pos2> {
             fn walk(shape: &egui::Shape, label: &str, found: &mut Option<Pos2>) {
@@ -3798,7 +3802,7 @@ mod existing_pattern_tests {
             }],
         ];
         for events in frames {
-            let _ = ctx.run_ui(
+            ctx.run_ui(
                 egui::RawInput {
                     events,
                     ..Default::default()
@@ -3807,7 +3811,8 @@ mod existing_pattern_tests {
                     let response = ui.allocate_rect(rect, egui::Sense::click_and_drag());
                     state.tile_canvas(ui, &host, rect, &response, TileUnitPreference::Centimeters);
                 },
-            );
+            )
+            .drop_without_applying_deltas();
         }
         assert!(
             matches!(&state.tile.elements()[0], TileElement::Sketch { points } if points.len() >= 3)
@@ -3931,7 +3936,10 @@ mod existing_pattern_tests {
         draft.tile = PatternTile::new_square(25.0);
         assert_eq!(draft.save_status(), SaveStatus::Unsaved);
         ctx.data_mut(|data| {
-            data.insert_temp(egui::Id::new(SESSION_ID), ("Drawn Tile".to_string(), draft))
+            data.insert_temp(
+                egui::Id::unique(SESSION_ID),
+                ("Drawn Tile".to_string(), draft),
+            )
         });
         let text = visible_text(&render(&ctx, Some("Drawn Tile"), &library));
         assert!(text.contains("Unsaved changes"), "{text}");
@@ -3996,7 +4004,10 @@ mod existing_pattern_tests {
         let mut draft = state(&ctx);
         draft.tile = PatternTile::new_square(25.0);
         ctx.data_mut(|data| {
-            data.insert_temp(egui::Id::new(SESSION_ID), ("Drawn Tile".to_string(), draft))
+            data.insert_temp(
+                egui::Id::unique(SESSION_ID),
+                ("Drawn Tile".to_string(), draft),
+            )
         });
         assert!(!request_close(&ctx), "unsaved changes: ask first");
         // A new popup spends its first pass measuring itself, unseen.
@@ -4024,7 +4035,7 @@ mod existing_pattern_tests {
         draft.tile = PatternTile::new_square(25.0);
         ctx.data_mut(|data| {
             data.insert_temp(
-                egui::Id::new(SESSION_ID),
+                egui::Id::unique(SESSION_ID),
                 ("Drawn Tile".to_string(), draft.clone()),
             )
         });
@@ -4050,7 +4061,10 @@ mod existing_pattern_tests {
         ctx.data_mut(|data| {
             let mut newer = draft.clone();
             newer.tile = PatternTile::new_square(35.0);
-            data.insert_temp(egui::Id::new(SESSION_ID), ("Drawn Tile".to_string(), newer));
+            data.insert_temp(
+                egui::Id::unique(SESSION_ID),
+                ("Drawn Tile".to_string(), newer),
+            );
         });
         apply_result(
             &ctx,
@@ -4116,9 +4130,9 @@ mod existing_pattern_tests {
         let ctx = egui::Context::default();
         let host = test_host(false);
         let mut state = PatternEditorState::default();
-        let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let output = spatial_ui_kit::layout_output(ctx.run_ui(egui::RawInput::default(), |ui| {
             egui::CentralPanel::default().show(ui, |ui| state.export_menu(ui, &host));
-        });
+        }));
         let text = visible_text(&output);
         assert!(!text.contains("AutoCAD drawing"), "no DWG item: {text}");
         assert!(!text.contains("DWG:"), "no DWG note either: {text}");
@@ -4130,9 +4144,9 @@ mod existing_pattern_tests {
         let ctx = egui::Context::default();
         let host = test_host(true);
         let mut state = PatternEditorState::default();
-        let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let output = spatial_ui_kit::layout_output(ctx.run_ui(egui::RawInput::default(), |ui| {
             egui::CentralPanel::default().show(ui, |ui| state.export_menu(ui, &host));
-        });
+        }));
         let text = visible_text(&output);
         assert!(text.contains("AutoCAD drawing"), "DWG item: {text}");
     }
@@ -4202,7 +4216,7 @@ mod existing_pattern_tests {
         library: &TestCatalog,
     ) -> egui::FullOutput {
         let host = test_host(false);
-        ctx.run_ui(egui::RawInput::default(), |ui| {
+        spatial_ui_kit::layout_output(ctx.run_ui(egui::RawInput::default(), |ui| {
             render_viewport(
                 ui,
                 &HatchEditorRequest {
@@ -4214,7 +4228,7 @@ mod existing_pattern_tests {
                 library,
                 TileUnitPreference::Centimeters,
             );
-        })
+        }))
     }
 
     #[test]
@@ -4228,15 +4242,16 @@ mod existing_pattern_tests {
         let host = test_host(false);
 
         let tab_ctx = egui::Context::default();
-        let tab_output = tab_ctx.run_ui(egui::RawInput::default(), |ui| {
-            render_viewport_with_folder_tabs(
-                ui,
-                &request,
-                &host,
-                &library,
-                TileUnitPreference::Centimeters,
-            );
-        });
+        let tab_output =
+            spatial_ui_kit::layout_output(tab_ctx.run_ui(egui::RawInput::default(), |ui| {
+                render_viewport_with_folder_tabs(
+                    ui,
+                    &request,
+                    &host,
+                    &library,
+                    TileUnitPreference::Centimeters,
+                );
+            }));
         let tab_text = visible_text(&tab_output);
         assert!(tab_text.contains("List"), "{tab_text}");
         assert!(tab_text.contains("Thumbnail"), "{tab_text}");
@@ -4270,7 +4285,7 @@ mod existing_pattern_tests {
 
     fn state(ctx: &egui::Context) -> PatternEditorState {
         ctx.data(|data| {
-            data.get_temp::<(String, PatternEditorState)>(egui::Id::new(SESSION_ID))
+            data.get_temp::<(String, PatternEditorState)>(egui::Id::unique(SESSION_ID))
                 .unwrap()
                 .1
         })
@@ -4328,7 +4343,7 @@ mod existing_pattern_tests {
         *time += 1.0 / 60.0;
         let host = test_host(false);
         let mut asked = Vec::new();
-        let out = ctx.run_ui(
+        let out = spatial_ui_kit::layout_output(ctx.run_ui(
             egui::RawInput {
                 time: Some(*time),
                 events,
@@ -4341,7 +4356,7 @@ mod existing_pattern_tests {
             |ui| {
                 asked = render_viewport(ui, req, &host, library, TileUnitPreference::Centimeters);
             },
-        );
+        ));
         (out, asked)
     }
 
@@ -4595,7 +4610,7 @@ mod existing_pattern_tests {
 
     fn render_request(ctx: &egui::Context, request: HatchEditorRequest, library: &TestCatalog) {
         let host = test_host(false);
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+        ctx.run_ui(egui::RawInput::default(), |ui| {
             render_viewport(
                 ui,
                 &request,
@@ -4603,7 +4618,8 @@ mod existing_pattern_tests {
                 library,
                 TileUnitPreference::Centimeters,
             );
-        });
+        })
+        .drop_without_applying_deltas();
     }
 
     #[test]
@@ -4762,7 +4778,10 @@ mod existing_pattern_tests {
             .unwrap();
         let expected = draft.tile.clone();
         ctx.data_mut(|data| {
-            data.insert_temp(egui::Id::new(SESSION_ID), ("Drawn Tile".to_owned(), draft));
+            data.insert_temp(
+                egui::Id::unique(SESSION_ID),
+                ("Drawn Tile".to_owned(), draft),
+            );
         });
         render(&ctx, Some("Drawn Tile"), &library);
         assert_eq!(state(&ctx).tile, expected);
@@ -4833,11 +4852,16 @@ mod host_wake_tests {
         // Both viewports run a few frames so their first-frame repaint
         // requests are spent, as in an idle app.
         for _ in 0..3 {
-            let _ = ctx.run_ui(input(egui::ViewportId::ROOT), |_| {});
-            let _ = ctx.run_ui(input(editor), |_| {});
+            ctx.run_ui(input(egui::ViewportId::ROOT), |_| {})
+                .drop_without_applying_deltas();
+            ctx.run_ui(input(editor), |_| {})
+                .drop_without_applying_deltas();
         }
-        let _ = ctx.run_ui(input(egui::ViewportId::ROOT), |_| {});
-        let out = ctx.run_ui(input(editor), |_| wake_for_events(&ctx, events));
+        ctx.run_ui(input(egui::ViewportId::ROOT), |_| {})
+            .drop_without_applying_deltas();
+        let out = spatial_ui_kit::layout_output(
+            ctx.run_ui(input(editor), |_| wake_for_events(&ctx, events)),
+        );
         out.viewport_output
             .get(&egui::ViewportId::ROOT)
             .map(|v| v.repaint_delay)

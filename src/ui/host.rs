@@ -445,11 +445,12 @@ mod tests {
         // The default assist toggles draw inside a real frame. No pointer input
         // is fed, so no toggle reports a click.
         let mut clicked = [true; 4];
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+        ctx.run_ui(egui::RawInput::default(), |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
                 clicked = host.drawing_assist_caps(ui, [false; 4], "Polar tip");
             });
-        });
+        })
+        .drop_without_applying_deltas();
         assert_eq!(clicked, [false; 4]);
     }
 

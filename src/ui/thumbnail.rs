@@ -573,10 +573,10 @@ mod tests {
     fn solid_entry_paints_one_rect() {
         let ctx = egui::Context::default();
         let solid = entry(true, Vec::new());
-        let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let output = spatial_ui_kit::layout_output(ctx.run_ui(egui::RawInput::default(), |ui| {
             let rect = Rect::from_min_size(Pos2::ZERO, Vec2::splat(40.0));
             paint_builtin_thumbnail(ui.painter(), rect, &solid, INK);
-        });
+        }));
         let filled: Vec<&RectShape> = output
             .shapes
             .iter()
@@ -594,9 +594,9 @@ mod tests {
         let ctx = egui::Context::default();
         let hatch = entry(false, vec![line(0.0, (0.0, 2.5), (0.0, 5.0), &[])]);
         let rect = Rect::from_min_size(Pos2::ZERO, Vec2::splat(40.0));
-        let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let output = spatial_ui_kit::layout_output(ctx.run_ui(egui::RawInput::default(), |ui| {
             paint_builtin_thumbnail(ui.painter(), rect, &hatch, INK);
-        });
+        }));
         let lines = output
             .shapes
             .iter()
