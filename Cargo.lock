@@ -1114,9 +1114,5 @@ dependencies = [
 ]
 
 [[patch.unused]]
-name = "spatial-hatch-kit"
-version = "0.1.0"
-
-[[patch.unused]]
 name = "acad_bridge"
 version = "0.1.0"
