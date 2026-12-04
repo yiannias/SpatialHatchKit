@@ -1581,10 +1581,18 @@ impl PatternEditorState {
                             self.preview_canvas(ui, host, rect, &response);
                             finish_pane(ui.painter(), rect, surface, pane_stroke);
                             ui.add_space(10.0);
-                            // Box to the right of its label, as in the sketch.
+                            // The control to the right of its label, as in the sketch:
+                            // the shared on/off switch (SDB TASK-768).
                             ui.horizontal(|ui| {
                                 ui.label("Boundary Hints");
-                                ui.checkbox(&mut self.boundary_hints, "");
+                                ui.add_space(6.0);
+                                let mut state = Some(self.boundary_hints);
+                                spatial_ui_kit::off_on_switch::knob_switch(
+                                    ui,
+                                    &mut state,
+                                    "Boundary Hints",
+                                );
+                                self.boundary_hints = state.unwrap_or(self.boundary_hints);
                             });
                             ui.add_space(4.0);
                             ui.allocate_ui_with_layout(
@@ -4877,5 +4885,18 @@ mod host_wake_tests {
     #[test]
     fn no_events_leave_the_host_asleep() {
         assert_ne!(root_delay_after(&[]), Some(Duration::ZERO));
+    }
+}
+
+#[cfg(test)]
+mod boundary_hints_switch {
+    /// SDB TASK-768: Boundary Hints is a setting, so it is the shared round
+    /// switch, never a checkbox.
+    #[test]
+    fn boundary_hints_is_the_shared_switch() {
+        // Built in pieces so the guard does not flag its own needle.
+        let source = include_str!("editor.rs");
+        assert!(!source.contains(&format!("checkbox(&mut self.{}", "boundary_hints")));
+        assert!(source.contains(&format!("off_on_switch::{}(", "knob_switch")));
     }
 }
