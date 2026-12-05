@@ -80,6 +80,7 @@ const RULES: &[Rule] = &[
         needles: &[
             concat!("fn", "paint_toggle"),
             concat!("fn", "toggle_switch"),
+            concat!("fn", "position_switch("),
         ],
         allowed: &[],
     },
