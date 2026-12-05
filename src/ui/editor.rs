@@ -41,6 +41,8 @@ const TILE_BORDER_DASH: (f32, f32) = (12.0, 7.0);
 /// continue on the opposite edge for a seamless repeat).
 const BOUNDARY_DOT_COLOR: egui::Color32 = egui::Color32::from_rgb(0xFF, 0x1E, 0xB6);
 const BOUNDARY_DOT_RADIUS: f32 = 3.0;
+/// Width of the Line Type box under the tiled preview.
+const LINE_TYPE_BOX_WIDTH: f32 = 140.0;
 
 /// Stroke width of the tile's geometry on the editor canvas.
 const LINE_WIDTH: f32 = 1.5;
@@ -1239,11 +1241,48 @@ impl PatternEditorState {
         }
     }
 
+    /// The two settings under the tiled preview, as the kit's form rows (SDB
+    /// TASK-768): each label in the label column, each control at the left edge
+    /// of the value column, so the Boundary Hints switch lines up with the Line
+    /// Type box below it. Draw it in a block [`Self::preview_controls_width`]
+    /// wide (the sketch right-aligns it under the preview). Returns the switch's
+    /// and the Line Type box's rects.
+    fn preview_controls(
+        &mut self,
+        ui: &mut egui::Ui,
+        lines: &[LinePattern],
+    ) -> (egui::Rect, egui::Rect) {
+        use spatial_ui_kit::form;
+        let metrics = form::FormMetrics::for_ui(ui);
+        form::apply_row_gap(ui, &metrics);
+        let switch = form::row_with(ui, &metrics, "Boundary Hints", |ui| {
+            let mut state = Some(self.boundary_hints);
+            let response =
+                spatial_ui_kit::off_on_switch::knob_switch(ui, &mut state, "Boundary Hints");
+            self.boundary_hints = state.unwrap_or(self.boundary_hints);
+            response.rect
+        });
+        let combo = form::row_with(ui, &metrics, "Line Type", |ui| {
+            // Outlined rather than filled, as in the sketch.
+            let outline = egui::Stroke::new(1.0, ui.visuals().weak_text_color());
+            let inactive = &mut ui.visuals_mut().widgets.inactive;
+            inactive.weak_bg_fill = egui::Color32::TRANSPARENT;
+            inactive.bg_stroke = outline;
+            self.line_type_combo(ui, lines)
+        });
+        (switch, combo)
+    }
+
+    /// Width of the [`Self::preview_controls`] block: the form's label column
+    /// plus the Line Type box.
+    fn preview_controls_width(ui: &egui::Ui) -> f32 {
+        spatial_ui_kit::form::FormMetrics::for_ui(ui).label_column + LINE_TYPE_BOX_WIDTH
+    }
+
     /// Line Type dropdown: sets the style of the selected element, or the style
-    /// the next drawn element will get when nothing is selected. Adds the combo
-    /// then its label, for a right-to-left row (the sketch right-aligns it
-    /// under the preview).
-    fn line_type_combo(&mut self, ui: &mut egui::Ui, lines: &[LinePattern]) {
+    /// the next drawn element will get when nothing is selected. Its label is
+    /// the form row's (see [`Self::preview_controls`]). Returns the box's rect.
+    fn line_type_combo(&mut self, ui: &mut egui::Ui, lines: &[LinePattern]) -> egui::Rect {
         {
             let mut chosen = self
                 .selected
@@ -1262,7 +1301,7 @@ impl PatternEditorState {
                 Default::default();
             let sink = picked.clone();
             let out = Dropdown::new("hatch_line_type")
-                .width(140.0)
+                .width(LINE_TYPE_BOX_WIDTH)
                 .selected_text(shown)
                 .lazy_options(move || {
                     let mut picks: Vec<Option<LinePattern>> = Vec::new();
@@ -1308,11 +1347,11 @@ impl PatternEditorState {
             {
                 chosen = pattern;
             }
-            ui.label("Line Type");
             self.creation_style = chosen.clone();
             if let Some(index) = self.selected {
                 self.tile.set_style(index, chosen);
             }
+            out.response.rect
         }
     }
 
@@ -1581,31 +1620,16 @@ impl PatternEditorState {
                             self.preview_canvas(ui, host, rect, &response);
                             finish_pane(ui.painter(), rect, surface, pane_stroke);
                             ui.add_space(10.0);
-                            // The control to the right of its label, as in the sketch:
-                            // the shared on/off switch (SDB TASK-768).
-                            ui.horizontal(|ui| {
-                                ui.label("Boundary Hints");
-                                ui.add_space(6.0);
-                                let mut state = Some(self.boundary_hints);
-                                spatial_ui_kit::off_on_switch::knob_switch(
-                                    ui,
-                                    &mut state,
-                                    "Boundary Hints",
-                                );
-                                self.boundary_hints = state.unwrap_or(self.boundary_hints);
-                            });
-                            ui.add_space(4.0);
+                            // Boundary Hints and Line Type as form rows, the block
+                            // right-aligned under the preview (this pane's layout
+                            // is Align::Max), as in the sketch (SDB TASK-768).
+                            let block_width = Self::preview_controls_width(ui).min(preview_width);
                             ui.allocate_ui_with_layout(
-                                egui::vec2(preview_width, ui.spacing().interact_size.y),
-                                egui::Layout::right_to_left(egui::Align::Center),
+                                egui::vec2(block_width, 0.0),
+                                egui::Layout::top_down(egui::Align::Min),
                                 |ui| {
-                                    // Outlined rather than filled, as in the sketch.
-                                    let outline =
-                                        egui::Stroke::new(1.0, ui.visuals().weak_text_color());
-                                    let inactive = &mut ui.visuals_mut().widgets.inactive;
-                                    inactive.weak_bg_fill = egui::Color32::TRANSPARENT;
-                                    inactive.bg_stroke = outline;
-                                    self.line_type_combo(ui, host.line_patterns())
+                                    ui.set_width(block_width);
+                                    self.preview_controls(ui, host.line_patterns());
                                 },
                             );
                         },
@@ -4898,5 +4922,66 @@ mod boundary_hints_switch {
         let source = include_str!("editor.rs");
         assert!(!source.contains(&format!("checkbox(&mut self.{}", "boundary_hints")));
         assert!(source.contains(&format!("off_on_switch::{}(", "knob_switch")));
+    }
+
+    /// SDB TASK-768 review: the switch sits in the value column with its label
+    /// in the label column, lined up with the Line Type row below it.
+    #[test]
+    fn boundary_hints_switch_is_in_the_value_column_under_its_label() {
+        use super::PatternEditorState;
+        use egui::{Pos2, RawInput, Rect, Vec2};
+        let lines: Vec<crate::model::line_pattern::LinePattern> = Vec::new();
+        let mut state = PatternEditorState::default();
+        let ctx = egui::Context::default();
+        ctx.set_pixels_per_point(1.0);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(600.0, 400.0));
+        let mut rects = None;
+        let mut out = None;
+        for frame in 0..3u32 {
+            out = Some(spatial_ui_kit::layout_output(ctx.run_ui(
+                RawInput {
+                    time: Some(f64::from(frame) / 60.0),
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| rects = Some(state.preview_controls(ui, &lines)),
+            )));
+        }
+        let (switch, combo) = rects.expect("drawn");
+        let out = out.expect("ran");
+        let text_rect = |label: &str| -> Rect {
+            fn walk(shape: &egui::Shape, label: &str, found: &mut Option<Rect>) {
+                match shape {
+                    egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, label, found)),
+                    egui::Shape::Text(t) if t.galley.text() == label && found.is_none() => {
+                        *found = Some(t.galley.rect.translate(t.pos.to_vec2()))
+                    }
+                    _ => {}
+                }
+            }
+            let mut found = None;
+            out.shapes
+                .iter()
+                .for_each(|c| walk(&c.shape, label, &mut found));
+            found.unwrap_or_else(|| panic!("{label} is drawn"))
+        };
+        let hints = text_rect("Boundary Hints");
+        let line_type = text_rect("Line Type");
+        assert!(
+            (switch.left() - combo.left()).abs() < 0.5,
+            "switch starts where the Line Type box starts: {switch:?} vs {combo:?}"
+        );
+        assert!(
+            hints.right() < switch.left(),
+            "the label is left of the switch, in the label column"
+        );
+        assert!(
+            (hints.left() - line_type.left()).abs() < 0.5,
+            "both labels start at the label column's edge"
+        );
+        assert!(
+            switch.top() < combo.top(),
+            "Boundary Hints is the row above"
+        );
     }
 }
