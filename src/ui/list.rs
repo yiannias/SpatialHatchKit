@@ -125,71 +125,6 @@ pub fn set_notice(ctx: &egui::Context, result: Result<String, String>) {
     store(ctx, state);
 }
 
-/// Draws the opt-in folder tabs used by SDB's Pattern Editor. The existing
-/// HatchKit consumer entry point keeps the compact shared List / Thumbnails
-/// switch; only the editor that asks for these tabs gets the larger targets.
-fn draw_folder_tabs(ui: &mut egui::Ui, sk: &SketchFrame, frame: Rect, mode: &mut StyleListMode) {
-    let band = Rect::from_min_max(
-        Pos2::new(frame.left() + sk.len(3.0), frame.top() + sk.len(2.0)),
-        Pos2::new(frame.right() - sk.len(3.0), frame.top() + sk.len(30.0)),
-    );
-    let half = band.width() / 2.0;
-    let radius = sk.radius(6.0).nw;
-    let corners = egui::CornerRadius {
-        nw: radius,
-        ne: radius,
-        sw: 0,
-        se: 0,
-    };
-
-    for (index, (label, this_mode)) in [
-        ("List", StyleListMode::List),
-        ("Thumbnail", StyleListMode::Thumbnails),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let rect = Rect::from_min_max(
-            Pos2::new(band.left() + half * index as f32, band.top()),
-            Pos2::new(band.left() + half * (index + 1) as f32, band.bottom()),
-        );
-        let response = ui.interact(
-            rect,
-            ui.scope_id().with(("hatch_pattern_list_folder_tab", index)),
-            egui::Sense::click(),
-        );
-        if response.clicked() {
-            *mode = this_mode;
-        }
-        let active = *mode == this_mode;
-        let painter = ui.painter();
-        let fill = if active {
-            sm::palette::SELECTED
-        } else {
-            ui.visuals().panel_fill
-        };
-        let text_color = if active || response.hovered() {
-            sm::palette::BRIGHT
-        } else {
-            sm::palette::MUTED
-        };
-        painter.rect_filled(rect, corners, fill);
-        painter.rect_stroke(
-            rect,
-            corners,
-            egui::Stroke::new(1.0, sm::palette::FRAME),
-            egui::StrokeKind::Inside,
-        );
-        painter.text(
-            rect.center(),
-            egui::Align2::CENTER_CENTER,
-            label,
-            sk.font(18.0),
-            text_color,
-        );
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Drawing
 // ---------------------------------------------------------------------------
@@ -260,7 +195,6 @@ pub(super) fn show(
     input: &ListInput<'_>,
     editor: &mut PatternEditorState,
     events: &mut Vec<HatchEvent>,
-    folder_tabs: bool,
 ) {
     let ctx = ui.ctx().clone();
     let mut st = load(&ctx);
@@ -329,9 +263,6 @@ pub(super) fn show(
     sm::framed_region(ui, &sk, frame, Some("Hatch Patterns"));
 
     let mut mode = st.mode;
-    if folder_tabs {
-        draw_folder_tabs(ui, &sk, frame, &mut mode);
-    }
 
     // Rows: the catalog in its own order, then the unsaved draft, if any. A
     // saved pattern keeps its name (fill styles refer to it), so its rows are
@@ -432,16 +363,10 @@ pub(super) fn show(
         });
         close
     };
-    let mut list = StyleList::new(RENAME_KEY, &validate);
-    if folder_tabs {
-        list = list.without_switch();
-    }
-    let list_frame = if folder_tabs {
-        Rect::from_min_max(frame.min + Vec2::new(0.0, sk.len(10.0)), frame.max)
-    } else {
-        frame
-    };
-    let list = list
+    // The one List / Thumbnails switch (SDB TASK-488 step 6): the list's
+    // own `style_list::view_mode_switch`, in every entry point.
+    let list_frame = frame;
+    let list = StyleList::new(RENAME_KEY, &validate)
         .duplicate_if(&allowed)
         .delete_if(&allowed)
         .extra_menu(&mut extra)
@@ -881,55 +806,6 @@ mod tests {
         fn delete_blocker(&self, name: &str) -> Option<String> {
             (name == "Brick").then(|| "Brick is used by 1 fill".to_owned())
         }
-    }
-
-    #[test]
-    fn folder_tabs_switch_between_list_and_thumbnails() {
-        use egui::{Event, PointerButton, RawInput};
-
-        let ctx = egui::Context::default();
-        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 300.0));
-        let frame = Rect::from_min_size(Pos2::ZERO, Vec2::new(200.0, 200.0));
-        let sk = SketchFrame {
-            origin: Pos2::ZERO,
-            scale: 1.0,
-        };
-        let mut mode = StyleListMode::List;
-        let mut frame_no = 0_u32;
-        let mut run = |mode: &mut StyleListMode, events: Vec<Event>| {
-            frame_no += 1;
-            spatial_ui_kit::layout_output(ctx.run_ui(
-                RawInput {
-                    time: Some(f64::from(frame_no) / 60.0),
-                    screen_rect: Some(screen),
-                    events,
-                    ..Default::default()
-                },
-                |ui| draw_folder_tabs(ui, &sk, frame, mode),
-            ))
-        };
-        let click = |mode: &mut StyleListMode,
-                     run: &mut dyn FnMut(&mut StyleListMode, Vec<Event>) -> egui::FullOutput,
-                     at: Pos2| {
-            run(mode, vec![Event::PointerMoved(at)]);
-            for pressed in [true, false] {
-                run(
-                    mode,
-                    vec![Event::PointerButton {
-                        pos: at,
-                        button: PointerButton::Primary,
-                        pressed,
-                        modifiers: egui::Modifiers::NONE,
-                    }],
-                );
-            }
-            run(mode, Vec::new());
-        };
-
-        click(&mut mode, &mut run, Pos2::new(150.0, 16.0));
-        assert_eq!(mode, StyleListMode::Thumbnails);
-        click(&mut mode, &mut run, Pos2::new(50.0, 16.0));
-        assert_eq!(mode, StyleListMode::List);
     }
 
     #[test]

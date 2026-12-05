@@ -2385,12 +2385,13 @@ pub fn render_viewport(
     catalog: &dyn PatternCatalog,
     units: TileUnitPreference,
 ) -> Vec<HatchEvent> {
-    render_viewport_impl(ui, req, host, catalog, units, false)
+    render_viewport_impl(ui, req, host, catalog, units)
 }
 
-/// Renders the editor with larger folder-style List / Thumbnail tabs above
-/// the pattern list. This opt-in entry point lets one consumer match its
-/// editor sketch while [`render_viewport`] keeps its existing compact switch.
+/// Once the editor with folder-style List / Thumbnail tabs; since SDB TASK-488
+/// step 6 (one view switch, Chris 2026-12-05) the same as [`render_viewport`],
+/// whose list carries the kit's one `style_list::view_mode_switch`.
+#[deprecated(note = "one view switch (SDB TASK-488 step 6): use `render_viewport`")]
 pub fn render_viewport_with_folder_tabs(
     ui: &mut egui::Ui,
     req: &HatchEditorRequest,
@@ -2398,7 +2399,7 @@ pub fn render_viewport_with_folder_tabs(
     catalog: &dyn PatternCatalog,
     units: TileUnitPreference,
 ) -> Vec<HatchEvent> {
-    render_viewport_impl(ui, req, host, catalog, units, true)
+    render_viewport_impl(ui, req, host, catalog, units)
 }
 
 fn render_viewport_impl(
@@ -2407,7 +2408,6 @@ fn render_viewport_impl(
     host: &dyn HatchHost,
     catalog: &dyn PatternCatalog,
     units: TileUnitPreference,
-    folder_tabs: bool,
 ) -> Vec<HatchEvent> {
     let ctx = ui.ctx().clone();
     // A copy of X is a different session from editing X in place.
@@ -2587,7 +2587,6 @@ fn render_viewport_impl(
                 },
                 &mut state,
                 &mut list_events,
-                folder_tabs,
             );
             events.extend(list_events);
         });
@@ -4263,56 +4262,43 @@ mod existing_pattern_tests {
         }))
     }
 
+    /// SDB TASK-488 step 6: the pattern list's List / Thumbnails choice is the
+    /// kit's one view switch (a 56 x 24 track, THE BLUE chip on the chosen
+    /// segment), never the folder tabs it once had.
     #[test]
-    fn folder_tab_render_entry_point_is_opt_in() {
+    fn the_pattern_list_has_the_one_view_switch() {
         let library = library_with_tile();
-        let request = HatchEditorRequest {
-            editing: Some("Drawn Tile".into()),
-            copy: false,
-            retargets: false,
-        };
-        let host = test_host(false);
-
-        let tab_ctx = egui::Context::default();
-        let tab_output =
-            spatial_ui_kit::layout_output(tab_ctx.run_ui(egui::RawInput::default(), |ui| {
-                render_viewport_with_folder_tabs(
-                    ui,
-                    &request,
-                    &host,
-                    &library,
-                    TileUnitPreference::Centimeters,
-                );
-            }));
-        let tab_text = visible_text(&tab_output);
-        assert!(tab_text.contains("List"), "{tab_text}");
-        assert!(tab_text.contains("Thumbnail"), "{tab_text}");
-        let heading = text_rect(&tab_output, "Hatch Patterns").expect("list heading");
-        let list_tab = text_rect(&tab_output, "List").expect("List tab");
-        let thumbnail_tab = text_rect(&tab_output, "Thumbnail").expect("Thumbnail tab");
-        let first_row = text_rect(&tab_output, "Drawn Tile").expect("first pattern row");
-        let new_button = text_rect(&tab_output, "New").expect("New button");
-        assert!(
-            heading.bottom() < list_tab.top(),
-            "{heading:?} vs {list_tab:?}"
-        );
-        assert!(
-            list_tab.bottom() < first_row.top(),
-            "{list_tab:?} vs {first_row:?}"
-        );
-        assert!(
-            thumbnail_tab.bottom() < first_row.top(),
-            "{thumbnail_tab:?} vs {first_row:?}"
-        );
-        assert!(
-            first_row.bottom() < new_button.top(),
-            "{first_row:?} vs {new_button:?}"
-        );
-
-        let default_ctx = egui::Context::default();
-        let default_output = render(&default_ctx, Some("Drawn Tile"), &library);
-        let default_text = visible_text(&default_output);
-        assert!(!default_text.contains("Thumbnail"), "{default_text}");
+        let ctx = egui::Context::default();
+        ctx.set_visuals(egui::Visuals::dark());
+        let output = render(&ctx, Some("Drawn Tile"), &library);
+        let dark = spatial_ui_kit::interface_tokens::InterfaceColors::DARK;
+        let mut chips = Vec::new();
+        let mut tracks = Vec::new();
+        fn walk(shape: &egui::Shape, out: &mut Vec<(egui::Rect, egui::Color32)>) {
+            match shape {
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+                egui::Shape::Rect(r) => out.push((r.rect, r.fill)),
+                _ => {}
+            }
+        }
+        let mut rects = Vec::new();
+        for clipped in &output.shapes {
+            walk(&clipped.shape, &mut rects);
+        }
+        for (rect, fill) in &rects {
+            let ratio = rect.width() / rect.height();
+            if *fill == dark.pill_active && (ratio - 26.0 / 20.0).abs() < 0.02 {
+                chips.push(*rect);
+            }
+            if *fill == dark.well && (ratio - 56.0 / 24.0).abs() < 0.02 {
+                tracks.push(*rect);
+            }
+        }
+        assert_eq!(chips.len(), 1, "{rects:?}");
+        assert_eq!(tracks.len(), 1, "{rects:?}");
+        assert!(tracks[0].contains_rect(chips[0]));
+        let text = visible_text(&output);
+        assert!(!text.contains("Thumbnail"), "{text}");
     }
 
     fn state(ctx: &egui::Context) -> PatternEditorState {
@@ -4343,22 +4329,6 @@ mod existing_pattern_tests {
             append(&shape.shape, &mut text);
         }
         text
-    }
-
-    fn text_rect(output: &egui::FullOutput, label: &str) -> Option<egui::Rect> {
-        fn find(shape: &egui::Shape, label: &str) -> Option<egui::Rect> {
-            match shape {
-                egui::Shape::Text(text) if text.galley.text() == label => {
-                    Some(egui::Rect::from_min_size(text.pos, text.galley.size()))
-                }
-                egui::Shape::Vec(shapes) => shapes.iter().find_map(|shape| find(shape, label)),
-                _ => None,
-            }
-        }
-        output
-            .shapes
-            .iter()
-            .find_map(|shape| find(&shape.shape, label))
     }
 
     // ---- The pattern list: one list behaviour with the style managers ----

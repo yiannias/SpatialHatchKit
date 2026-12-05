@@ -96,6 +96,20 @@ const RULES: &[Rule] = &[
         allowed: &[],
     },
     Rule {
+        name: "view switch",
+        use_instead: "`spatial_ui_kit::style_list::view_mode_switch` (or `view_mode_switch_at`)",
+        needles: &[
+            concat!("fn", "two_position_toggle("),
+            concat!("fn", "draw_folder_tabs("),
+            concat!("fn", "view_mode_dropdown("),
+            concat!("fn", "paint_view_mode_glyph("),
+            concat!("\"List\",", "\"Thumbnails\""),
+            concat!("\"Thumbnail", "\","),
+            concat!("\"Thumbnails", "\")"),
+        ],
+        allowed: &[],
+    },
+    Rule {
         name: "footer",
         use_instead: "the shared footer (`spatial_ui_kit::style_list` footer)",
         needles: &[
