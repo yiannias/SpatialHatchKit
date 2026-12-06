@@ -13,7 +13,7 @@ ui = ["dep:egui", "dep:rfd", "dep:spatial-ui-kit"]
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
-spatial-geometry = { git = "https://github.com/yiannias/SpatialGeometry", rev = "917659aa5b97abe73c2f7d040f7858e486e19517" }
+spatial-geometry = { git = "https://github.com/yiannias/SpatialGeometry", rev = "2e837c7e29733be0d50969a609f43e444bae31b7" }
 egui = { version = "0.37", optional = true }
 rfd = { version = "0.17", optional = true }
 spatial-ui-kit = { git = "https://github.com/yiannias/SpatialUiKit", rev = "430112e21178e9622372dcbf8164406eb83ed324", optional = true }
