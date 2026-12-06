@@ -2388,20 +2388,6 @@ pub fn render_viewport(
     render_viewport_impl(ui, req, host, catalog, units)
 }
 
-/// Once the editor with folder-style List / Thumbnail tabs; since SDB TASK-488
-/// step 6 (one view switch, Chris 2026-12-05) the same as [`render_viewport`],
-/// whose list carries the kit's one `style_list::view_mode_switch`.
-#[deprecated(note = "one view switch (SDB TASK-488 step 6): use `render_viewport`")]
-pub fn render_viewport_with_folder_tabs(
-    ui: &mut egui::Ui,
-    req: &HatchEditorRequest,
-    host: &dyn HatchHost,
-    catalog: &dyn PatternCatalog,
-    units: TileUnitPreference,
-) -> Vec<HatchEvent> {
-    render_viewport_impl(ui, req, host, catalog, units)
-}
-
 fn render_viewport_impl(
     ui: &mut egui::Ui,
     req: &HatchEditorRequest,

@@ -31,7 +31,7 @@ Look here before writing hatch or line-pattern code in an app. The Kit Keeper ex
 |---|---|---|
 | `ui::host` | `HatchHost`, `HatchEvent`, `HatchEditorRequest`, `HatchTheme` | The seam an app implements, and the events the kit sends back. |
 | `ui::list` | `reset`, `set_thumbnails`, `set_notice` | The pattern list column: List / Thumbnails, New, Edit, Copy, Delete, Import, Export. |
-| `ui::editor` | `PatternEditorState`, `render_viewport`, `render_viewport_with_folder_tabs` | The Pattern Editor window: tiled preview, tile canvas, mini ribbon, and settings. |
+| `ui::editor` | `PatternEditorState`, `render_viewport` | The Pattern Editor window: tiled preview, tile canvas, mini ribbon, and settings. |
 | `ui::thumbnail` | `paint_builtin_thumbnail` | The kit's own pattern preview, for a host that paints none. |
 
 The UI is drawn with SpatialUiKit parts (`dropdown`, `mini_ribbon`, `off_on_switch`, `form`); geometry comes from SpatialGeometry (`snap`, `angle_snap`, `trim`).
