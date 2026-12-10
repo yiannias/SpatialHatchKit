@@ -16,7 +16,7 @@ serde = { version = "1", features = ["derive"] }
 spatial-geometry = { git = "https://github.com/yiannias/SpatialGeometry", rev = "3d452f02b8fc74ebeecb682fb15a90671a3088fb" }
 egui = { version = "0.37", optional = true }
 rfd = { version = "0.17", optional = true }
-spatial-ui-kit = { git = "https://github.com/yiannias/SpatialUiKit", rev = "e44faf44d6ef8cd650db53c6bcc4bd225dea9f55", optional = true }
+spatial-ui-kit = { git = "https://github.com/yiannias/SpatialUiKit", rev = "3989d1923d87605d91a786a7df717d1c09d5d1bb", optional = true }
 
 [dev-dependencies]
 rmp-serde = "1"
