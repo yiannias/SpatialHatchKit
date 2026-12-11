@@ -2540,7 +2540,7 @@ fn render_viewport_impl(
                     {
                         events.push(event);
                     }
-                    if pill_button_sized(ui, true, "Close", SECONDARY_FILL).clicked() {
+                    if spatial_ui_kit::style_list::close_button(ui).clicked() {
                         if state.is_dirty() {
                             super::list::ask_to_close(&ctx);
                         } else {
