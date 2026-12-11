@@ -1589,104 +1589,108 @@ impl PatternEditorState {
         let outer_height = (ui.available_height() - reserve).max(260.0);
         let caption_height = ui.text_style_height(&egui::TextStyle::Body) + 6.0;
 
-        egui::Frame::new()
-            .stroke(pane_stroke)
-            .corner_radius(PANE_RADIUS)
-            .inner_margin(egui::Margin::same(12))
-            .show(ui, |ui| {
-                let inner_height = outer_height - 24.0;
-                ui.set_min_height(inner_height);
-                let total_width = ui.available_width();
-                let gap = 14.0;
-                let preview_width = ((total_width - gap) * 0.4).floor();
-                let editor_width = total_width - gap - preview_width;
-                ui.horizontal_top(|ui| {
-                    ui.spacing_mut().item_spacing.x = gap;
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(preview_width, inner_height),
-                        egui::Layout::top_down(egui::Align::Max),
-                        |ui| {
-                            ui.set_width(preview_width);
-                            pane_caption(ui, "Tiled Pattern Preview", caption_height);
-                            let controls_height = 76.0;
-                            let size = egui::vec2(
-                                preview_width,
-                                (inner_height - caption_height - controls_height)
-                                    .min(preview_width * 0.88)
-                                    .max(140.0),
+        // No outer frame (Chris 2026-12-11, TASK-763): each pane keeps its own
+        // outline, and the preview caption shares the row of the list's
+        // "Hatch Patterns" header, so the panes start level with the list frame.
+        egui::Frame::new().show(ui, |ui| {
+            let total_width = ui.available_width();
+            let gap = 14.0;
+            let preview_width = ((total_width - gap) * 0.4).floor();
+            let editor_width = total_width - gap - preview_width;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                ui.allocate_ui(egui::vec2(preview_width, caption_height), |ui| {
+                    pane_caption(ui, "Tiled Pattern Preview", caption_height);
+                });
+                ui.add_space(editor_width);
+            });
+            let inner_height = outer_height - caption_height;
+            ui.set_min_height(inner_height);
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                ui.allocate_ui_with_layout(
+                    egui::vec2(preview_width, inner_height),
+                    egui::Layout::top_down(egui::Align::Max),
+                    |ui| {
+                        ui.set_width(preview_width);
+                        let controls_height = 76.0;
+                        let size = egui::vec2(
+                            preview_width,
+                            (inner_height - controls_height)
+                                .min(preview_width * 0.88)
+                                .max(140.0),
+                        );
+                        let (rect, response) = ui.allocate_exact_size(size, egui::Sense::drag());
+                        self.preview_canvas(ui, host, rect, &response);
+                        finish_pane(ui.painter(), rect, surface, pane_stroke);
+                        ui.add_space(10.0);
+                        // Boundary Hints and Line Type as form rows, the block
+                        // right-aligned under the preview (this pane's layout
+                        // is Align::Max), as in the sketch (SDB TASK-768).
+                        let block_width = Self::preview_controls_width(ui).min(preview_width);
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(block_width, 0.0),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| {
+                                ui.set_width(block_width);
+                                self.preview_controls(ui, host.line_patterns());
+                            },
+                        );
+                    },
+                );
+                ui.allocate_ui_with_layout(
+                    egui::vec2(editor_width, inner_height),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.set_width(editor_width);
+                        let size = egui::vec2(editor_width, inner_height.max(180.0));
+                        let (rect, response) = ui.allocate_exact_size(
+                            size,
+                            egui::Sense::click_and_drag().union(egui::Sense::drag()),
+                        );
+                        let ribbon_style = MiniRibbonStyle::default();
+                        let ribbon_top = egui::vec2(2.0, RIBBON_INSET);
+                        self.tile_fit_top_inset = ribbon_top.y
+                            + ribbon_style.button_height
+                            + 2.0 * spatial_ui_kit::ribbon::GAP;
+                        self.tile_canvas(ui, host, rect, &response, units);
+                        if let Some(hint) = self.tool_hint() {
+                            ui.painter().with_clip_rect(rect.shrink(4.0)).text(
+                                rect.left_bottom() + egui::vec2(14.0, -10.0),
+                                egui::Align2::LEFT_BOTTOM,
+                                hint,
+                                egui::FontId::proportional(11.0),
+                                weak,
                             );
-                            let (rect, response) =
-                                ui.allocate_exact_size(size, egui::Sense::drag());
-                            self.preview_canvas(ui, host, rect, &response);
-                            finish_pane(ui.painter(), rect, surface, pane_stroke);
-                            ui.add_space(10.0);
-                            // Boundary Hints and Line Type as form rows, the block
-                            // right-aligned under the preview (this pane's layout
-                            // is Align::Max), as in the sketch (SDB TASK-768).
-                            let block_width = Self::preview_controls_width(ui).min(preview_width);
-                            ui.allocate_ui_with_layout(
-                                egui::vec2(block_width, 0.0),
-                                egui::Layout::top_down(egui::Align::Min),
-                                |ui| {
-                                    ui.set_width(block_width);
-                                    self.preview_controls(ui, host.line_patterns());
-                                },
-                            );
-                        },
-                    );
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(editor_width, inner_height),
-                        egui::Layout::top_down(egui::Align::Min),
-                        |ui| {
-                            ui.set_width(editor_width);
-                            let size = egui::vec2(editor_width, inner_height.max(180.0));
-                            let (rect, response) = ui.allocate_exact_size(
-                                size,
-                                egui::Sense::click_and_drag().union(egui::Sense::drag()),
-                            );
-                            let ribbon_style = MiniRibbonStyle::default();
-                            let ribbon_top = egui::vec2(2.0, RIBBON_INSET);
-                            self.tile_fit_top_inset = ribbon_top.y
-                                + ribbon_style.button_height
-                                + 2.0 * spatial_ui_kit::ribbon::GAP;
-                            self.tile_canvas(ui, host, rect, &response, units);
-                            if let Some(hint) = self.tool_hint() {
-                                ui.painter().with_clip_rect(rect.shrink(4.0)).text(
-                                    rect.left_bottom() + egui::vec2(14.0, -10.0),
-                                    egui::Align2::LEFT_BOTTOM,
-                                    hint,
-                                    egui::FontId::proportional(11.0),
-                                    weak,
-                                );
-                            }
-                            finish_pane(ui.painter(), rect, surface, pane_stroke);
-                            // Drawn after the canvas so it sits on top and takes
-                            // the pointer over its own buttons.
-                            let ribbon = spatial_ui_kit::mini_ribbon::show_floating(
-                                ui,
-                                "hatch_editor_mini_ribbon",
-                                rect.min + ribbon_top,
-                                rect.width() - 2.0 * ribbon_top.x,
-                                &self.ribbon_groups(),
-                                &ribbon_style,
-                                &host.theme().mini_ribbon(),
-                                &|painter, ctx, rect, key, color| {
-                                    host.glyph(painter, ctx, rect, key, color)
-                                },
-                            );
-                            for action in ribbon.actions {
-                                match action {
-                                    RibbonAction::Tool(tool) => self.set_tool(tool),
-                                    RibbonAction::Arc(mode) => {
-                                        self.arc_mode = mode;
-                                        self.pending_points.clear();
-                                    }
+                        }
+                        finish_pane(ui.painter(), rect, surface, pane_stroke);
+                        // Drawn after the canvas so it sits on top and takes
+                        // the pointer over its own buttons.
+                        let ribbon = spatial_ui_kit::mini_ribbon::show_floating(
+                            ui,
+                            "hatch_editor_mini_ribbon",
+                            rect.min + ribbon_top,
+                            rect.width() - 2.0 * ribbon_top.x,
+                            &self.ribbon_groups(),
+                            &ribbon_style,
+                            &host.theme().mini_ribbon(),
+                            &|painter, ctx, rect, key, color| {
+                                host.glyph(painter, ctx, rect, key, color)
+                            },
+                        );
+                        for action in ribbon.actions {
+                            match action {
+                                RibbonAction::Tool(tool) => self.set_tool(tool),
+                                RibbonAction::Arc(mode) => {
+                                    self.arc_mode = mode;
+                                    self.pending_points.clear();
                                 }
                             }
-                        },
-                    );
-                });
+                        }
+                    },
+                );
             });
+        });
         if let Some(error) = &self.error {
             ui.colored_label(ui.visuals().error_fg_color, error);
         }
