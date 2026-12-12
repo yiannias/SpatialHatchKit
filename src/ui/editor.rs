@@ -4277,7 +4277,11 @@ mod existing_pattern_tests {
         }
         for (rect, fill) in &rects {
             let ratio = rect.width() / rect.height();
-            if *fill == dark.pill_active && (ratio - 26.0 / 20.0).abs() < 0.02 {
+            // The chip is the 26 x 20 segment grown by 1, so it sits 1 inside
+            // the frame (One Look, Chris 2026-12-12).
+            let segment = rect.shrink(1.0);
+            let segment = segment.width() / segment.height();
+            if *fill == dark.pill_active && (segment - 26.0 / 20.0).abs() < 0.02 {
                 chips.push(*rect);
             }
             if *fill == dark.well && (ratio - 56.0 / 24.0).abs() < 0.02 {
