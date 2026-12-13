@@ -406,7 +406,9 @@ pub(super) fn show(
             }
             ListEvent::Duplicate(name) => request(&mut st, SwitchTarget::Copy(name), events),
             ListEvent::Delete(name) => begin_delete(&mut st, &name),
-            ListEvent::RenameRefused(..) | ListEvent::ViewModeChanged(_) => {}
+            ListEvent::RenameRefused(..)
+            | ListEvent::ViewModeChanged(_)
+            | ListEvent::SetCurrent(_) => {}
         }
     }
 
