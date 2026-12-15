@@ -809,6 +809,7 @@ dependencies = [
 [[package]]
 name = "spatial-geometry"
 version = "0.1.0"
+source = "git+https://github.com/yiannias/SpatialGeometry?rev=5a035b296b94d77f388697bb856698839c2c6702#5a035b296b94d77f388697bb856698839c2c6702"
 dependencies = [
  "glam",
 ]
@@ -828,6 +829,7 @@ dependencies = [
 [[package]]
 name = "spatial-ui-kit"
 version = "0.1.0"
+source = "git+https://github.com/yiannias/SpatialUiKit?rev=04722108942a38b6b50589a980a8f3278b11172c#04722108942a38b6b50589a980a8f3278b11172c"
 dependencies = [
  "egui",
  "egui_dock",
@@ -1112,7 +1114,3 @@ dependencies = [
  "quote",
  "syn 2.0.119",
 ]
-
-[[patch.unused]]
-name = "acad_bridge"
-version = "0.1.0"
