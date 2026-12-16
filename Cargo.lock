@@ -829,7 +829,7 @@ dependencies = [
 [[package]]
 name = "spatial-ui-kit"
 version = "0.1.0"
-source = "git+https://github.com/yiannias/SpatialUiKit?rev=04722108942a38b6b50589a980a8f3278b11172c#04722108942a38b6b50589a980a8f3278b11172c"
+source = "git+https://github.com/yiannias/SpatialUiKit?rev=ddbd35e7697edf35db0b98fd6fa37cee47ba4c54#ddbd35e7697edf35db0b98fd6fa37cee47ba4c54"
 dependencies = [
  "egui",
  "egui_dock",
