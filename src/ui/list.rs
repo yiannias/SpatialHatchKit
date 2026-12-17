@@ -32,19 +32,15 @@ use crate::session::{GuardStep, ImportSession, SwitchChoice, SwitchGuard, Switch
 pub(super) use crate::session::{copy_draft_name, new_draft_name};
 use crate::ui::thumbnail::paint_builtin_thumbnail;
 use crate::ui::{DwgImportOutcome, HatchEditorRequest, HatchEvent, HatchHost};
-use egui::{Pos2, Rect, Vec2};
-use spatial_ui_kit::sketch::{self as sm, ButtonKind, SketchFrame, StyleListMode};
+use spatial_ui_kit::manager_window::{ListButton, ListColumn, ManagerBody, equal_buttons};
+use spatial_ui_kit::sketch::StyleListMode;
 use spatial_ui_kit::style_list::{self as kit, ListEvent, ListRow, StyleList};
 
-/// Sketch units to screen points for this column. The design sketch is drawn
-/// at 1618 points wide; this column is a quarter of that.
-///
-/// The list's `SketchFrame` scales every measure by this, so the list's own
-/// widths and corners come out right. A host that paints a thumbnail with a
-/// matching corner radius reads this constant too.
+/// The scale the old sketch-drawn list used, kept for hosts that paint their
+/// own thumbnails with the list's corner radius (SDB's `thumbnail_corner`).
+/// The manager window's list draws at the live text scale instead.
 pub const LIST_SCALE: f32 = 0.72;
 
-const SCALE: f32 = LIST_SCALE;
 const STATE_KEY: &str = "hatch_kit_pattern_list_state";
 /// Key of the list's in-place rename in the kit list widget.
 pub(super) const RENAME_KEY: &str = "hatch_pattern_list";
@@ -136,9 +132,6 @@ pub(super) struct ListInput<'a> {
     pub selected: Option<&'a str>,
     /// An unsaved New/Copy draft, shown as a last row and highlighted.
     pub draft: Option<&'a str>,
-    /// Gap kept under the column, matching the editor's status-line room, so
-    /// the buttons end level with the bottom of the frame around the panes.
-    pub bottom_inset: f32,
 }
 
 /// The event for opening the editor on a switch target. The list always opens
@@ -155,6 +148,26 @@ fn open_event(target: SwitchTarget) -> HatchEvent {
         copy,
         retargets: false,
     })
+}
+
+/// Starts a switch to `target` for a list action: a New/Copy draft is
+/// remembered so its row starts renaming once it opens, and the switch guard
+/// decides whether it opens now (clean) or after a prompt (dirty).
+fn request(
+    st: &mut ListState,
+    target: SwitchTarget,
+    dirty: bool,
+    session: u64,
+    now: f64,
+    events: &mut Vec<HatchEvent>,
+) {
+    st.notice = None;
+    if matches!(target, SwitchTarget::New | SwitchTarget::Copy(_)) {
+        st.rename_after_open = Some((session, now));
+    }
+    if let Some(go) = st.guard.request(target, dirty) {
+        events.push(open_event(go));
+    }
 }
 
 /// What the Delete button does for one pattern, decided before anything is
@@ -186,16 +199,18 @@ fn import_event(session: ImportSession) -> HatchEvent {
     }
 }
 
-/// Draws the column into `ui` (its whole available rectangle) and pushes any
-/// resulting events.
+/// Draws the pattern column into the manager window's list and pushes any
+/// resulting events. Returns the list's notice (a refused rename, a blocked
+/// delete, an import) for the footer, while it is showing.
 pub(super) fn show(
     ui: &mut egui::Ui,
+    body: &mut ManagerBody,
     host: &dyn HatchHost,
     catalog: &dyn PatternCatalog,
     input: &ListInput<'_>,
     editor: &mut PatternEditorState,
     events: &mut Vec<HatchEvent>,
-) {
+) -> Option<Result<String, String>> {
     let ctx = ui.ctx().clone();
     let mut st = load(&ctx);
 
@@ -205,62 +220,6 @@ pub(super) fn show(
             events.push(open_event(target));
         }
     }
-
-    let full = ui.available_rect_before_wrap();
-    ui.allocate_rect(full, egui::Sense::hover());
-    let area = Rect::from_min_max(
-        full.min,
-        Pos2::new(
-            full.right(),
-            (full.bottom() - input.bottom_inset).max(full.top() + 200.0),
-        ),
-    );
-    let sk = SketchFrame {
-        origin: area.min,
-        scale: SCALE,
-    };
-    let button_h = 39.0 * SCALE;
-    let gap = 8.0;
-
-    // Bottom-up: Import/Export row, New/Edit/Copy/Delete row, notice, list.
-    let row2 = Rect::from_min_size(
-        Pos2::new(area.left(), area.bottom() - button_h),
-        Vec2::new(area.width(), button_h),
-    );
-    let row1 = row2.translate(Vec2::new(0.0, -(button_h + gap)));
-    let notice_galley = st.notice.as_ref().map(|result| {
-        let color = match result {
-            Ok(_) => sm::palette::MUTED,
-            Err(_) => ui.visuals().error_fg_color,
-        };
-        let text = match result {
-            Ok(text) | Err(text) => text.as_str(),
-        };
-        ui.painter().layout(
-            text.to_owned(),
-            egui::FontId::proportional(12.0),
-            color,
-            area.width() - 8.0,
-        )
-    });
-    let notice_h = notice_galley
-        .as_ref()
-        .map_or(0.0, |galley| galley.size().y + gap);
-    let notice_top = row1.top() - gap - notice_h;
-    let frame = Rect::from_min_max(
-        Pos2::new(area.left(), area.top() + 22.0),
-        Pos2::new(area.right(), notice_top.max(area.top() + 120.0)),
-    );
-    if let Some(galley) = notice_galley {
-        let color = galley.job.sections.first().map(|s| s.format.color);
-        ui.painter().galley(
-            Pos2::new(area.left() + 4.0, notice_top + 2.0),
-            galley,
-            color.unwrap_or(sm::palette::MUTED),
-        );
-    }
-
-    sm::framed_region(ui, &sk, frame, Some("Hatch Patterns"));
 
     let mut mode = st.mode;
 
@@ -311,16 +270,6 @@ pub(super) fn show(
     let dirty = editor.is_dirty();
     let session = editor.session_id();
     let now = ctx.input(|i| i.time);
-    // New and Copy open a draft; its row starts renaming once it exists.
-    let request = |st: &mut ListState, target: SwitchTarget, events: &mut Vec<HatchEvent>| {
-        st.notice = None;
-        if matches!(target, SwitchTarget::New | SwitchTarget::Copy(_)) {
-            st.rename_after_open = Some((session, now));
-        }
-        if let Some(go) = st.guard.request(target, dirty) {
-            events.push(open_event(go));
-        }
-    };
     if let Some((from, at)) = st.rename_after_open {
         if now - at > RENAME_AFTER_OPEN_SECS {
             st.rename_after_open = None;
@@ -348,12 +297,24 @@ pub(super) fn show(
         }
         Ok(())
     };
+    // What a button or the row menu asked for. The list's closures all run
+    // inside one call, where the editor is already borrowed by the row menu,
+    // so they record the choice and it is acted on after the list is drawn.
+    #[derive(Clone, Copy)]
+    enum Ask {
+        New,
+        Edit,
+        Copy,
+        Delete,
+        Import,
+    }
+    let ask = std::cell::Cell::new(None::<Ask>);
+    let export_at = std::cell::RefCell::new(None::<egui::Response>);
     let mut extra = |ui: &mut egui::Ui, row_name: &str| -> bool {
-        let mut close = false;
         ui.separator();
         if ui.add(egui::Button::new("New").frame(false)).clicked() {
-            request(&mut st, SwitchTarget::New, events);
-            close = true;
+            ask.set(Some(Ask::New));
+            return true;
         }
         let is_open_row = selected_name.as_deref() == Some(row_name);
         ui.add_enabled_ui(is_open_row, |ui| {
@@ -361,17 +322,56 @@ pub(super) fn show(
                 .response
                 .on_disabled_hover_text("Open this pattern first to export it");
         });
-        close
+        false
     };
-    // The one List / Thumbnails switch (SDB TASK-488 step 6): the list's
-    // own `style_list::view_mode_switch`, in every entry point.
-    let list_frame = frame;
-    let list = StyleList::new(RENAME_KEY, &validate)
-        .duplicate_if(&allowed)
-        .delete_if(&allowed)
-        .extra_menu(&mut extra)
-        .show(ui, &sk, list_frame, rows, selected_index, &mut mode);
-    st.mode = mode;
+    let has_selection = selected_name
+        .as_deref()
+        .is_some_and(|n| catalog.find(n).is_some())
+        && input.draft.is_none();
+    let list = body.style_list(
+        ui,
+        ListColumn {
+            heading: "Hatch Patterns",
+            search: None,
+            // The one List / Thumbnails switch (SDB TASK-488 step 6).
+            view: Some(&mut mode),
+            // New / Edit / Copy / Delete, then Import / Export.
+            button_rows: 2,
+        },
+        StyleList::new(RENAME_KEY, &validate)
+            .duplicate_if(&allowed)
+            .delete_if(&allowed)
+            .extra_menu(&mut extra),
+        rows,
+        selected_index,
+        |ui| {
+            ui.vertical(|ui| {
+                let buttons = [
+                    ListButton::new("New"),
+                    ListButton::new("Edit").enabled(has_selection),
+                    ListButton::new(kit::COPY_BUTTON_LABEL).enabled(has_selection),
+                    ListButton::new("Delete").enabled(has_selection),
+                ];
+                if let Some(index) = equal_buttons(ui, &buttons) {
+                    ask.set(Some([Ask::New, Ask::Edit, Ask::Copy, Ask::Delete][index]));
+                }
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let width = (ui.available_width() - 8.0) / 2.0;
+                    if spatial_ui_kit::row_button::row_button_wide(ui, "Import from…", width)
+                        .clicked()
+                    {
+                        ask.set(Some(Ask::Import));
+                    }
+                    let export =
+                        spatial_ui_kit::row_button::row_button_wide(ui, "Export to…", width);
+                    if export.clicked() {
+                        export_at.replace(Some(export));
+                    }
+                });
+            });
+        },
+    );
     // Lets the host drop what it cached for patterns that are gone.
     host.end_frame(&names);
 
@@ -390,6 +390,9 @@ pub(super) fn show(
                     request(
                         &mut st,
                         SwitchTarget::Existing(names[index].to_owned()),
+                        dirty,
+                        session,
+                        now,
                         events,
                     );
                 }
@@ -404,73 +407,62 @@ pub(super) fn show(
                     "A saved pattern keeps its name. Copy it to make one under a new name.".into(),
                 ));
             }
-            ListEvent::Duplicate(name) => request(&mut st, SwitchTarget::Copy(name), events),
+            ListEvent::Duplicate(name) => {
+                request(&mut st, SwitchTarget::Copy(name), dirty, session, now, events)
+            }
             ListEvent::Delete(name) => begin_delete(&mut st, &name),
             ListEvent::RenameRefused(..)
             | ListEvent::ViewModeChanged(_)
             | ListEvent::SetCurrent(_) => {}
         }
     }
+    st.mode = mode;
 
-    // New / Edit / Copy / Delete.
-    let has_selection = selected_name
-        .as_deref()
-        .is_some_and(|n| catalog.find(n).is_some())
-        && input.draft.is_none();
-    let button_gap = 10.0;
-    match sm::button_row(
-        ui,
-        &sk,
-        row1,
-        button_gap,
-        &["New", "Edit", kit::COPY_BUTTON_LABEL, "Delete"],
-        &[],
-        &[true, has_selection, has_selection, has_selection],
-    ) {
-        Some(0) => request(&mut st, SwitchTarget::New, events),
-        Some(1) => {
+    match ask.get() {
+        Some(Ask::New) => request(&mut st, SwitchTarget::New, dirty, session, now, events),
+        Some(Ask::Edit) => {
             if let Some(name) = &selected_name {
-                request(&mut st, SwitchTarget::Existing(name.clone()), events);
+                request(
+                    &mut st,
+                    SwitchTarget::Existing(name.clone()),
+                    dirty,
+                    session,
+                    now,
+                    events,
+                );
             }
         }
-        Some(2) => {
+        Some(Ask::Copy) => {
             if let Some(name) = &selected_name {
-                request(&mut st, SwitchTarget::Copy(name.clone()), events);
+                request(
+                    &mut st,
+                    SwitchTarget::Copy(name.clone()),
+                    dirty,
+                    session,
+                    now,
+                    events,
+                );
             }
         }
-        Some(3) => {
+        Some(Ask::Delete) => {
             if let Some(name) = &selected_name {
                 begin_delete(&mut st, name);
             }
         }
-        _ => {}
+        Some(Ask::Import) => {
+            st.notice = None;
+            import_from_file(&mut st, host, catalog);
+        }
+        None => {}
     }
-
-    // Import from... / Export to...
-    let half = (row2.width() - sk.len(button_gap)) / 2.0;
-    let import_rect = Rect::from_min_size(row2.min, Vec2::new(half, row2.height()));
-    let export_rect = Rect::from_min_size(
-        Pos2::new(row2.left() + half + sk.len(button_gap), row2.top()),
-        Vec2::new(half, row2.height()),
-    );
-    if sm::sketch_button(
-        ui,
-        &sk,
-        import_rect,
-        "Import from…",
-        ButtonKind::Normal,
-        true,
-    )
-    .clicked()
-    {
-        st.notice = None;
-        import_from_file(&mut st, host, catalog);
+    if let Some(export) = export_at.borrow_mut().take() {
+        egui::Popup::menu(&export).show(|ui| editor.export_menu(ui, host));
     }
-    let export = sm::sketch_button(ui, &sk, export_rect, "Export to…", ButtonKind::Normal, true);
-    egui::Popup::menu(&export).show(|ui| editor.export_menu(ui, host));
 
     prompts(&ctx, &mut st, editor, events);
+    let notice = st.notice.clone();
     store(&ctx, st);
+    notice
 }
 
 /// Picks a `.pat`, `.dwg` or `.svg` file and starts an import session for

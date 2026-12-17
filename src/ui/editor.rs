@@ -29,7 +29,11 @@ static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 // crosses the tile edge.
 /// Corner radius of the editor's framed panes.
 const PANE_RADIUS: u8 = 12;
-const PANE_STROKE_WIDTH: f32 = 1.5;
+/// The preview column inside the side: the tiled preview and its settings.
+/// The rest is the tile canvas (the mock's 230 at 1100 wide).
+const PREVIEW_COLUMN_WIDTH: f32 = 230.0;
+/// The least room the tile canvas keeps when the window is narrow.
+const MIN_CANVAS_WIDTH: f32 = 220.0;
 /// Gap between the editor pane's top edge and the floating mini-ribbon row.
 const RIBBON_INSET: f32 = 8.0;
 /// The repeating tile's boundary. A fixed hue rather than a theme color: it
@@ -41,8 +45,6 @@ const TILE_BORDER_DASH: (f32, f32) = (12.0, 7.0);
 /// continue on the opposite edge for a seamless repeat).
 const BOUNDARY_DOT_COLOR: egui::Color32 = egui::Color32::from_rgb(0xFF, 0x1E, 0xB6);
 const BOUNDARY_DOT_RADIUS: f32 = 3.0;
-/// Width of the Line Type box under the tiled preview.
-const LINE_TYPE_BOX_WIDTH: f32 = 140.0;
 
 /// Stroke width of the tile's geometry on the editor canvas.
 const LINE_WIDTH: f32 = 1.5;
@@ -588,6 +590,70 @@ impl PatternEditorState {
         self.continuation_ready_at.clear();
         self.selected = None;
         self.error = None;
+    }
+
+    /// Why this session is not editing the named pattern in place (a copy of a
+    /// tile-less or solid one, or one that is gone), with the buttons that
+    /// start over. Shown inside the side until the first successful Apply.
+    fn copy_notice_block(
+        &mut self,
+        ui: &mut egui::Ui,
+        catalog: &dyn PatternCatalog,
+        retargets: bool,
+    ) {
+        if self.document_name.is_some() {
+            return;
+        }
+        let Some(notice) = self.copy_notice.clone() else {
+            return;
+        };
+        let new_name = catalog.unique_name("New Pattern");
+        match &notice {
+            CopyNotice::Copied { original, notes } => {
+                if let Some(text) = solid_dash_text(notes) {
+                    ui.label(text);
+                }
+                // The second sentence is the one that was wrong. Apply now
+                // retargets the layer this editor was opened from, so there is
+                // nothing left to do by hand; and when there is no such layer
+                // -- opened from a menu -- the old instruction is still true,
+                // so it is kept for that case rather than dropped.
+                ui.label(if retargets {
+                    format!(
+                        "'{original}' is a built-in pattern without a drawn tile, so you are editing a copy. The original is not changed. Apply saves the copy as a new pattern and points this layer at it."
+                    )
+                } else {
+                    format!(
+                        "'{original}' is a built-in pattern without a drawn tile, so you are editing a copy. The original is not changed. Apply saves the copy as a new pattern; then choose it in the layer's Pattern list."
+                    )
+                });
+            }
+            CopyNotice::Blank { original, reason } => {
+                ui.label(format!(
+                    "'{original}' cannot be turned into a drawn tile because {reason}. The original is not changed; draw a new pattern below."
+                ));
+                if ui.button("New pattern").clicked() {
+                    self.reset_to_blank(new_name);
+                }
+            }
+            CopyNotice::Solid { original } => {
+                ui.label(format!(
+                    "'{original}' is a solid fill. Solid has no tile to edit, because it has no lines. The original is not changed. Draw a new pattern below, or start an editable copy to hatch out."
+                ));
+                ui.horizontal(|ui| {
+                    if ui.button("New pattern").clicked() {
+                        self.reset_to_blank(new_name);
+                    }
+                    if ui.button("Edit a copy").clicked() {
+                        // Already a fresh, unmutated copy name; just give it a
+                        // tile to draw into.
+                        let name = self.name.clone();
+                        self.reset_to_blank(name);
+                    }
+                });
+            }
+        }
+        ui.add_space(6.0);
     }
 
     /// Whether the draft differs from what was last applied (or loaded). The
@@ -1252,31 +1318,15 @@ impl PatternEditorState {
         ui: &mut egui::Ui,
         lines: &[LinePattern],
     ) -> (egui::Rect, egui::Rect) {
-        use spatial_ui_kit::form;
-        let metrics = form::FormMetrics::for_ui(ui);
-        form::apply_row_gap(ui, &metrics);
-        let switch = form::row_with(ui, &metrics, "Boundary Hints", |ui| {
-            let mut state = Some(self.boundary_hints);
-            let response =
-                spatial_ui_kit::off_on_switch::knob_switch(ui, &mut state, "Boundary Hints");
-            self.boundary_hints = state.unwrap_or(self.boundary_hints);
-            response.rect
-        });
-        let combo = form::row_with(ui, &metrics, "Line Type", |ui| {
-            // Outlined rather than filled, as in the sketch.
-            let outline = egui::Stroke::new(1.0, ui.visuals().weak_text_color());
-            let inactive = &mut ui.visuals_mut().widgets.inactive;
-            inactive.weak_bg_fill = egui::Color32::TRANSPARENT;
-            inactive.bg_stroke = outline;
-            self.line_type_combo(ui, lines)
-        });
-        (switch, combo)
-    }
-
-    /// Width of the [`Self::preview_controls`] block: the form's label column
-    /// plus the Line Type box.
-    fn preview_controls_width(ui: &egui::Ui) -> f32 {
-        spatial_ui_kit::form::FormMetrics::for_ui(ui).label_column + LINE_TYPE_BOX_WIDTH
+        use spatial_ui_kit::setting_rows::{SettingColumns, SettingRow};
+        let columns = SettingColumns::for_ui(ui);
+        let switch = SettingRow::new("Boundary Hints").switch(ui, &columns, self.boundary_hints);
+        if let Some(on) = switch.inner.0 {
+            self.boundary_hints = on;
+        }
+        let combo =
+            SettingRow::new("Line Type").show(ui, &columns, |ui| self.line_type_combo(ui, lines));
+        (switch.control, combo.control)
     }
 
     /// Line Type dropdown: sets the style of the selected element, or the style
@@ -1301,7 +1351,7 @@ impl PatternEditorState {
                 Default::default();
             let sink = picked.clone();
             let out = Dropdown::new("hatch_line_type")
-                .width(LINE_TYPE_BOX_WIDTH)
+                .width(ui.available_width().max(60.0))
                 .selected_text(shown)
                 .lazy_options(move || {
                     let mut picks: Vec<Option<LinePattern>> = Vec::new();
@@ -1533,30 +1583,16 @@ impl PatternEditorState {
         }
     }
 
-    /// Height kept free under the panes for status lines and the lossy-export
-    /// prompt. The pattern list column keeps the same gap, so its bottom edge
-    /// lines up with the bottom of the rounded frame around the panes.
-    pub(super) fn bottom_reserve(&self) -> f32 {
-        let status_lines = [
-            self.error.is_some(),
-            self.note.is_some(),
-            !self.resize_invalid_lines.is_empty(),
-            self.export_in_progress,
-            self.export_message.is_some(),
-        ]
-        .into_iter()
-        .filter(|shown| *shown)
-        .count() as f32;
-        10.0 + status_lines * 22.0 + if self.pending_pat_export { 96.0 } else { 0.0 }
-    }
-
-    /// Draws the header, the tiled preview (left) and the tile editor (right).
-    pub fn show(&mut self, ui: &mut egui::Ui, host: &dyn HatchHost, units: TileUnitPreference) {
+    /// Draws the editor's side: the tiled preview and its two settings at the
+    /// left, the tile canvas at the right. Returns the preview's and the
+    /// canvas's rects.
+    pub fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        host: &dyn HatchHost,
+        units: TileUnitPreference,
+    ) -> (egui::Rect, egui::Rect) {
         let weak = ui.visuals().weak_text_color();
-        let pane_stroke = egui::Stroke::new(
-            PANE_STROKE_WIDTH,
-            ui.visuals().widgets.noninteractive.bg_stroke.color,
-        );
         let surface = host.theme().surface;
         // The pattern name lives in the list (right-click or F2 to rename).
         let name_focused = false;
@@ -1581,116 +1617,104 @@ impl PatternEditorState {
                 self.delete_selected();
             }
         }
-        ui.add_space(4.0);
-
-        // Room under the panes for the status lines; the footer buttons live
-        // in their own bottom panel (`render_viewport`), outside this column.
-        let reserve = self.bottom_reserve();
-        let outer_height = (ui.available_height() - reserve).max(260.0);
-        let caption_height = ui.text_style_height(&egui::TextStyle::Body) + 6.0;
-
-        // No outer frame (Chris 2026-12-11, TASK-763): each pane keeps its own
-        // outline, and the preview caption shares the row of the list's
-        // "Hatch Patterns" header, so the panes start level with the list frame.
-        egui::Frame::new().show(ui, |ui| {
-            let total_width = ui.available_width();
-            let gap = 14.0;
-            let preview_width = ((total_width - gap) * 0.4).floor();
-            let editor_width = total_width - gap - preview_width;
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = gap;
-                ui.allocate_ui(egui::vec2(preview_width, caption_height), |ui| {
-                    pane_caption(ui, "Tiled Pattern Preview", caption_height);
-                });
-                ui.add_space(editor_width);
-            });
-            let inner_height = outer_height - caption_height;
-            ui.set_min_height(inner_height);
-            ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = gap;
-                ui.allocate_ui_with_layout(
-                    egui::vec2(preview_width, inner_height),
-                    egui::Layout::top_down(egui::Align::Max),
-                    |ui| {
-                        ui.set_width(preview_width);
-                        let controls_height = 76.0;
-                        let size = egui::vec2(
-                            preview_width,
-                            (inner_height - controls_height)
-                                .min(preview_width * 0.88)
-                                .max(140.0),
+        let scale = spatial_ui_kit::theme::current_text_scale(ui);
+        let total_width = ui.available_width();
+        let height = ui.available_height();
+        let gap = 14.0 * scale;
+        // The preview column keeps the mock's 230; the canvas takes the rest,
+        // and never gives up more than its least width.
+        let preview_width = (PREVIEW_COLUMN_WIDTH * scale)
+            .min((total_width - gap - MIN_CANVAS_WIDTH * scale).max(120.0 * scale))
+            .max((120.0 * scale).min(total_width));
+        let editor_width = (total_width - gap - preview_width).max(0.0);
+        let mut preview_rect = egui::Rect::ZERO;
+        let mut canvas_rect = egui::Rect::ZERO;
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            ui.allocate_ui_with_layout(
+                egui::vec2(preview_width, height),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_width(preview_width);
+                    ui.add_space(2.0 * scale);
+                    ui.horizontal(|ui| {
+                        ui.add_space(6.0 * scale);
+                        ui.label(
+                            egui::RichText::new("Tiled Pattern Preview")
+                                .size(13.7 * scale)
+                                .color(weak),
                         );
-                        let (rect, response) = ui.allocate_exact_size(size, egui::Sense::drag());
-                        self.preview_canvas(ui, host, rect, &response);
-                        finish_pane(ui.painter(), rect, surface, pane_stroke);
-                        ui.add_space(10.0);
-                        // Boundary Hints and Line Type as form rows, the block
-                        // right-aligned under the preview (this pane's layout
-                        // is Align::Max), as in the sketch (SDB TASK-768).
-                        let block_width = Self::preview_controls_width(ui).min(preview_width);
-                        ui.allocate_ui_with_layout(
-                            egui::vec2(block_width, 0.0),
-                            egui::Layout::top_down(egui::Align::Min),
-                            |ui| {
-                                ui.set_width(block_width);
-                                self.preview_controls(ui, host.line_patterns());
-                            },
+                    });
+                    ui.add_space(4.0 * scale);
+                    let size = egui::vec2(preview_width, (preview_width * 0.88).max(80.0));
+                    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::drag());
+                    preview_rect = rect;
+                    self.preview_canvas(ui, host, rect, &response);
+                    finish_pane(ui.painter(), rect, surface);
+                    ui.add_space(10.0 * scale);
+                    self.preview_controls(ui, host.line_patterns());
+                    self.status_lines(ui, host);
+                },
+            );
+            ui.allocate_ui_with_layout(
+                egui::vec2(editor_width, height),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_width(editor_width);
+                    let size = egui::vec2(editor_width, height.max(180.0));
+                    let (rect, response) = ui.allocate_exact_size(
+                        size,
+                        egui::Sense::click_and_drag().union(egui::Sense::drag()),
+                    );
+                    canvas_rect = rect;
+                    let ribbon_style = MiniRibbonStyle::default();
+                    let ribbon_top = egui::vec2(2.0, RIBBON_INSET);
+                    self.tile_fit_top_inset = ribbon_top.y
+                        + ribbon_style.button_height
+                        + 2.0 * spatial_ui_kit::ribbon::GAP;
+                    self.tile_canvas(ui, host, rect, &response, units);
+                    if let Some(hint) = self.tool_hint() {
+                        ui.painter().with_clip_rect(rect.shrink(4.0)).text(
+                            rect.left_bottom() + egui::vec2(14.0, -10.0),
+                            egui::Align2::LEFT_BOTTOM,
+                            hint,
+                            egui::FontId::proportional(11.0),
+                            weak,
                         );
-                    },
-                );
-                ui.allocate_ui_with_layout(
-                    egui::vec2(editor_width, inner_height),
-                    egui::Layout::top_down(egui::Align::Min),
-                    |ui| {
-                        ui.set_width(editor_width);
-                        let size = egui::vec2(editor_width, inner_height.max(180.0));
-                        let (rect, response) = ui.allocate_exact_size(
-                            size,
-                            egui::Sense::click_and_drag().union(egui::Sense::drag()),
-                        );
-                        let ribbon_style = MiniRibbonStyle::default();
-                        let ribbon_top = egui::vec2(2.0, RIBBON_INSET);
-                        self.tile_fit_top_inset = ribbon_top.y
-                            + ribbon_style.button_height
-                            + 2.0 * spatial_ui_kit::ribbon::GAP;
-                        self.tile_canvas(ui, host, rect, &response, units);
-                        if let Some(hint) = self.tool_hint() {
-                            ui.painter().with_clip_rect(rect.shrink(4.0)).text(
-                                rect.left_bottom() + egui::vec2(14.0, -10.0),
-                                egui::Align2::LEFT_BOTTOM,
-                                hint,
-                                egui::FontId::proportional(11.0),
-                                weak,
-                            );
-                        }
-                        finish_pane(ui.painter(), rect, surface, pane_stroke);
-                        // Drawn after the canvas so it sits on top and takes
-                        // the pointer over its own buttons.
-                        let ribbon = spatial_ui_kit::mini_ribbon::show_floating(
-                            ui,
-                            "hatch_editor_mini_ribbon",
-                            rect.min + ribbon_top,
-                            rect.width() - 2.0 * ribbon_top.x,
-                            &self.ribbon_groups(),
-                            &ribbon_style,
-                            &host.theme().mini_ribbon(),
-                            &|painter, ctx, rect, key, color| {
-                                host.glyph(painter, ctx, rect, key, color)
-                            },
-                        );
-                        for action in ribbon.actions {
-                            match action {
-                                RibbonAction::Tool(tool) => self.set_tool(tool),
-                                RibbonAction::Arc(mode) => {
-                                    self.arc_mode = mode;
-                                    self.pending_points.clear();
-                                }
+                    }
+                    finish_pane(ui.painter(), rect, surface);
+                    // Drawn after the canvas so it sits on top and takes
+                    // the pointer over its own buttons.
+                    let ribbon = spatial_ui_kit::mini_ribbon::show_floating(
+                        ui,
+                        "hatch_editor_mini_ribbon",
+                        rect.min + ribbon_top,
+                        rect.width() - 2.0 * ribbon_top.x,
+                        &self.ribbon_groups(),
+                        &ribbon_style,
+                        &host.theme().mini_ribbon(),
+                        &|painter, ctx, rect, key, color| {
+                            host.glyph(painter, ctx, rect, key, color)
+                        },
+                    );
+                    for action in ribbon.actions {
+                        match action {
+                            RibbonAction::Tool(tool) => self.set_tool(tool),
+                            RibbonAction::Arc(mode) => {
+                                self.arc_mode = mode;
+                                self.pending_points.clear();
                             }
                         }
-                    },
-                );
-            });
+                    }
+                },
+            );
         });
+        (preview_rect, canvas_rect)
+    }
+
+    /// The editor's own status lines under the preview settings: an error, an
+    /// Apply note, untileable lines, and the lossy-export prompt.
+    fn status_lines(&mut self, ui: &mut egui::Ui, host: &dyn HatchHost) {
         if let Some(error) = &self.error {
             ui.colored_label(ui.visuals().error_fg_color, error);
         }
@@ -2373,9 +2397,6 @@ pub fn request_close(ctx: &egui::Context) -> bool {
     }
 }
 
-/// Width of the pattern list column on the window's left.
-const LIST_COLUMN_WIDTH: f32 = 262.0;
-
 /// Renders the Pattern Editor inside its native viewport: the pattern list
 /// column on the left, the editor beside it.
 ///
@@ -2389,7 +2410,46 @@ pub fn render_viewport(
     catalog: &dyn PatternCatalog,
     units: TileUnitPreference,
 ) -> Vec<HatchEvent> {
-    render_viewport_impl(ui, req, host, catalog, units)
+    render_viewport_at_zoom(ui, req, host, catalog, units, 1.0).events
+}
+
+/// What one frame of the editor window reports back to its host.
+#[derive(Clone, Debug, Default)]
+pub struct HatchViewportOutput {
+    /// What the user asked for, as [`render_viewport`] returns it.
+    pub events: Vec<HatchEvent>,
+    /// The window's new zoom when the user changed it (Ctrl +/-, Ctrl 0 or
+    /// Ctrl+wheel), for the host to save; `None` when it stayed as it was.
+    pub zoom: Option<f32>,
+}
+
+/// [`render_viewport`] with the window's saved zoom: the shared manager window
+/// zooms itself and reports the new value in [`HatchViewportOutput::zoom`].
+pub fn render_viewport_at_zoom(
+    ui: &mut egui::Ui,
+    req: &HatchEditorRequest,
+    host: &dyn HatchHost,
+    catalog: &dyn PatternCatalog,
+    units: TileUnitPreference,
+    saved_zoom: f32,
+) -> HatchViewportOutput {
+    render_viewport_impl(ui, req, host, catalog, units, saved_zoom)
+}
+
+/// What the editor drew this frame, kept in the context's memory so tests can
+/// read it back: the shared manager window's parts and the two drawing areas
+/// inside it.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct DrawnLayout {
+    parts: spatial_ui_kit::manager_window::ManagerLayout,
+    preview: egui::Rect,
+    canvas: egui::Rect,
+}
+
+#[cfg(test)]
+fn drawn_layout_id() -> egui::Id {
+    egui::Id::unique("hatch_editor_drawn_layout")
 }
 
 fn render_viewport_impl(
@@ -2398,7 +2458,8 @@ fn render_viewport_impl(
     host: &dyn HatchHost,
     catalog: &dyn PatternCatalog,
     units: TileUnitPreference,
-) -> Vec<HatchEvent> {
+    saved_zoom: f32,
+) -> HatchViewportOutput {
     let ctx = ui.ctx().clone();
     // A copy of X is a different session from editing X in place.
     let session_key = match (req.editing.as_deref(), req.copy) {
@@ -2500,7 +2561,6 @@ fn render_viewport_impl(
         state.export_message = Some(result);
         ctx.data_mut(|data| data.remove::<Result<String, String>>(result_id));
     }
-    let surface = host.theme().surface;
     // Which list row is highlighted: the pattern being edited in place, or an
     // unsaved New/Copy draft shown as a last row.
     let in_place = req.editing.as_deref().filter(|_| !req.copy);
@@ -2510,153 +2570,102 @@ fn render_viewport_impl(
         .or_else(|| in_place.map(str::to_owned));
     let draft_row = (state.document_name.is_none() && (req.editing.is_none() || req.copy))
         .then(|| state.name.clone());
-    // The footer owns the window's whole bottom row, right-aligned, with
-    // nothing from the list column beside it. Shown before the side panels so
-    // it spans the full width beneath them.
-    egui::Panel::bottom("hatch_editor_footer")
-        .resizable(false)
-        .show_separator_line(false)
-        .frame(egui::Frame::new().fill(surface).inner_margin(egui::Margin {
-            left: 14,
-            right: 14,
-            top: 4,
-            bottom: 14,
-        }))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let status = state.save_status();
-                ui.colored_label(status.color(ui.visuals()), status.text());
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    let idle = !state.is_resizing() && !state.apply_in_flight();
-                    // One Apply per window, bottom right, then Close (Chris
-                    // 2026-11-17, TASK-289): the same 120 x 34 buttons, 8 gap
-                    // and 24 inset as the app's shared manager footer. Close
-                    // does what the window's X does: with unsaved changes the
-                    // Save / Discard / Keep editing prompt asks first.
-                    ui.add_space(10.0);
-                    if pill_button_sized(ui, idle, "Apply", APPLY_FILL).clicked()
-                        && let Some(event) = state.try_begin_apply()
-                    {
-                        events.push(event);
-                    }
-                    if spatial_ui_kit::style_list::close_button(ui).clicked() {
-                        if state.is_dirty() {
-                            super::list::ask_to_close(&ctx);
-                        } else {
-                            events.extend(state.press_ok());
-                        }
-                    }
-                });
-            });
-        });
-    // The frame around the panes ends about 4 points lower than its nominal
-    // reserve (stroke and item spacing), so the list column stops that much
-    // short of it to land level.
-    let bottom_inset = (state.bottom_reserve() - 4.0).max(0.0);
-    egui::Panel::left("hatch_pattern_list_column")
-        .exact_size(LIST_COLUMN_WIDTH)
-        .resizable(false)
-        .show_separator_line(false)
-        .frame(egui::Frame::new().fill(surface).inner_margin(egui::Margin {
-            left: 14,
-            right: 0,
-            top: 14,
-            bottom: 14,
-        }))
-        .show(ui, |ui| {
-            let mut list_events = Vec::new();
-            super::list::show(
-                ui,
-                host,
-                catalog,
-                &super::list::ListInput {
-                    selected: selected_row.as_deref(),
-                    draft: draft_row.as_deref(),
-                    bottom_inset,
-                },
-                &mut state,
-                &mut list_events,
-            );
-            events.extend(list_events);
-        });
-    egui::CentralPanel::default()
-        .frame(
-            egui::Frame::central_panel(ui.style())
-                .fill(surface)
-                .inner_margin(egui::Margin::same(14)),
-        )
-        .show(ui, |ui| {
-        // The sketch rounds everything: inputs, the dropdown, buttons.
-        let widgets = &mut ui.visuals_mut().widgets;
-        for widget in [
-            &mut widgets.inactive,
-            &mut widgets.hovered,
-            &mut widgets.active,
-            &mut widgets.open,
-            &mut widgets.noninteractive,
-        ] {
-            widget.corner_radius = egui::CornerRadius::same(8);
-        }
-        if state.document_name.is_none() {
-            if let Some(notice) = state.copy_notice.clone() {
-                let new_name = catalog.unique_name("New Pattern");
-                egui::Frame::group(ui.style()).show(ui, |ui| match &notice {
-                    CopyNotice::Copied { original, notes } => {
-                        if let Some(text) = solid_dash_text(notes) {
-                            ui.label(text);
-                        }
-                        // The second sentence is the one that was wrong. Apply
-                        // now retargets the layer this editor was opened from, so
-                        // there is nothing left to do by hand; and when there is
-                        // no such layer -- opened from a menu -- the old
-                        // instruction is still true, so it is kept for that case
-                        // rather than dropped.
-                        let retargets = req.retargets;
-                        ui.label(if retargets {
-                            format!(
-                                "'{original}' is a built-in pattern without a drawn tile, so you are editing a copy. The original is not changed. Apply saves the copy as a new pattern and points this layer at it."
-                            )
-                        } else {
-                            format!(
-                                "'{original}' is a built-in pattern without a drawn tile, so you are editing a copy. The original is not changed. Apply saves the copy as a new pattern; then choose it in the layer's Pattern list."
-                            )
-                        });
-                    }
-                    CopyNotice::Blank { original, reason } => {
-                        ui.label(format!(
-                            "'{original}' cannot be turned into a drawn tile because {reason}. The original is not changed; draw a new pattern below."
-                        ));
-                        if ui.button("New pattern").clicked() {
-                            state.reset_to_blank(new_name);
-                        }
-                    }
-                    CopyNotice::Solid { original } => {
-                        ui.label(format!(
-                            "'{original}' is a solid fill. Solid has no tile to edit, because it has no lines. The original is not changed. Draw a new pattern below, or start an editable copy to hatch out."
-                        ));
-                        ui.horizontal(|ui| {
-                            if ui.button("New pattern").clicked() {
-                                state.reset_to_blank(new_name);
-                            }
-                            if ui.button("Edit a copy").clicked() {
-                                // Already a fresh, unmutated copy name; just give
-                                // it a tile to draw into.
-                                let name = state.name.clone();
-                                state.reset_to_blank(name);
-                            }
-                        });
-                    }
-                });
-                ui.add_space(6.0);
+    // The window is the shared manager window (One Look, Chris 2026-12-12):
+    // the framed pattern list at the left, the name and the editor's side at
+    // the right, and the shared footer.
+    let status = state.save_status();
+    let status_text = status.text();
+    let status_ink = status.color(ui.visuals());
+    let mut extra = |ui: &mut egui::Ui| {
+        let scale = spatial_ui_kit::theme::current_text_scale(ui);
+        // The draft's save status, in its state colour (the mock's "Not saved
+        // yet" for a new pattern). The list's own notices go in the side.
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(status_text)
+                    .size(12.0 * scale)
+                    .color(status_ink),
+            )
+            .truncate(),
+        );
+    };
+    let mut list_notice = None;
+    let mut areas = (egui::Rect::ZERO, egui::Rect::ZERO);
+    let output = spatial_ui_kit::manager_window::ManagerWindow::new(
+        egui::Id::unique("hatch_pattern_editor_window"),
+        saved_zoom,
+    )
+    .footer(spatial_ui_kit::manager_window::Footer {
+        leading: None,
+        close: "Close",
+        primary: Some("Apply"),
+        // The question is the editor's own: it offers Save as well as
+        // Discard (see `super::list::ask_to_close`).
+        ask_on_close: false,
+        message: "",
+    })
+    .footer_extra(&mut extra)
+    .show(ui, |ui, body| {
+        list_notice = super::list::show(
+            ui,
+            body,
+            host,
+            catalog,
+            &super::list::ListInput {
+                selected: selected_row.as_deref(),
+                draft: draft_row.as_deref(),
+            },
+            &mut state,
+            &mut events,
+        );
+        body.name(ui, &state.name);
+        areas = body.side(ui, |ui| {
+            state.copy_notice_block(ui, catalog, req.retargets);
+            // The list's notice (a refused rename, a blocked delete, an
+            // import) wraps here rather than being cut in the footer.
+            if let Some(notice) = &list_notice {
+                let (text, ink) = match notice {
+                    Ok(text) => (text.as_str(), ui.visuals().weak_text_color()),
+                    Err(text) => (text.as_str(), ui.visuals().error_fg_color),
+                };
+                ui.label(egui::RichText::new(text).color(ink));
             }
+            state.show(ui, host, units)
+        });
+        #[cfg(test)]
+        ui.data_mut(|d| {
+            d.insert_temp(
+                drawn_layout_id(),
+                DrawnLayout {
+                    parts: body.parts(),
+                    preview: areas.0,
+                    canvas: areas.1,
+                },
+            )
+        });
+        spatial_ui_kit::manager_window::BodyState {
+            ready: !state.is_resizing() && !state.apply_in_flight(),
+            not_ready_hint: String::new(),
+            unsaved: state.is_dirty(),
         }
-        state.show(ui, host, units);
     });
+    if output.primary
+        && let Some(event) = state.try_begin_apply()
+    {
+        events.push(event);
+    }
+    if output.close {
+        if state.is_dirty() {
+            super::list::ask_to_close(&ctx);
+        } else {
+            events.extend(state.press_ok());
+        }
+    }
+    let zoom = output.zoom;
     events.append(&mut state.pending_events);
     ctx.data_mut(|data| data.insert_temp(egui::Id::unique(SESSION_ID), (session_key, state)));
     wake_for_events(&ctx, &events);
-    events
+    HatchViewportOutput { events, zoom }
 }
 
 /// Makes the host see `events` now. The editor normally runs in its own
@@ -2945,29 +2954,11 @@ fn geometry_tone(ui: &egui::Ui, surface: egui::Color32, strength: f32) -> egui::
     )
 }
 
-/// A pane's caption ("Tiled Pattern Preview", "Pattern Editor"): small and
-/// grey, left-aligned above its frame whatever the column's own alignment.
-fn pane_caption(ui: &mut egui::Ui, text: &str, height: f32) {
-    let width = ui.available_width();
-    ui.allocate_ui_with_layout(
-        egui::vec2(width, height),
-        egui::Layout::left_to_right(egui::Align::Center),
-        |ui| {
-            ui.add_space(6.0);
-            ui.label(egui::RichText::new(text).color(ui.visuals().weak_text_color()));
-        },
-    );
-}
-
 /// Rounds a pane's corners over whatever its canvas drew (canvases paint
 /// clipped to a plain rectangle, so lines would otherwise poke into the
-/// rounded corners), then outlines it.
-fn finish_pane(
-    painter: &egui::Painter,
-    rect: egui::Rect,
-    background: egui::Color32,
-    stroke: egui::Stroke,
-) {
+/// rounded corners). The pane has no outline of its own: the side's frame is
+/// the one frame around it.
+fn finish_pane(painter: &egui::Painter, rect: egui::Rect, background: egui::Color32) {
     let radius = PANE_RADIUS as f32;
     let corners = [
         (rect.left_top(), egui::vec2(1.0, 1.0)),
@@ -2993,7 +2984,6 @@ fn finish_pane(
         }
     }
     painter.add(egui::Shape::mesh(mesh));
-    painter.rect_stroke(rect, PANE_RADIUS, stroke, egui::StrokeKind::Inside);
 }
 
 /// The editable tile's border: a thick, glowing dashed outline with a square
@@ -3054,23 +3044,6 @@ pub(crate) fn pill_button(
             .stroke(egui::Stroke::NONE)
             .corner_radius(11)
             .min_size(egui::vec2(120.0, 30.0)),
-    )
-}
-
-/// Footer button at the app's shared manager-footer size (120 x 34).
-fn pill_button_sized(
-    ui: &mut egui::Ui,
-    enabled: bool,
-    text: &str,
-    fill: egui::Color32,
-) -> egui::Response {
-    ui.add_enabled(
-        enabled,
-        egui::Button::new(egui::RichText::new(text).color(egui::Color32::WHITE))
-            .fill(fill)
-            .stroke(egui::Stroke::NONE)
-            .corner_radius(11)
-            .min_size(egui::vec2(120.0, 34.0)),
     )
 }
 
@@ -4793,6 +4766,323 @@ mod existing_pattern_tests {
         assert_eq!(new.name, "New Pattern");
         assert_eq!(new.tile, PatternTile::new_square(100.0));
     }
+
+    // ---- The approved look (HE-BRIEF, Chris 2026-12-16) ----
+    //
+    // The mock is drawn at 1100 x 700 points (render.py): window margin 24,
+    // list column 248, 14 between columns, footer 56. The shared manager
+    // window computes exactly those numbers, so the test reads back what the
+    // editor drew and compares it with the mock.
+
+    const MOCK_SCREEN: egui::Vec2 = egui::vec2(1100.0, 700.0);
+
+    /// Every text drawn, as (text, screen rect, font size).
+    fn text_rows(output: &egui::FullOutput) -> Vec<(String, egui::Rect, f32)> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect, f32)>) {
+            match shape {
+                egui::Shape::Text(t) => out.push((
+                    t.galley.text().to_owned(),
+                    t.galley.rect.translate(t.pos.to_vec2()),
+                    t.galley
+                        .job
+                        .sections
+                        .first()
+                        .map_or(0.0, |s| s.format.font_id.size),
+                )),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for clipped in &output.shapes {
+            walk(&clipped.shape, &mut out);
+        }
+        out
+    }
+
+    /// The one text `label`, whatever its size.
+    fn text_named(rows: &[(String, egui::Rect, f32)], label: &str) -> egui::Rect {
+        let found: Vec<&(String, egui::Rect, f32)> =
+            rows.iter().filter(|(text, _, _)| text == label).collect();
+        assert_eq!(found.len(), 1, "one {label:?}: {rows:?}");
+        found[0].1
+    }
+
+    /// Runs the editor on the mock's 1100 x 700 screen for `frames` frames,
+    /// with `events` on the first, and returns the last frame's output.
+    fn run_mock(
+        ctx: &egui::Context,
+        request: HatchEditorRequest,
+        library: &TestCatalog,
+        frames: usize,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, MOCK_SCREEN);
+        // The app applies its text scale on the first frame; without it the
+        // shared measures would be drawn at egui's own default body size.
+        spatial_ui_kit::theme::apply_text_scale(&ctx, spatial_ui_kit::theme::TextScale::default());
+        let mut out = None;
+        for frame in 0..frames {
+            let host = test_host(false);
+            out = Some(spatial_ui_kit::layout_output(ctx.run_ui(
+                egui::RawInput {
+                    time: Some(frame as f64 / 60.0),
+                    screen_rect: Some(screen),
+                    events: if frame == 0 { events.clone() } else { Vec::new() },
+                    ..Default::default()
+                },
+                |ui| {
+                    render_viewport(
+                        ui,
+                        &request,
+                        &host,
+                        library,
+                        TileUnitPreference::Centimeters,
+                    );
+                },
+            )));
+        }
+        out.expect("at least one frame")
+    }
+
+    /// What the editor recorded it drew.
+    fn drawn(ctx: &egui::Context) -> DrawnLayout {
+        ctx.data(|d| d.get_temp::<DrawnLayout>(drawn_layout_id()))
+            .expect("the editor records what it drew")
+    }
+
+    #[test]
+    fn the_window_is_the_shared_manager_window_at_the_mocks_measures() {
+        let ctx = egui::Context::default();
+        ctx.set_pixels_per_point(1.0);
+        run_mock(
+            &ctx,
+            request_for(Some("Drawn Tile"), false),
+            &library_with_tile(),
+            3,
+            Vec::new(),
+        );
+        let parts = drawn(&ctx).parts;
+        assert_eq!(
+            parts.list,
+            egui::Rect::from_min_max(egui::pos2(24.0, 42.0), egui::pos2(272.0, 630.0)),
+            "the list column: 24 margin, 248 wide, frame top 42, 14 over the footer"
+        );
+        assert_eq!(
+            parts.side,
+            egui::Rect::from_min_max(egui::pos2(286.0, 42.0), egui::pos2(1076.0, 630.0)),
+            "the right side: 14 after the list, 24 from the right"
+        );
+        assert_eq!(
+            parts.footer,
+            egui::Rect::from_min_max(egui::pos2(0.0, 644.0), egui::pos2(1100.0, 700.0)),
+            "the footer is the window's bottom 56"
+        );
+    }
+
+    #[test]
+    fn the_preview_and_the_tile_canvas_share_the_side_as_the_mock_draws_them() {
+        let ctx = egui::Context::default();
+        ctx.set_pixels_per_point(1.0);
+        run_mock(
+            &ctx,
+            request_for(Some("Drawn Tile"), false),
+            &library_with_tile(),
+            3,
+            Vec::new(),
+        );
+        let drawn = drawn(&ctx);
+        let side = drawn.parts.side;
+        assert!(
+            (drawn.preview.left() - (side.left() + 14.0)).abs() < 0.5,
+            "the preview starts 14 in from the side's frame: {:?}",
+            drawn.preview
+        );
+        assert!(
+            (drawn.preview.width() - 230.0).abs() < 0.5,
+            "the preview column is 230 wide: {:?}",
+            drawn.preview
+        );
+        assert!(
+            (drawn.canvas.left() - (drawn.preview.right() + 14.0)).abs() < 0.5,
+            "the canvas follows the preview after the 14 gap: {:?} then {:?}",
+            drawn.preview,
+            drawn.canvas
+        );
+        assert!(
+            drawn.canvas.right() <= side.right() - 6.0,
+            "the canvas keeps the scroll bar's room: {:?} in {:?}",
+            drawn.canvas,
+            side
+        );
+        assert!(
+            drawn.canvas.top() >= side.top() + 13.5 && drawn.canvas.bottom() <= side.bottom() - 13.5,
+            "the canvas sits 14 inside the side: {:?} in {:?}",
+            drawn.canvas,
+            side
+        );
+    }
+
+    #[test]
+    fn the_name_heads_the_side_at_seventeen() {
+        let ctx = egui::Context::default();
+        ctx.set_pixels_per_point(1.0);
+        let output = run_mock(
+            &ctx,
+            request_for(Some("Drawn Tile"), false),
+            &library_with_tile(),
+            3,
+            Vec::new(),
+        );
+        let rows = text_rows(&output);
+        let names: Vec<&(String, egui::Rect, f32)> = rows
+            .iter()
+            .filter(|(text, _, _)| text == "Drawn Tile")
+            .collect();
+        let heading = names
+            .iter()
+            .find(|(_, _, size)| (*size - 17.0).abs() < 0.1)
+            .unwrap_or_else(|| panic!("the name at 17: {names:?}"));
+        assert!(
+            (heading.1.left() - 292.0).abs() < 1.0,
+            "6 in from the side's frame: {:?}",
+            heading.1
+        );
+        assert!(
+            (heading.1.center().y - 24.0).abs() < 1.0,
+            "centred on the heading row: {:?}",
+            heading.1
+        );
+    }
+
+    #[test]
+    fn the_footer_is_the_shared_manager_footer() {
+        let ctx = egui::Context::default();
+        ctx.set_pixels_per_point(1.0);
+        let output = run_mock(
+            &ctx,
+            request_for(Some("Drawn Tile"), false),
+            &library_with_tile(),
+            3,
+            Vec::new(),
+        );
+        let rows = text_rows(&output);
+        let apply = text_named(&rows, "Apply");
+        let close = text_named(&rows, "Close");
+        assert!(
+            (apply.center().x - (1100.0 - 24.0 - 60.0)).abs() < 1.0,
+            "Apply's centre 24 + half a button from the right: {:?}",
+            apply
+        );
+        assert!(
+            (apply.center().y - (700.0 - 12.0 - 17.0)).abs() < 1.0,
+            "Apply's centre 12 + half a button from the bottom: {:?}",
+            apply
+        );
+        assert!(
+            (close.center().x - (apply.center().x - 128.0)).abs() < 1.0,
+            "Close sits one button and its 8 gap left of Apply: {:?} {:?}",
+            close,
+            apply
+        );
+        let zoom = text_named(&rows, "100%  ·  Ctrl +/− or Ctrl+wheel");
+        assert!(
+            (zoom.left() - 24.0).abs() < 1.0,
+            "the zoom text starts at the margin: {zoom:?}"
+        );
+    }
+
+    #[test]
+    fn the_view_switch_sits_in_the_list_frames_first_row() {
+        let ctx = egui::Context::default();
+        ctx.set_pixels_per_point(1.0);
+        ctx.set_visuals(egui::Visuals::dark());
+        let output = run_mock(
+            &ctx,
+            request_for(Some("Drawn Tile"), false),
+            &library_with_tile(),
+            3,
+            Vec::new(),
+        );
+        let dark = spatial_ui_kit::interface_tokens::InterfaceColors::DARK;
+        let mut tracks = Vec::new();
+        fn walk(shape: &egui::Shape, out: &mut Vec<(egui::Rect, egui::Color32)>) {
+            match shape {
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+                egui::Shape::Rect(r) => out.push((r.rect, r.fill)),
+                _ => {}
+            }
+        }
+        let mut rects = Vec::new();
+        for clipped in &output.shapes {
+            walk(&clipped.shape, &mut rects);
+        }
+        for (rect, fill) in &rects {
+            let ratio = rect.width() / rect.height();
+            if *fill == dark.well && (ratio - 56.0 / 24.0).abs() < 0.02 {
+                tracks.push(*rect);
+            }
+        }
+        assert_eq!(tracks.len(), 1, "{rects:?}");
+        assert!(
+            (tracks[0].right() - 264.0).abs() < 0.5,
+            "8 in from the list frame's right: {:?}",
+            tracks[0]
+        );
+        assert!(
+            (tracks[0].center().y - 61.0).abs() < 0.5,
+            "centred in the frame's first row: {:?}",
+            tracks[0]
+        );
+    }
+
+    #[test]
+    fn a_zoom_change_is_reported_to_the_host() {
+        let ctx = egui::Context::default();
+        ctx.set_pixels_per_point(1.0);
+        let library = library_with_tile();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, MOCK_SCREEN);
+        let host = test_host(false);
+        let request = request_for(Some("Drawn Tile"), false);
+        let run = |events: Vec<egui::Event>| -> Option<f32> {
+            let mut zoom = None;
+            spatial_ui_kit::layout_output(ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events: {
+                        // The zoom keys only count while the pointer is over
+                        // the window.
+                        let mut all = vec![egui::Event::PointerMoved(egui::pos2(500.0, 300.0))];
+                        all.extend(events);
+                        all
+                    },
+                    ..Default::default()
+                },
+                |ui| {
+                    zoom = render_viewport_at_zoom(
+                        ui,
+                        &request,
+                        &host,
+                        &library,
+                        TileUnitPreference::Centimeters,
+                        1.0,
+                    )
+                    .zoom;
+                },
+            ));
+            zoom
+        };
+        assert_eq!(run(Vec::new()), None, "no key: the zoom is unchanged");
+        let plus = egui::Event::Key {
+            key: egui::Key::Equals,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::COMMAND,
+        };
+        let zoom = run(vec![plus]).expect("Ctrl + reports the new zoom");
+        assert!((zoom - 1.1).abs() < 0.001, "one step up from 100%: {zoom}");
+    }
 }
 
 #[cfg(test)]
@@ -4885,7 +5175,12 @@ mod boundary_hints_switch {
         // Built in pieces so the guard does not flag its own needle.
         let source = include_str!("editor.rs");
         assert!(!source.contains(&format!("checkbox(&mut self.{}", "boundary_hints")));
-        assert!(source.contains(&format!("off_on_switch::{}(", "knob_switch")));
+        // The shared settings row draws the shared switch in its control
+        // column (`setting_rows::SettingRow::switch` -> `off_on_switch::switch`).
+        assert!(source.contains(&format!(
+            "SettingRow::new(\"Boundary Hints\").{}(",
+            "switch"
+        )));
     }
 
     /// SDB TASK-768 review: the switch sits in the value column with its label
