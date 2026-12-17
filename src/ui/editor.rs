@@ -4364,12 +4364,40 @@ mod existing_pattern_tests {
         settle_list(ctx, req, library, time, 2);
     }
 
+    fn pointer_button(at: egui::Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    /// Moves the pointer to `at`, then presses and releases the primary button
+    /// there, one frame each. Returns the events the editor asked for.
+    fn click_at(
+        ctx: &egui::Context,
+        req: &HatchEditorRequest,
+        library: &TestCatalog,
+        time: &mut f64,
+        at: egui::Pos2,
+    ) -> Vec<HatchEvent> {
+        frame_with(ctx, req, library, time, vec![egui::Event::PointerMoved(at)]);
+        let mut asked = Vec::new();
+        for pressed in [true, false] {
+            let (_, events) =
+                frame_with(ctx, req, library, time, vec![pointer_button(at, pressed)]);
+            asked.extend(events);
+        }
+        asked
+    }
+
     /// Where the text `label` is painted.
-    fn text_center(output: &egui::FullOutput, label: &str) -> egui::Pos2 {
-        fn find(shape: &egui::Shape, label: &str) -> Option<egui::Pos2> {
+    fn text_rect(output: &egui::FullOutput, label: &str) -> egui::Rect {
+        fn find(shape: &egui::Shape, label: &str) -> Option<egui::Rect> {
             match shape {
                 egui::Shape::Text(t) if t.galley.text() == label => {
-                    Some(t.pos + t.galley.rect.center().to_vec2())
+                    Some(t.galley.rect.translate(t.pos.to_vec2()))
                 }
                 egui::Shape::Vec(v) => v.iter().find_map(|s| find(s, label)),
                 _ => None,
@@ -4380,6 +4408,11 @@ mod existing_pattern_tests {
             .iter()
             .find_map(|s| find(&s.shape, label))
             .unwrap_or_else(|| panic!("{label} not painted"))
+    }
+
+    /// The centre of the text `label`.
+    fn text_center(output: &egui::FullOutput, label: &str) -> egui::Pos2 {
+        text_rect(output, label).center()
     }
 
     fn request_for(editing: Option<&str>, copy: bool) -> HatchEditorRequest {
@@ -5083,6 +5116,180 @@ mod existing_pattern_tests {
         let zoom = run(vec![plus]).expect("Ctrl + reports the new zoom");
         assert!((zoom - 1.1).abs() < 0.001, "one step up from 100%: {zoom}");
     }
+
+    /// The export menu is a popup: egui drops one that is not drawn every
+    /// frame, so it must be shown from the button's response each frame, not
+    /// only the frame of the click. Its rows must keep working while it stays.
+    #[test]
+    fn the_export_menu_stays_open_and_its_rows_work() {
+        let ctx = egui::Context::default();
+        let library = library_with_tile();
+        let mut time = 0.0;
+        let req = request_for(Some("Drawn Tile"), false);
+        settle_list(&ctx, &req, &library, &mut time, 3);
+        let (out, _) = frame_with(&ctx, &req, &library, &mut time, Vec::new());
+        let export = text_center(&out, "Export to…");
+        click_at(&ctx, &req, &library, &mut time, export);
+        // Several frames after the click, with no input at all, it is still
+        // open: a popup drawn only on the click frame would be gone here.
+        for frame in 0..5 {
+            let (out, _) = frame_with(&ctx, &req, &library, &mut time, Vec::new());
+            let text = visible_text(&out);
+            assert!(
+                text.contains("Export the pattern shown here"),
+                "the export menu closed by frame {frame}: {text}"
+            );
+        }
+        // A row works: dragging the curve tolerance changes the draft.
+        let (out, _) = frame_with(&ctx, &req, &library, &mut time, Vec::new());
+        let label = text_rect(&out, "Curve tolerance (mm)");
+        let at = egui::pos2(label.right() + 14.0, label.center().y);
+        let before = state(&ctx).chord_tolerance_mm;
+        frame_with(
+            &ctx,
+            &req,
+            &library,
+            &mut time,
+            vec![egui::Event::PointerMoved(at)],
+        );
+        frame_with(
+            &ctx,
+            &req,
+            &library,
+            &mut time,
+            vec![pointer_button(at, true)],
+        );
+        let dragged = at + egui::vec2(10.0, 0.0);
+        frame_with(
+            &ctx,
+            &req,
+            &library,
+            &mut time,
+            vec![egui::Event::PointerMoved(dragged)],
+        );
+        frame_with(
+            &ctx,
+            &req,
+            &library,
+            &mut time,
+            vec![pointer_button(dragged, false)],
+        );
+        let after = state(&ctx).chord_tolerance_mm;
+        assert!(
+            after > before,
+            "the tolerance row did not take the drag: {before} -> {after}"
+        );
+    }
+
+    /// Makes the open session's draft differ from what was saved.
+    fn make_dirty(ctx: &egui::Context) {
+        let mut draft = state(ctx);
+        draft.tile = PatternTile::new_square(25.0);
+        ctx.data_mut(|data| {
+            data.insert_temp(
+                egui::Id::unique(SESSION_ID),
+                ("Drawn Tile".to_string(), draft),
+            )
+        });
+    }
+
+    /// Exactly one unsaved-changes question, and it is the editor's own
+    /// (Save / Discard / Keep editing), never the manager window's card
+    /// (Discard / Keep Editing) as well.
+    fn assert_one_editor_question(out: &egui::FullOutput) {
+        let text = visible_text(out);
+        assert_eq!(
+            text.matches("Save them, discard them, or keep editing?")
+                .count(),
+            1,
+            "exactly one question: {text}"
+        );
+        assert!(
+            !text.contains("Discard unapplied changes?"),
+            "the manager window's question must not appear too: {text}"
+        );
+        assert!(
+            !text.lines().any(|line| line == "Keep Editing"),
+            "the manager window's Keep Editing must not appear: {text}"
+        );
+        for button in ["Save", "Discard", "Keep editing"] {
+            assert!(
+                text.lines().any(|line| line == button),
+                "missing {button}: {text}"
+            );
+        }
+    }
+
+    /// The X on a window with unsaved changes: one question, the editor's.
+    /// Escape answers it Keep editing, keeping the draft.
+    #[test]
+    fn the_x_on_a_dirty_editor_asks_one_question_and_escape_keeps_editing() {
+        let ctx = egui::Context::default();
+        let library = library_with_tile();
+        let mut time = 0.0;
+        let req = request_for(Some("Drawn Tile"), false);
+        settle_list(&ctx, &req, &library, &mut time, 3);
+        make_dirty(&ctx);
+        assert!(!request_close(&ctx), "unsaved changes: ask first");
+        // A new question spends its first frame measuring itself, unseen.
+        frame_with(&ctx, &req, &library, &mut time, Vec::new());
+        for frame in 0..3 {
+            let (out, events) = frame_with(&ctx, &req, &library, &mut time, Vec::new());
+            assert_one_editor_question(&out);
+            assert!(
+                !events.contains(&HatchEvent::Close),
+                "frame {frame}: the question must not close the window"
+            );
+        }
+        press_key(&ctx, &req, &library, &mut time, egui::Key::Escape);
+        let (out, events) = frame_with(&ctx, &req, &library, &mut time, Vec::new());
+        assert!(
+            !visible_text(&out).contains("Save them, discard them"),
+            "Escape answers the question: {}",
+            visible_text(&out)
+        );
+        assert!(state(&ctx).is_dirty(), "Escape keeps the draft");
+        assert!(
+            !events.contains(&HatchEvent::Close),
+            "Escape does not close"
+        );
+    }
+
+    /// The Close button on a window with unsaved changes: the same one
+    /// editor's question, and Keep editing leaves the draft open.
+    #[test]
+    fn the_close_button_on_a_dirty_editor_asks_one_question() {
+        let ctx = egui::Context::default();
+        let library = library_with_tile();
+        let mut time = 0.0;
+        let req = request_for(Some("Drawn Tile"), false);
+        settle_list(&ctx, &req, &library, &mut time, 3);
+        make_dirty(&ctx);
+        let (out, _) = frame_with(&ctx, &req, &library, &mut time, Vec::new());
+        let close = text_center(&out, "Close");
+        let asked = click_at(&ctx, &req, &library, &mut time, close);
+        assert!(
+            !asked.contains(&HatchEvent::Close),
+            "the question holds the close: {asked:?}"
+        );
+        // A new question spends its first frame measuring itself, unseen.
+        frame_with(&ctx, &req, &library, &mut time, Vec::new());
+        for frame in 0..3 {
+            let (out, events) = frame_with(&ctx, &req, &library, &mut time, Vec::new());
+            assert_one_editor_question(&out);
+            assert!(!events.contains(&HatchEvent::Close), "frame {frame}");
+        }
+        let (out, _) = frame_with(&ctx, &req, &library, &mut time, Vec::new());
+        let keep = text_center(&out, "Keep editing");
+        click_at(&ctx, &req, &library, &mut time, keep);
+        let (out, events) = frame_with(&ctx, &req, &library, &mut time, Vec::new());
+        assert!(
+            !visible_text(&out).contains("Save them, discard them"),
+            "Keep editing answers the question"
+        );
+        assert!(state(&ctx).is_dirty(), "Keep editing keeps the draft");
+        assert!(!events.contains(&HatchEvent::Close));
+    }
 }
 
 #[cfg(test)]
@@ -5184,7 +5391,9 @@ mod boundary_hints_switch {
     }
 
     /// SDB TASK-768 review: the switch sits in the value column with its label
-    /// in the label column, lined up with the Line Type row below it.
+    /// in the label column, lined up with the Line Type row below it -- and
+    /// what is drawn there is the shared switch itself: its painted shapes
+    /// are the ones `off_on_switch::switch` paints, not merely a row call.
     #[test]
     fn boundary_hints_switch_is_in_the_value_column_under_its_label() {
         use super::PatternEditorState;
@@ -5195,6 +5404,7 @@ mod boundary_hints_switch {
         ctx.set_pixels_per_point(1.0);
         let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(600.0, 400.0));
         let mut rects = None;
+        let mut reference = None;
         let mut out = None;
         for frame in 0..3u32 {
             out = Some(spatial_ui_kit::layout_output(ctx.run_ui(
@@ -5203,10 +5413,28 @@ mod boundary_hints_switch {
                     screen_rect: Some(screen),
                     ..Default::default()
                 },
-                |ui| rects = Some(state.preview_controls(ui, &lines)),
+                |ui| {
+                    let rows = state.preview_controls(ui, &lines);
+                    rects = Some(rows);
+                    // The shared switch, drawn again in this same frame, style
+                    // and text scale, is what the Boundary Hints control must
+                    // paint.
+                    let at = egui::pos2(0.0, rows.1.bottom() + 30.0);
+                    let mut child = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(Rect::from_min_size(at, rows.0.size()))
+                            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                    );
+                    let mut on = state.boundary_hints;
+                    reference = Some(
+                        spatial_ui_kit::off_on_switch::switch(&mut child, &mut on, "Reference")
+                            .rect,
+                    );
+                },
             )));
         }
         let (switch, combo) = rects.expect("drawn");
+        let reference = reference.expect("reference drawn");
         let out = out.expect("ran");
         let text_rect = |label: &str| -> Rect {
             fn walk(shape: &egui::Shape, label: &str, found: &mut Option<Rect>) {
@@ -5242,5 +5470,55 @@ mod boundary_hints_switch {
             switch.top() < combo.top(),
             "Boundary Hints is the row above"
         );
+        // The identity of the control: every shape painted inside the
+        // Boundary Hints switch is the shared switch's, at the same size and
+        // in the same colours (translated to the same origin).
+        fn painted_in(output: &egui::FullOutput, rect: Rect) -> Vec<egui::Shape> {
+            fn walk(shape: &egui::Shape, rect: Rect, out: &mut Vec<egui::Shape>) {
+                match shape {
+                    egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, rect, out)),
+                    s if rect.contains_rect(s.visual_bounding_rect()) => out.push(s.clone()),
+                    _ => {}
+                }
+            }
+            let mut shapes = Vec::new();
+            for clipped in &output.shapes {
+                walk(&clipped.shape, rect, &mut shapes);
+            }
+            // From the first shape's own corner, so the row control's
+            // centring is not compared as if it were the switch's size.
+            if let Some(origin) = shapes.first().map(|s| s.visual_bounding_rect().min) {
+                for shape in &mut shapes {
+                    shape.translate(-origin.to_vec2());
+                }
+            }
+            shapes
+        }
+        let drawn = painted_in(&out, switch);
+        let shared = painted_in(&out, reference);
+        assert_eq!(
+            drawn.len(),
+            shared.len(),
+            "the control paints as many shapes as the switch: {drawn:?} vs {shared:?}"
+        );
+        for (drawn, shared) in drawn.iter().zip(&shared) {
+            match (drawn, shared) {
+                (egui::Shape::Rect(drawn), egui::Shape::Rect(shared)) => {
+                    assert_eq!(drawn.corner_radius, shared.corner_radius, "pill ends");
+                    assert_eq!(drawn.fill, shared.fill, "track fill");
+                    assert_eq!(drawn.stroke, shared.stroke, "track edge");
+                    // A tenth, at most, from the column's width clamp.
+                    assert!((drawn.rect.size() - shared.rect.size()).length() < 0.5);
+                }
+                (egui::Shape::Circle(drawn), egui::Shape::Circle(shared)) => {
+                    assert_eq!(drawn.fill, shared.fill, "knob fill");
+                    assert_eq!(drawn.radius, shared.radius, "knob radius");
+                    assert!((drawn.center.x - shared.center.x).abs() < 0.5);
+                }
+                (drawn, shared) => {
+                    panic!("not the shared switch's shapes: {drawn:?} vs {shared:?}")
+                }
+            }
+        }
     }
 }

@@ -363,11 +363,11 @@ pub(super) fn show(
                     {
                         ask.set(Some(Ask::Import));
                     }
+                    // Kept every frame, not just the click's: a popup is drawn
+                    // each frame to stay open (see the end of `show`).
                     let export =
                         spatial_ui_kit::row_button::row_button_wide(ui, "Export to…", width);
-                    if export.clicked() {
-                        export_at.replace(Some(export));
-                    }
+                    export_at.replace(Some(export));
                 });
             });
         },
@@ -582,7 +582,7 @@ fn prompts(
 ) {
     if let Some(target) = st.guard.asking().cloned() {
         let mut choice = None;
-        modal(ctx, "hatch_list_switch", |ui| {
+        let question = modal(ctx, "hatch_list_switch", |ui| {
             ui.heading("Unsaved changes");
             ui.label(format!(
                 "'{}' has changes that have not been saved.",
@@ -609,6 +609,11 @@ fn prompts(
                 }
             });
         });
+        // Escape (or a click on the question's backdrop) answers it the safe
+        // way, as the shared question card does: keep editing.
+        if choice.is_none() && question.should_close() {
+            choice = Some(SwitchChoice::Cancel);
+        }
         if let Some(choice) = choice {
             if matches!(choice, SwitchChoice::Cancel) {
                 st.rename_after_open = None;
@@ -727,11 +732,15 @@ fn prompts(
     }
 }
 
-fn modal(ctx: &egui::Context, id: &str, content: impl FnOnce(&mut egui::Ui)) {
+fn modal(
+    ctx: &egui::Context,
+    id: &str,
+    content: impl FnOnce(&mut egui::Ui),
+) -> egui::ModalResponse<()> {
     egui::Modal::new(egui::Id::unique(id)).show(ctx, |ui| {
         ui.set_max_width(360.0);
         content(ui);
-    });
+    })
 }
 
 /// Whether the unapplied-changes prompt may offer Apply: not while an earlier
