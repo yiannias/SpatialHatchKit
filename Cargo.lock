@@ -809,7 +809,7 @@ dependencies = [
 [[package]]
 name = "spatial-geometry"
 version = "0.1.0"
-source = "git+https://github.com/yiannias/SpatialGeometry?rev=5a035b296b94d77f388697bb856698839c2c6702#5a035b296b94d77f388697bb856698839c2c6702"
+source = "git+https://github.com/yiannias/SpatialGeometry?rev=efb0a96f372874427a5f59676c183f6911813ec0#efb0a96f372874427a5f59676c183f6911813ec0"
 dependencies = [
  "glam",
 ]
