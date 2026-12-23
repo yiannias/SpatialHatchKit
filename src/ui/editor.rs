@@ -13,6 +13,7 @@ use spatial_ui_kit::dropdown::{Dropdown, DropdownOption};
 use spatial_ui_kit::mini_ribbon::{
     MiniFlyoutItem, MiniRibbonGroup, MiniRibbonItem, MiniRibbonStyle,
 };
+use spatial_ui_kit::undo_history::{OpenEdit, UndoHistory};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -477,6 +478,12 @@ pub struct PatternEditorState {
     /// the tile, while the canvas (and its faint repeats) still runs
     /// underneath the ribbon to the pane's top edge, as in the sketch.
     tile_fit_top_inset: f32,
+    /// Finished tile edits, for Undo and Redo. Each step holds the tile as it
+    /// was before one user action.
+    history: UndoHistory<PatternTile>,
+    /// The tile as the history last saw it. A tile that differs from this is a
+    /// change not yet closed as a step.
+    history_base: PatternTile,
 }
 
 /// How an "Edit" request on a pattern without a drawn source was handled.
@@ -535,6 +542,7 @@ impl Default for PatternEditorState {
 impl PatternEditorState {
     /// A new session on a square tile of `size_mm` per side.
     pub fn new_square(name: impl Into<String>, size_mm: f64) -> Self {
+        let tile = PatternTile::new_square(size_mm);
         Self {
             session_id: NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed),
             saved: None,
@@ -546,7 +554,9 @@ impl PatternEditorState {
             mm_per_px: size_mm / 680.0,
             creation_style: LinePattern::continuous(),
             name: name.into(),
-            tile: PatternTile::new_square(size_mm),
+            history: UndoHistory::default(),
+            history_base: tile.clone(),
+            tile,
             tool: PatternEditorTool::Select,
             boundary_hints: true,
             tile_zoom: 1.0,
@@ -590,6 +600,112 @@ impl PatternEditorState {
         self.continuation_ready_at.clear();
         self.selected = None;
         self.error = None;
+        self.clear_history();
+    }
+
+    /// Forgets every undo and redo step and makes the current tile the
+    /// starting point. For a newly opened or newly started pattern.
+    fn clear_history(&mut self) {
+        self.history.clear();
+        self.history_base = self.tile.clone();
+    }
+
+    /// Closes the tile's pending change, if any, as one undo step. Every
+    /// finished user action ends with this, so each action is its own step.
+    /// A resize or grip drag in progress does not, until it ends.
+    fn record_step(&mut self) {
+        if self.tile != self.history_base {
+            let before = self.history_base.clone();
+            self.history.record(before, &self.tile, false);
+            self.history_base = self.tile.clone();
+        }
+    }
+
+    /// Ends an unfinished resize or grip drag without recording it, putting
+    /// the tile back as it was when the drag began. Returns whether there was
+    /// such a drag.
+    fn abandon_gesture(&mut self) -> bool {
+        let grip = self.grip_drag.take().is_some();
+        let resize = self.is_resizing();
+        if let Some(origin) = self.resize_origin.take() {
+            self.tile = origin;
+        }
+        self.gesture = PointerGesture::None;
+        self.preview_snapshot = None;
+        grip || resize
+    }
+
+    /// Brings the screen in line with a tile that an undo or redo just swapped
+    /// in: the warning, the boundary dots and the selection are recomputed.
+    fn after_history_jump(&mut self) {
+        self.history_base = self.tile.clone();
+        self.error = None;
+        self.cancel_pending_element();
+        self.selected = self
+            .selected
+            .filter(|&index| index < self.tile.elements().len());
+        self.refresh_untileable_lines();
+        self.continuation_ready_at = self
+            .tile
+            .boundary_points()
+            .iter()
+            .map(|point| point.is_continuation.then(Instant::now))
+            .collect();
+    }
+
+    /// Undoes one step. The first press takes back a half-drawn shape, if
+    /// there is one; otherwise it takes back an unfinished drag, if there is
+    /// one; otherwise it steps back through the finished changes. Returns
+    /// whether anything changed.
+    pub fn undo(&mut self) -> bool {
+        if !self.pending_points.is_empty() {
+            self.cancel_pending_element();
+            return true;
+        }
+        if self.abandon_gesture() {
+            self.after_history_jump();
+            return true;
+        }
+        self.record_step();
+        // Nothing is ever left open in this history, so the open-edit choice
+        // does not matter here; `Keep` is the one that cannot flush anything.
+        if self.history.undo(&mut self.tile, OpenEdit::Keep) {
+            self.after_history_jump();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Redoes one undone step, ending any unfinished drag first. Returns
+    /// whether anything changed.
+    pub fn redo(&mut self) -> bool {
+        self.abandon_gesture();
+        self.record_step();
+        if self.history.redo(&mut self.tile, OpenEdit::Keep) {
+            self.after_history_jump();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Whether Undo would do anything: a half-drawn shape, a drag in progress,
+    /// a change not yet closed, or a finished step.
+    pub fn can_undo(&self) -> bool {
+        !self.pending_points.is_empty()
+            || self.is_resizing()
+            || self.grip_drag.is_some()
+            || self.tile != self.history_base
+            || self.history.can_undo()
+    }
+
+    /// Whether Redo would do anything. A change not yet closed would clear the
+    /// redo steps, so Redo is off until it is closed (or a drag is ended).
+    pub fn can_redo(&self) -> bool {
+        let settled =
+            self.tile == self.history_base || self.is_resizing() || self.grip_drag.is_some();
+        settled && self.history.can_redo()
     }
 
     /// Why this session is not editing the named pattern in place (a copy of a
@@ -977,6 +1093,7 @@ impl PatternEditorState {
             .iter()
             .map(|point| point.is_continuation.then(Instant::now))
             .collect();
+        self.record_step();
     }
 
     /// Deletes the selected element (Delete / Backspace).
@@ -993,6 +1110,7 @@ impl PatternEditorState {
                 .iter()
                 .map(|point| point.is_continuation.then(Instant::now))
                 .collect();
+            self.record_step();
         }
     }
 
@@ -1002,8 +1120,14 @@ impl PatternEditorState {
         self.tool = tool;
     }
 
-    /// Commits a line using the core exportable-angle snapping rule.
+    /// Commits a line using the core exportable-angle snapping rule. Each click
+    /// is one action; a click that changes the tile is one undo step.
     pub fn click_tile(&mut self, point: Coordinate) {
+        self.handle_tile_click(point);
+        self.record_step();
+    }
+
+    fn handle_tile_click(&mut self, point: Coordinate) {
         self.error = None;
         if self.tool == PatternEditorTool::Select {
             self.selected = self
@@ -1296,6 +1420,7 @@ impl PatternEditorState {
         if self.gesture != PointerGesture::None {
             return;
         }
+        self.record_step();
         self.resize_origin = Some(self.tile.clone());
         self.preview_snapshot = Some(self.tile.clone());
         self.gesture = PointerGesture::Resize(edge);
@@ -1332,6 +1457,7 @@ impl PatternEditorState {
                 .iter()
                 .map(|point| point.is_continuation.then_some(ready_at))
                 .collect();
+            self.record_step();
         }
     }
 
@@ -1644,6 +1770,21 @@ impl PatternEditorState {
             }) {
                 self.delete_selected();
             }
+            // Command is Ctrl on Windows and Linux, Cmd on Mac. Redo's Shift
+            // form is checked first so Ctrl+Shift+Z is not read as undo.
+            let (redo, undo) = ui.input_mut(|input| {
+                let redo = input.consume_key(
+                    egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                    egui::Key::Z,
+                ) || input.consume_key(egui::Modifiers::COMMAND, egui::Key::Y);
+                let undo = input.consume_key(egui::Modifiers::COMMAND, egui::Key::Z);
+                (redo, undo)
+            });
+            if redo {
+                self.redo();
+            } else if undo {
+                self.undo();
+            }
         }
         let scale = spatial_ui_kit::theme::current_text_scale(ui);
         let total_width = ui.available_width();
@@ -1737,6 +1878,11 @@ impl PatternEditorState {
                 },
             );
         });
+        // Closes whatever this frame changed (a sketch stroke, a Line Type
+        // pick) as one step. A resize in progress waits for its own end.
+        if !self.is_resizing() {
+            self.record_step();
+        }
         (preview_rect, canvas_rect)
     }
 
@@ -2577,6 +2723,7 @@ fn render_viewport_impl(
                     reason: "it is no longer in this drawing".into(),
                 });
             }
+            state.clear_history();
             state.mark_saved();
             state
         });
@@ -5332,6 +5479,442 @@ mod existing_pattern_tests {
         );
         assert!(state(&ctx).is_dirty(), "Keep editing keeps the draft");
         assert!(!events.contains(&HatchEvent::Close));
+    }
+
+    // ---- Undo and redo of the tile ----
+
+    /// A drafting state with the snaps off, so the clicks in these tests land
+    /// exactly where they are placed.
+    fn plain_state() -> PatternEditorState {
+        let mut state = PatternEditorState::default();
+        state.assists = DrawingAssists {
+            grid_snap: false,
+            ortho: false,
+            angle_snap: false,
+            object_snap: false,
+            ..DrawingAssists::default()
+        };
+        state
+    }
+
+    /// Draws one line with the Line tool: two clicks, one step.
+    fn draw_line(state: &mut PatternEditorState, from: (f64, f64), to: (f64, f64)) {
+        state.set_tool(PatternEditorTool::Line);
+        state.click_tile(Coordinate::new(from.0, from.1));
+        state.click_tile(Coordinate::new(to.0, to.1));
+    }
+
+    /// One editor frame with no input, so the frame's own bookkeeping runs.
+    fn editor_frame(ctx: &egui::Context, state: &mut PatternEditorState) {
+        let host = test_host(false);
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            state.show(ui, &host, TileUnitPreference::Centimeters);
+        })
+        .drop_without_applying_deltas();
+    }
+
+    /// One key press and release through the editor frame, with `modifiers`
+    /// held, so the shortcut code in `show` answers it.
+    fn editor_shortcut(
+        ctx: &egui::Context,
+        state: &mut PatternEditorState,
+        key: egui::Key,
+        modifiers: egui::Modifiers,
+    ) {
+        let host = test_host(false);
+        for pressed in [true, false] {
+            ctx.run_ui(
+                egui::RawInput {
+                    events: vec![egui::Event::Key {
+                        key,
+                        physical_key: Some(key),
+                        pressed,
+                        repeat: false,
+                        modifiers,
+                    }],
+                    ..Default::default()
+                },
+                |ui| {
+                    state.show(ui, &host, TileUnitPreference::Centimeters);
+                },
+            )
+            .drop_without_applying_deltas();
+        }
+    }
+
+    /// Undoes each recorded action in turn, checking the tile after each one
+    /// against the snapshot taken right after that action, then checks the
+    /// tile is empty again (the tests start from an empty tile).
+    fn assert_steps_back(state: &mut PatternEditorState, snapshots: &[Vec<TileElement>]) {
+        for (step, expected) in snapshots.iter().enumerate().rev().skip(1) {
+            assert!(state.undo(), "undo for step {step} should do something");
+            assert_eq!(
+                state.tile.elements(),
+                expected.as_slice(),
+                "after undoing step {step}"
+            );
+        }
+        assert!(state.undo(), "the first step undoes too");
+        assert!(state.tile.elements().is_empty());
+        assert!(!state.can_undo());
+    }
+
+    #[test]
+    fn each_drawn_element_is_one_undo_step_and_redo_replays_it() {
+        let mut state = plain_state();
+        draw_line(&mut state, (20.0, 20.0), (40.0, 20.0));
+        state.set_tool(PatternEditorTool::Point);
+        state.click_tile(Coordinate::new(50.0, 50.0));
+        assert_eq!(state.tile.elements().len(), 2);
+        assert!(state.undo());
+        assert_eq!(state.tile.elements().len(), 1, "the point undoes alone");
+        assert!(state.undo());
+        assert!(state.tile.elements().is_empty(), "then the line");
+        assert!(!state.can_undo());
+        assert!(!state.undo(), "nothing left to undo");
+        assert!(state.redo());
+        assert_eq!(state.tile.elements().len(), 1);
+        assert!(state.redo());
+        assert_eq!(state.tile.elements().len(), 2);
+        assert!(!state.can_redo());
+        assert!(!state.redo(), "nothing left to redo");
+    }
+
+    #[test]
+    fn one_undo_press_cancels_a_half_drawn_line_before_any_step() {
+        let mut state = plain_state();
+        draw_line(&mut state, (20.0, 20.0), (40.0, 20.0));
+        state.set_tool(PatternEditorTool::Line);
+        state.click_tile(Coordinate::new(60.0, 60.0));
+        assert!(
+            state.can_undo(),
+            "a half-drawn line is something undo can take back"
+        );
+        assert!(state.undo());
+        assert!(
+            state.pending_points.is_empty(),
+            "the half-drawn line goes first"
+        );
+        assert_eq!(state.tile.elements().len(), 1, "the finished line stays");
+        assert!(state.undo());
+        assert!(state.tile.elements().is_empty());
+    }
+
+    #[test]
+    fn selection_and_view_changes_add_no_undo_step() {
+        let ctx = egui::Context::default();
+        let mut state = plain_state();
+        draw_line(&mut state, (20.0, 20.0), (40.0, 20.0));
+        state.set_tool(PatternEditorTool::Select);
+        state.click_tile(Coordinate::new(30.0, 20.0));
+        assert_eq!(state.selected, Some(0));
+        state.tile_zoom = 2.0;
+        state.tile_pan = egui::vec2(10.0, 5.0);
+        state.assists.grid_snap = true;
+        editor_frame(&ctx, &mut state);
+        assert!(state.undo());
+        assert!(state.tile.elements().is_empty());
+        assert!(!state.can_undo(), "only the line was a step");
+    }
+
+    #[test]
+    fn creation_tools_are_one_step_each() {
+        let mut state = plain_state();
+        let mut snapshots = Vec::new();
+        draw_line(&mut state, (20.0, 20.0), (40.0, 20.0));
+        snapshots.push(state.tile.elements().to_vec());
+        state.set_tool(PatternEditorTool::Circle);
+        state.click_tile(Coordinate::new(50.0, 50.0));
+        state.click_tile(Coordinate::new(60.0, 50.0));
+        snapshots.push(state.tile.elements().to_vec());
+        state.set_tool(PatternEditorTool::Spline);
+        for point in [(10.0, 10.0), (30.0, 80.0), (70.0, 20.0), (90.0, 90.0)] {
+            state.click_tile(Coordinate::new(point.0, point.1));
+        }
+        snapshots.push(state.tile.elements().to_vec());
+        state.set_tool(PatternEditorTool::Arc);
+        for point in [(50.0, 50.0), (60.0, 50.0), (50.0, 60.0)] {
+            state.click_tile(Coordinate::new(point.0, point.1));
+        }
+        snapshots.push(state.tile.elements().to_vec());
+        state.set_tool(PatternEditorTool::Point);
+        state.click_tile(Coordinate::new(25.0, 25.0));
+        snapshots.push(state.tile.elements().to_vec());
+        assert_eq!(snapshots.len(), 5);
+        for pair in snapshots.windows(2) {
+            assert_ne!(pair[0], pair[1], "each creation tool changed the tile");
+        }
+        assert_steps_back(&mut state, &snapshots);
+    }
+
+    #[test]
+    fn a_sketch_stroke_is_one_step() {
+        let ctx = egui::Context::default();
+        let mut state = plain_state();
+        state.set_tool(PatternEditorTool::Sketch);
+        let host = test_host(false);
+        let rect = egui::Rect::from_min_size(egui::pos2(20.0, 20.0), egui::vec2(500.0, 400.0));
+        let frames = [
+            vec![egui::Event::PointerMoved(egui::pos2(200.0, 150.0))],
+            vec![egui::Event::PointerButton {
+                pos: egui::pos2(200.0, 150.0),
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            vec![egui::Event::PointerMoved(egui::pos2(240.0, 200.0))],
+            vec![egui::Event::PointerMoved(egui::pos2(280.0, 180.0))],
+            vec![egui::Event::PointerButton {
+                pos: egui::pos2(280.0, 180.0),
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        ];
+        for events in frames {
+            ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let response = ui.allocate_rect(rect, egui::Sense::click_and_drag());
+                    state.tile_canvas(ui, &host, rect, &response, TileUnitPreference::Centimeters);
+                },
+            )
+            .drop_without_applying_deltas();
+        }
+        assert!(matches!(
+            state.tile.elements(),
+            [TileElement::Sketch { .. }]
+        ));
+        assert!(state.undo());
+        assert!(
+            state.tile.elements().is_empty(),
+            "the whole stroke undoes at once"
+        );
+        assert!(!state.can_undo());
+    }
+
+    #[test]
+    fn modify_tools_are_one_step_each() {
+        let mut state = plain_state();
+        let mut snapshots = Vec::new();
+        draw_line(&mut state, (20.0, 20.0), (40.0, 20.0));
+        snapshots.push(state.tile.elements().to_vec());
+        state.set_tool(PatternEditorTool::Select);
+        state.click_tile(Coordinate::new(30.0, 20.0));
+        state.set_tool(PatternEditorTool::Move);
+        state.click_tile(Coordinate::new(20.0, 20.0));
+        state.click_tile(Coordinate::new(30.0, 30.0));
+        snapshots.push(state.tile.elements().to_vec());
+        state.set_tool(PatternEditorTool::Copy);
+        state.click_tile(Coordinate::new(30.0, 30.0));
+        state.click_tile(Coordinate::new(30.0, 40.0));
+        snapshots.push(state.tile.elements().to_vec());
+        state.set_tool(PatternEditorTool::Rotate);
+        for point in [(30.0, 30.0), (50.0, 30.0), (30.0, 50.0)] {
+            state.click_tile(Coordinate::new(point.0, point.1));
+        }
+        snapshots.push(state.tile.elements().to_vec());
+        state.set_tool(PatternEditorTool::Mirror);
+        state.click_tile(Coordinate::new(50.0, 0.0));
+        state.click_tile(Coordinate::new(50.0, 100.0));
+        snapshots.push(state.tile.elements().to_vec());
+        for pair in snapshots.windows(2) {
+            assert_ne!(pair[0], pair[1], "each modify tool changed the tile");
+        }
+        assert_steps_back(&mut state, &snapshots);
+    }
+
+    #[test]
+    fn trim_and_extend_are_one_step_each() {
+        let mut state = plain_state();
+        let mut snapshots = Vec::new();
+        draw_line(&mut state, (20.0, 50.0), (60.0, 50.0));
+        snapshots.push(state.tile.elements().to_vec());
+        state.set_tool(PatternEditorTool::Select);
+        state.click_tile(Coordinate::new(30.0, 50.0));
+        state.set_tool(PatternEditorTool::Extend);
+        state.click_tile(Coordinate::new(100.0, 50.0));
+        state.click_tile(Coordinate::new(60.0, 50.0));
+        snapshots.push(state.tile.elements().to_vec());
+        assert_ne!(snapshots[0], snapshots[1], "the extend changed the line");
+        // A crossing line is the cutting edge for the trim.
+        draw_line(&mut state, (40.0, 10.0), (40.0, 90.0));
+        snapshots.push(state.tile.elements().to_vec());
+        state.set_tool(PatternEditorTool::Select);
+        state.click_tile(Coordinate::new(30.0, 50.0));
+        assert_eq!(state.selected, Some(0), "the horizontal line is selected");
+        state.set_tool(PatternEditorTool::Trim);
+        state.click_tile(Coordinate::new(40.0, 50.0));
+        state.click_tile(Coordinate::new(80.0, 50.0));
+        snapshots.push(state.tile.elements().to_vec());
+        assert_ne!(snapshots[2], snapshots[3], "the trim changed the line");
+        assert_steps_back(&mut state, &snapshots);
+    }
+
+    #[test]
+    fn a_grip_drag_is_one_step_and_redo_replays_the_move() {
+        let mut state = plain_state();
+        draw_line(&mut state, (20.0, 20.0), (40.0, 20.0));
+        let before = state.tile.elements().to_vec();
+        state.selected = Some(0);
+        let original = before[0].clone();
+        state.grip_drag = Some(GripDrag {
+            index: 0,
+            kind: GripKind::End,
+            original,
+            from: Coordinate::new(40.0, 20.0),
+            to: Coordinate::new(60.0, 20.0),
+        });
+        state.finish_grip_drag();
+        let moved = state.tile.elements().to_vec();
+        assert_ne!(moved, before);
+        assert!(state.undo());
+        assert_eq!(state.tile.elements(), before.as_slice());
+        assert!(state.redo());
+        assert_eq!(state.tile.elements(), moved.as_slice());
+    }
+
+    #[test]
+    fn delete_is_one_step() {
+        let mut state = plain_state();
+        draw_line(&mut state, (20.0, 20.0), (40.0, 20.0));
+        let drawn = state.tile.elements().to_vec();
+        state.set_tool(PatternEditorTool::Select);
+        state.click_tile(Coordinate::new(30.0, 20.0));
+        state.delete_selected();
+        assert!(state.tile.elements().is_empty());
+        assert!(state.undo());
+        assert_eq!(state.tile.elements(), drawn.as_slice());
+    }
+
+    #[test]
+    fn a_line_type_change_made_in_a_frame_is_one_step() {
+        let ctx = egui::Context::default();
+        let mut state = plain_state();
+        draw_line(&mut state, (20.0, 20.0), (40.0, 20.0));
+        let continuous = state.tile.style(0);
+        let hidden = find_line(&test_lines(), "Hidden").unwrap().clone();
+        state.selected = Some(0);
+        // The Line Type dropdown writes its pick into the tile inside the frame.
+        state.tile.set_style(0, hidden.clone());
+        editor_frame(&ctx, &mut state);
+        assert!(state.undo());
+        assert_eq!(state.tile.style(0), continuous);
+        assert!(state.redo());
+        assert_eq!(state.tile.style(0), hidden);
+    }
+
+    #[test]
+    fn a_tile_resize_drag_is_one_step_and_undo_mid_drag_cancels_it() {
+        let mut state = plain_state();
+        state.begin_resize(ResizeEdge::Right);
+        state.update_resize(120.0, TileUnitPreference::Centimeters);
+        state.update_resize(150.0, TileUnitPreference::Centimeters);
+        state.finish_resize();
+        let resized = state.tile.width;
+        assert!(resized != 100.0, "the drag moved the edge");
+        assert!(state.undo());
+        assert_eq!(state.tile.width, 100.0, "the whole drag undoes at once");
+        assert!(state.redo());
+        assert_eq!(state.tile.width, resized);
+
+        let mut state = plain_state();
+        state.begin_resize(ResizeEdge::Right);
+        state.update_resize(150.0, TileUnitPreference::Centimeters);
+        assert!(state.is_resizing());
+        assert!(state.undo(), "undo during a drag takes the drag back");
+        assert!(!state.is_resizing());
+        assert_eq!(state.tile.width, 100.0);
+        assert!(!state.can_undo(), "a cancelled drag leaves no step");
+    }
+
+    #[test]
+    fn a_new_edit_after_undo_clears_redo() {
+        let mut state = plain_state();
+        draw_line(&mut state, (20.0, 20.0), (40.0, 20.0));
+        assert!(state.undo());
+        assert!(state.can_redo());
+        draw_line(&mut state, (20.0, 60.0), (40.0, 60.0));
+        assert!(
+            !state.can_redo(),
+            "editing after undo forgets the undone step"
+        );
+    }
+
+    #[test]
+    fn ctrl_z_undoes_and_ctrl_y_or_ctrl_shift_z_redo_through_the_frame() {
+        let ctx = egui::Context::default();
+        let mut state = plain_state();
+        state.set_tool(PatternEditorTool::Point);
+        state.click_tile(Coordinate::new(25.0, 25.0));
+        let command = egui::Modifiers::COMMAND;
+        editor_shortcut(&ctx, &mut state, egui::Key::Z, command);
+        assert!(state.tile.elements().is_empty(), "Ctrl+Z undoes");
+        editor_shortcut(
+            &ctx,
+            &mut state,
+            egui::Key::Z,
+            command | egui::Modifiers::SHIFT,
+        );
+        assert_eq!(state.tile.elements().len(), 1, "Ctrl+Shift+Z redoes");
+        editor_shortcut(&ctx, &mut state, egui::Key::Z, command);
+        assert!(state.tile.elements().is_empty());
+        editor_shortcut(&ctx, &mut state, egui::Key::Y, command);
+        assert_eq!(state.tile.elements().len(), 1, "Ctrl+Y redoes");
+    }
+
+    #[test]
+    fn undo_drops_a_selection_whose_element_is_gone() {
+        let mut state = plain_state();
+        draw_line(&mut state, (20.0, 20.0), (40.0, 20.0));
+        assert_eq!(state.selected, Some(0));
+        assert!(state.undo());
+        assert_eq!(state.selected, None);
+    }
+
+    #[test]
+    fn a_new_pattern_starts_with_an_empty_history() {
+        let mut state = plain_state();
+        draw_line(&mut state, (20.0, 20.0), (40.0, 20.0));
+        state.reset_to_blank("New Pattern".into());
+        assert!(!state.can_undo());
+        assert!(!state.can_redo());
+        assert!(!state.undo());
+    }
+
+    #[test]
+    fn undo_back_to_the_saved_state_reads_as_not_dirty() {
+        let mut state = plain_state();
+        state.mark_saved();
+        assert!(!state.is_dirty());
+        draw_line(&mut state, (20.0, 20.0), (40.0, 20.0));
+        assert!(state.is_dirty());
+        assert!(state.undo());
+        assert!(!state.is_dirty(), "back at the saved tile");
+        assert!(state.redo());
+        assert!(state.is_dirty());
+    }
+
+    #[test]
+    fn undo_and_redo_recompute_the_cannot_repeat_warning() {
+        let mut state = plain_state();
+        draw_line(&mut state, (10.0, 10.0), (13.7, 97.3));
+        let steep = validate_exportable(&state.tile, state.tile.width, state.tile.height);
+        assert!(
+            !steep.is_empty(),
+            "the steep line cannot repeat across the tile"
+        );
+        assert_eq!(state.invalid_line_indices(), steep.as_slice());
+        assert!(state.undo());
+        assert!(
+            state.invalid_line_indices().is_empty(),
+            "no line, no warning"
+        );
+        assert!(state.redo());
+        assert_eq!(state.invalid_line_indices(), steep.as_slice());
     }
 }
 
