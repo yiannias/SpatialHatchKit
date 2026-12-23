@@ -866,6 +866,13 @@ impl PatternEditorState {
     }
 
     fn assist_point(&self, point: Coordinate) -> Coordinate {
+        // An object snap near the raw pointer beats grid snap, which applies
+        // only when no object snap is in reach.
+        if self.assists.object_snap {
+            if let Some(snap) = self.tile.nearest_point_snap(point, self.snap_reach_mm()) {
+                return snap;
+            }
+        }
         let mut point = point;
         if self.assists.grid_snap {
             point = self.snap_to_grid(point);
@@ -879,6 +886,14 @@ impl PatternEditorState {
     /// The far end of a line started at `start`: the assists above plus ortho
     /// and angle snap, which need an anchor.
     fn assist_line_end(&self, start: Coordinate, cursor: Coordinate) -> Coordinate {
+        // An object snap near the raw pointer beats ortho, angle snap and grid
+        // snap, even when the line's angle then cannot repeat (the red warning
+        // shows that).
+        if self.assists.object_snap {
+            if let Some(snap) = self.tile.nearest_point_snap(cursor, self.snap_reach_mm()) {
+                return snap;
+            }
+        }
         let mut end = cursor;
         if self.assists.grid_snap {
             end = self.snap_to_grid(end);
@@ -955,6 +970,7 @@ impl PatternEditorState {
         for index in first_new..self.tile.elements().len() {
             self.tile.set_style(index, style.clone());
         }
+        self.refresh_untileable_lines();
         self.continuation_ready_at = self
             .tile
             .boundary_points()
@@ -970,6 +986,7 @@ impl PatternEditorState {
         };
         if self.tile.remove(index).is_some() {
             self.error = None;
+            self.refresh_untileable_lines();
             self.continuation_ready_at = self
                 .tile
                 .boundary_points()
@@ -1072,6 +1089,7 @@ impl PatternEditorState {
                     ) {
                         Ok(tile) => {
                             self.tile = tile;
+                            self.refresh_untileable_lines();
                             self.continuation_ready_at = self
                                 .tile
                                 .boundary_points()
@@ -1126,6 +1144,7 @@ impl PatternEditorState {
                     ) {
                         Ok(tile) => {
                             self.tile = tile;
+                            self.refresh_untileable_lines();
                             self.continuation_ready_at = self
                                 .tile
                                 .boundary_points()
@@ -1196,6 +1215,14 @@ impl PatternEditorState {
         }
     }
 
+    /// Recomputes the untileable-line warning for the tile as it stands: the
+    /// same check export and resize use, run after every line edit so the red
+    /// lines show as soon as a line is drawn and clear when none is left.
+    fn refresh_untileable_lines(&mut self) {
+        self.resize_invalid_lines =
+            validate_exportable(&self.tile, self.tile.width, self.tile.height);
+    }
+
     fn add_one(&mut self, element: TileElement) {
         let old_point_count = self.tile.boundary_points().len();
         if self.tile.try_add(element).is_err() {
@@ -1204,6 +1231,7 @@ impl PatternEditorState {
             self.selected = Some(self.tile.elements().len() - 1);
             self.tile
                 .set_style(self.tile.elements().len() - 1, self.creation_style.clone());
+            self.refresh_untileable_lines();
             let points = self.tile.boundary_points();
             self.continuation_ready_at.truncate(old_point_count);
             let ready = Instant::now() + BOUNDARY_DOT_DELAY;
@@ -3114,19 +3142,16 @@ fn untileable_lines_message(count: usize) -> String {
     )
 }
 
+/// The object snap for `point`: the nearest point snap in reach (boundary
+/// points, ends, midpoints, centers, crossings), else the plain clamp onto a
+/// tile edge line.
 fn snap_to_existing_boundary(
     tile: &PatternTile,
     mut point: Coordinate,
     tolerance: f64,
 ) -> Coordinate {
-    if let Some(snap) = tile.nearest_snap_point(point, tolerance) {
-        return snap.point;
-    }
-    if let Some(vertex) = tile.nearest_element_end(point, tolerance) {
-        return vertex;
-    }
-    if let Some(midpoint) = tile.nearest_element_midpoint(point, tolerance) {
-        return midpoint;
+    if let Some(snap) = tile.nearest_point_snap(point, tolerance) {
+        return snap;
     }
     if point.x().abs() <= tolerance {
         point = Coordinate::new(0.0, point.y());
