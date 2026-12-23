@@ -4733,6 +4733,24 @@ mod existing_pattern_tests {
         let ctx = egui::Context::default();
         let mut library = library_with_tile();
         library.patterns[0].source_tile = None;
+        // The old fixture became convertible once the arc families were fixed, so use two families that share no tile.
+        let angle = 2f64.sqrt().atan2(1.0);
+        library.patterns[0].def = crate::model::fill::FillPatternDef {
+            lines: vec![
+                crate::model::fill::FillPatternLine {
+                    angle: 0.0,
+                    origin: Coordinate::new(0.0, 0.0),
+                    offset: Coordinate::new(0.0, 1.0),
+                    dash_lengths: Vec::new(),
+                },
+                crate::model::fill::FillPatternLine {
+                    angle,
+                    origin: Coordinate::new(0.0, 0.0),
+                    offset: Coordinate::new(-angle.sin(), angle.cos()),
+                    dash_lengths: Vec::new(),
+                },
+            ],
+        };
         for name in ["Drawn Tile", "Missing"] {
             reset(&ctx);
             let output = render(&ctx, Some(name), &library);
