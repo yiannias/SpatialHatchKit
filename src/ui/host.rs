@@ -228,17 +228,19 @@ pub trait HatchHost {
     fn pat_description(&self) -> &str;
 
     /// Paints the monochrome glyph for `key` into `rect` in `color`. Returns
-    /// `false` when the host has no art for `key`, and the caller falls back
-    /// to its own letter glyph. The default has no art.
+    /// `false` when there is no art for `key`, and the caller falls back to
+    /// its own letter glyph. The default draws the shared kit icon for `key`
+    /// from `spatial_ui_kit::tool_icons`, so a host gets the standard art
+    /// unless it overrides this method with its own.
     fn glyph(
         &self,
-        _painter: &Painter,
+        painter: &Painter,
         _ctx: &Context,
-        _rect: Rect,
-        _key: &str,
-        _color: Color32,
+        rect: Rect,
+        key: &str,
+        color: Color32,
     ) -> bool {
-        false
+        spatial_ui_kit::tool_icons::draw(painter, rect, key, color)
     }
 
     /// Draws the four drawing-assist toggles and returns which were clicked.
@@ -409,6 +411,34 @@ mod tests {
         }
     }
 
+    /// Counts the shapes a glyph call paints on a fresh layer, so a test can
+    /// tell a drawn icon from a `false` that paints nothing.
+    fn glyph_shape_count(key: &str) -> (bool, usize) {
+        let host = host();
+        let ctx = Context::default();
+        let layer = egui::LayerId::new(egui::Order::Foreground, egui::Id::unique(key));
+        let painter = Painter::new(ctx.clone(), layer, Rect::EVERYTHING);
+        let rect = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(24.0, 24.0));
+        let drawn = host.glyph(&painter, &ctx, rect, key, Color32::WHITE);
+        let count = ctx.graphics(|g| g.get(layer).map_or(0, |list| list.all_entries().count()));
+        (drawn, count)
+    }
+
+    #[test]
+    fn default_glyph_draws_kit_icons() {
+        for key in ["line", "trim"]
+            .into_iter()
+            .chain(ARC_MODE_ITEMS.iter().map(|item| item.0))
+        {
+            let (drawn, count) = glyph_shape_count(key);
+            assert!(drawn, "default glyph returned false for {key}");
+            assert!(count > 0, "default glyph painted nothing for {key}");
+        }
+        let (drawn, count) = glyph_shape_count("no.such.key");
+        assert!(!drawn, "unknown key should return false");
+        assert_eq!(count, 0, "unknown key should paint nothing");
+    }
+
     #[test]
     fn default_host_methods() {
         let host = host();
@@ -427,7 +457,7 @@ mod tests {
 
         let ctx = Context::default();
         let painter = Painter::new(ctx.clone(), egui::LayerId::background(), Rect::EVERYTHING);
-        assert!(!host.glyph(&painter, &ctx, Rect::EVERYTHING, "arc", Color32::WHITE));
+        assert!(!host.glyph(&painter, &ctx, Rect::EVERYTHING, "no.such.key", Color32::WHITE));
         assert!(!host.paint_thumbnail(&painter, Rect::EVERYTHING, &entry()));
         assert_eq!(host.delete_blocker("Test"), None);
         assert!(!host.can_export_dwg());
