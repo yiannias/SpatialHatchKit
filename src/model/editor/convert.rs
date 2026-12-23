@@ -213,10 +213,21 @@ fn circular_diff_mod_pi(a: f64, b: f64) -> f64 {
 
 fn chord_direction_exportable(p0: Coordinate, p1: Coordinate, width: f64, height: f64) -> bool {
     let d = (p1.x() - p0.x(), p1.y() - p0.y());
-    if d.0.hypot(d.1) < 1e-9 {
+    let len = d.0.hypot(d.1);
+    if len < 1e-9 {
         return true; // degenerate (zero-length) -- nothing to export, don't block on it
     }
-    is_direction_exportable(d, width, height, EXPORTABLE_MAX_K)
+    // The angle test expects a unit direction. A raw chord vector would make
+    // the tolerance depend on the chord length. The test is exact, not the
+    // loose lattice tolerance, so the stepper only keeps chords that repeat.
+    commensurate_lattice_vector_within(
+        (d.0 / len, d.1 / len),
+        width,
+        height,
+        EXPORTABLE_MAX_K,
+        EXACT_ANGLE_RAD,
+    )
+    .is_some()
 }
 
 /// How many of `dirs` `find_bridge` tries per endpoint before giving up on
@@ -474,6 +485,25 @@ pub(crate) fn commensurate_lattice_vector(
     height: f64,
     max_k: i32,
 ) -> Option<(f64, f64)> {
+    commensurate_lattice_vector_within(direction, width, height, max_k, ANGLE_EPSILON_RAD)
+}
+
+/// Angle tolerance for a direction to count as exactly commensurate. A
+/// chord that matches a lattice vector only within `ANGLE_EPSILON_RAD` has a
+/// period vector that is slightly off its own direction. That error grows
+/// with the period, so over a long period the family misses the tile
+/// lattice (a 0.01 mm circle has periods near 2000 mm).
+const EXACT_ANGLE_RAD: f64 = 1e-9;
+
+/// [`commensurate_lattice_vector`] with the angle tolerance given. The
+/// direction must be a unit vector; the parallel test assumes one.
+fn commensurate_lattice_vector_within(
+    direction: (f64, f64),
+    width: f64,
+    height: f64,
+    max_k: i32,
+    tolerance_rad: f64,
+) -> Option<(f64, f64)> {
     let mut best: Option<(i32, i32)> = None;
     for r in -max_k..=max_k {
         for s in -max_k..=max_k {
@@ -491,7 +521,7 @@ pub(crate) fn commensurate_lattice_vector(
             // to some display precision), tight enough not to false-match
             // unrelated angles.
             let cross = direction.0 * v.1 - direction.1 * v.0;
-            if (cross / len).abs() > 2e-4 {
+            if (cross / len).abs() > tolerance_rad {
                 continue;
             }
             let score = r.abs() + s.abs();
@@ -606,7 +636,17 @@ fn chord_to_family(chord: &Chord, width: f64, height: f64) -> FillPatternLine {
     let direction = (dx / chord_len, dy / chord_len);
     let angle = dy.atan2(dx);
 
-    let lattice = commensurate_lattice_vector(direction, width, height, EXPORTABLE_MAX_K);
+    // An exact match first: its period vector is exactly parallel to the
+    // chord. The loose match is only a fallback for chords that were not
+    // made exact (a line drawn at a nearly exportable angle).
+    let lattice = commensurate_lattice_vector_within(
+        direction,
+        width,
+        height,
+        EXPORTABLE_MAX_K,
+        EXACT_ANGLE_RAD,
+    )
+    .or_else(|| commensurate_lattice_vector(direction, width, height, EXPORTABLE_MAX_K));
 
     let axis_a = (width, 0.0);
     let axis_b = (0.0, height);

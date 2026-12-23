@@ -949,4 +949,126 @@ mod tests {
         assert!(tile.elements().len() <= MAX_DASH_ELEMENTS);
         import_round_trip(&without_dashes(&source));
     }
+
+    /// A tile of the common 8 x 4 inch size with the given drawn elements.
+    fn inch_tile(elements: Vec<TileElement>) -> PatternTile {
+        let mut tile = PatternTile::new_rectangular(203.2, 101.6);
+        for element in elements {
+            tile.try_add(element).expect("element fits the tile");
+        }
+        tile
+    }
+
+    /// Exports `tile` to lines, imports them back, and checks the reopened
+    /// tile draws the same points over one tile and a 3 x 3 block.
+    fn reopen_round_trip(label: &str, tile: &PatternTile) -> PatternTile {
+        reopen_round_trip_at(label, tile, DEFAULT_CHORD_TOLERANCE_MM)
+    }
+
+    /// Like [`reopen_round_trip`], with the arc chord tolerance given.
+    fn reopen_round_trip_at(label: &str, tile: &PatternTile, tolerance_mm: f64) -> PatternTile {
+        let source = to_fill_pattern_def(tile, tolerance_mm);
+        let reopened = tile_from_fill_pattern_def(&source)
+            .unwrap_or_else(|e| panic!("{label}: reopen failed with {e:?}: {e}"));
+        eprintln!(
+            "{label}: reopened {} x {} mm with {} elements",
+            reopened.width,
+            reopened.height,
+            reopened.elements().len()
+        );
+        let copy = to_fill_pattern_def(&reopened, tolerance_mm);
+        let (w, h) = (reopened.width, reopened.height);
+        assert_same_drawing(&source, &copy, w, h);
+        assert_same_drawing(&source, &copy, 3.0 * w, 3.0 * h);
+        reopened
+    }
+
+    #[test]
+    fn fine_tolerance_circle_reopens_at_the_eight_by_four_inch_size() {
+        // A 0.01 mm chord tolerance steps the circle into 900 chords. Some
+        // of them used to come out just off every exportable direction, so
+        // no rectangular tile could repeat them.
+        let tile = inch_tile(vec![TileElement::Arc {
+            center: Coordinate::new(101.6, 50.8),
+            radius: 30.0,
+            start_angle: 0.0,
+            end_angle: std::f64::consts::TAU,
+        }]);
+        let reopened = reopen_round_trip_at("circle r30 at 0.01 mm", &tile, 0.01);
+        assert!((reopened.width - 203.2).abs() < 1e-6);
+        assert!((reopened.height - 101.6).abs() < 1e-6);
+    }
+
+    #[test]
+    fn circle_tile_reopens_at_the_eight_by_four_inch_size() {
+        let tile = inch_tile(vec![TileElement::Arc {
+            center: Coordinate::new(101.6, 50.8),
+            radius: 30.0,
+            start_angle: 0.0,
+            end_angle: std::f64::consts::TAU,
+        }]);
+        reopen_round_trip("circle r30", &tile);
+    }
+
+    #[test]
+    fn fine_tolerance_circle_and_slope_line_reopen_together() {
+        let tile = inch_tile(vec![
+            TileElement::Arc {
+                center: Coordinate::new(101.6, 50.8),
+                radius: 30.0,
+                start_angle: 0.0,
+                end_angle: std::f64::consts::TAU,
+            },
+            TileElement::Line {
+                p0: Coordinate::new(0.0, 0.0),
+                p1: Coordinate::new(203.2, 40.64),
+            },
+        ]);
+        let reopened = reopen_round_trip_at("circle plus slope at 0.01 mm", &tile, 0.01);
+        assert!((reopened.width - 203.2).abs() < 1e-6);
+        assert!((reopened.height - 101.6).abs() < 1e-6);
+    }
+
+    #[test]
+    fn steep_slope_line_reopens_at_the_eight_by_four_inch_size() {
+        // Slope 1:5 across the whole tile width.
+        let tile = inch_tile(vec![TileElement::Line {
+            p0: Coordinate::new(0.0, 0.0),
+            p1: Coordinate::new(203.2, 40.64),
+        }]);
+        reopen_round_trip("slope 1:5", &tile);
+    }
+
+    #[test]
+    fn circle_and_slope_line_together_reopen() {
+        let tile = inch_tile(vec![
+            TileElement::Arc {
+                center: Coordinate::new(101.6, 50.8),
+                radius: 30.0,
+                start_angle: 0.0,
+                end_angle: std::f64::consts::TAU,
+            },
+            TileElement::Line {
+                p0: Coordinate::new(0.0, 0.0),
+                p1: Coordinate::new(203.2, 40.64),
+            },
+        ]);
+        reopen_round_trip("circle plus slope 1:5", &tile);
+    }
+
+    #[test]
+    fn straight_axis_lines_still_reopen_at_the_eight_by_four_inch_size() {
+        let tile = inch_tile(vec![
+            TileElement::Line {
+                p0: Coordinate::new(0.0, 25.4),
+                p1: Coordinate::new(203.2, 25.4),
+            },
+            TileElement::Line {
+                p0: Coordinate::new(50.8, 0.0),
+                p1: Coordinate::new(50.8, 101.6),
+            },
+        ]);
+        let reopened = reopen_round_trip("axis lines", &tile);
+        assert_eq!((reopened.width, reopened.height), (203.2, 101.6));
+    }
 }
