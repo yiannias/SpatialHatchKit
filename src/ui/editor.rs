@@ -2795,17 +2795,18 @@ fn render_viewport_impl(
         );
         body.name(ui, &state.name);
         areas = body.side(ui, |ui| {
-            state.copy_notice_block(ui, catalog, req.retargets);
-            // The list's notice (a refused rename, a blocked delete, an
-            // import) wraps here rather than being cut in the footer.
-            if let Some(notice) = &list_notice {
-                let (text, ink) = match notice {
-                    Ok(text) => (text.as_str(), ui.visuals().weak_text_color()),
-                    Err(text) => (text.as_str(), ui.visuals().error_fg_color),
-                };
-                ui.label(egui::RichText::new(text).color(ink));
-            }
-            state.show(ui, host, units)
+            let areas = state.show(ui, host, units);
+            // The notices float over the canvas's top edge, after the canvas
+            // is laid out, so they never push the canvas or the preview down.
+            notices_over_canvas(
+                ui,
+                &mut state,
+                catalog,
+                req.retargets,
+                list_notice.as_ref(),
+                areas.1,
+            );
+            areas
         });
         #[cfg(test)]
         ui.data_mut(|d| {
@@ -2841,6 +2842,63 @@ fn render_viewport_impl(
     ctx.data_mut(|data| data.insert_temp(egui::Id::unique(SESSION_ID), (session_key, state)));
     wake_for_events(&ctx, &events);
     HatchViewportOutput { events, zoom }
+}
+
+/// The copy notice and the list's notice, drawn as a card over the top of the
+/// canvas, just under the mini-ribbon. The card takes no room in the layout,
+/// so the canvas stays put with or without a notice. It is drawn after the
+/// canvas, so its own buttons take clicks and the rest of the card does not
+/// hide the canvas's pointer. Long text wraps, and the card scrolls if it is
+/// taller than the canvas.
+///
+/// This is drawn on the side's own layer, not in an `egui::Area`: an Area
+/// paints nothing on its first frame (egui's sizing pass), so a notice would
+/// be missing from the very first frame.
+fn notices_over_canvas(
+    ui: &mut egui::Ui,
+    state: &mut PatternEditorState,
+    catalog: &dyn PatternCatalog,
+    retargets: bool,
+    list_notice: Option<&Result<String, String>>,
+    canvas: egui::Rect,
+) {
+    let has_copy_notice = state.document_name.is_none() && state.copy_notice.is_some();
+    if !has_copy_notice && list_notice.is_none() {
+        return;
+    }
+    let top = canvas.top() + state.tile_fit_top_inset.max(0.0) + 8.0;
+    let card = egui::Rect::from_min_max(
+        egui::pos2(canvas.left() + 8.0, top),
+        egui::pos2(canvas.right() - 8.0, canvas.bottom() - 8.0),
+    );
+    let inner_width = (card.width() - 16.0).max(120.0);
+    let inner_height = (card.height() - 16.0).max(40.0);
+    let visuals = ui.visuals().clone();
+    let mut card_ui = ui.new_child(egui::UiBuilder::new().max_rect(card));
+    egui::Frame::new()
+        .fill(visuals.window_fill)
+        .stroke(visuals.window_stroke)
+        .corner_radius(egui::CornerRadius::same(6))
+        .inner_margin(egui::Margin::same(8))
+        .show(&mut card_ui, |ui| {
+            ui.set_width(inner_width);
+            egui::ScrollArea::vertical()
+                .max_height(inner_height)
+                .show(ui, |ui| {
+                    if has_copy_notice {
+                        state.copy_notice_block(ui, catalog, retargets);
+                    }
+                    // The list's notice (a refused rename, a blocked delete,
+                    // an import) wraps here too.
+                    if let Some(notice) = list_notice {
+                        let (text, ink) = match notice {
+                            Ok(text) => (text.as_str(), visuals.weak_text_color()),
+                            Err(text) => (text.as_str(), visuals.error_fg_color),
+                        };
+                        ui.label(egui::RichText::new(text).color(ink));
+                    }
+                });
+        });
 }
 
 /// Makes the host see `events` now. The editor normally runs in its own
@@ -5143,6 +5201,64 @@ mod existing_pattern_tests {
             "the canvas sits 14 inside the side: {:?} in {:?}",
             drawn.canvas,
             side
+        );
+    }
+
+    /// A notice above the canvas used to push the canvas down, so a click made
+    /// right after the notice appeared could land in the wrong place. The
+    /// notice now floats over the canvas's top edge, so the canvas is in the
+    /// same place with and without one.
+    #[test]
+    fn a_notice_does_not_move_the_tile_canvas() {
+        let plain_ctx = egui::Context::default();
+        plain_ctx.set_pixels_per_point(1.0);
+        run_mock(
+            &plain_ctx,
+            request_for(Some("Drawn Tile"), false),
+            &library_with_tile(),
+            3,
+            Vec::new(),
+        );
+        let without = drawn(&plain_ctx).canvas;
+
+        // Same pattern with no drawn tile: the editor shows its copy notice.
+        // Two families that share no tile, as in the fallback test above.
+        let mut library = library_with_tile();
+        library.patterns[0].source_tile = None;
+        let angle = 2f64.sqrt().atan2(1.0);
+        library.patterns[0].def = crate::model::fill::FillPatternDef {
+            lines: vec![
+                crate::model::fill::FillPatternLine {
+                    angle: 0.0,
+                    origin: Coordinate::new(0.0, 0.0),
+                    offset: Coordinate::new(0.0, 1.0),
+                    dash_lengths: Vec::new(),
+                },
+                crate::model::fill::FillPatternLine {
+                    angle,
+                    origin: Coordinate::new(0.0, 0.0),
+                    offset: Coordinate::new(-angle.sin(), angle.cos()),
+                    dash_lengths: Vec::new(),
+                },
+            ],
+        };
+        let noticed_ctx = egui::Context::default();
+        noticed_ctx.set_pixels_per_point(1.0);
+        let output = run_mock(
+            &noticed_ctx,
+            request_for(Some("Drawn Tile"), false),
+            &library,
+            3,
+            Vec::new(),
+        );
+        assert!(
+            visible_text(&output).contains("cannot be turned into a drawn tile"),
+            "the notice is on screen"
+        );
+        let with = drawn(&noticed_ctx).canvas;
+        assert_eq!(
+            without, with,
+            "the canvas must not move when a notice appears"
         );
     }
 
