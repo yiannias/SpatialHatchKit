@@ -72,6 +72,9 @@ const SNAP_WINDOW_MM: f64 = 0.05;
 pub const MAX_TILE_MM: f64 = 400.0;
 /// Most lines a converted tile may hold.
 pub const MAX_CHORDS: usize = 600;
+/// Most (width, height) pairs the tile search may check. Each pair is tested
+/// against every family, so this bounds the search's work.
+pub const MAX_CANDIDATE_PAIRS: usize = 250_000;
 /// Most elements a tile may hold when any family is dashed. A dashed tile
 /// draws one element per dash, so a dash that is tiny next to the tile hits
 /// this limit quickly.
@@ -325,7 +328,7 @@ fn dedup(mut values: Vec<f64>) -> Vec<f64> {
     values
 }
 
-fn candidate_tiles(fams: &[Family], repeat: Repeat) -> Vec<(f64, f64)> {
+fn candidate_tiles(fams: &[Family], repeat: Repeat) -> Result<Vec<(f64, f64)>, CopyTileError> {
     let edges = |axis: (f64, f64)| {
         let raw: Vec<f64> = fams
             .iter()
@@ -359,6 +362,14 @@ fn candidate_tiles(fams: &[Family], repeat: Repeat) -> Vec<(f64, f64)> {
     if heights.is_empty() {
         heights = widths.clone();
     }
+    // Every pair is checked against every family, so the pair count is the
+    // work. A rounded file's tolerance grows with the tile size, which lets
+    // nearly every grid value pass, and the pairs then grow with the square
+    // of the grid (11 million for ANSI31 at 6 decimals). Past the budget the
+    // search is given up, as too large to search, and the next pass runs.
+    if widths.len().saturating_mul(heights.len()) > MAX_CANDIDATE_PAIRS {
+        return Err(CopyTileError::TooLarge);
+    }
     let mut pairs: Vec<(f64, f64)> = widths
         .iter()
         .flat_map(|w| heights.iter().map(move |h| (*w, *h)))
@@ -382,7 +393,7 @@ fn candidate_tiles(fams: &[Family], repeat: Repeat) -> Vec<(f64, f64)> {
             .then(round(b).cmp(&round(a)))
             .then((a.0 * a.1).partial_cmp(&(b.0 * b.1)).unwrap())
     });
-    pairs
+    Ok(pairs)
 }
 
 /// Clips the infinite line `normal . p = c` to `[0,w] x [0,h]`.
@@ -682,7 +693,7 @@ fn exact_tile(def: &FillPatternDef, repeat: Repeat) -> Result<PatternTile, CopyT
     } else {
         MAX_CHORDS
     };
-    let candidates = candidate_tiles(&fams, repeat);
+    let candidates = candidate_tiles(&fams, repeat)?;
     if candidates.is_empty() {
         return Err(CopyTileError::NoCommonTile);
     }
@@ -1501,3 +1512,6 @@ mod tests {
         assert_eight_by_four("circle at 7 decimals", &tile);
     }
 }
+
+#[cfg(test)]
+mod fine_pattern_tests;
