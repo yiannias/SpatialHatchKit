@@ -459,7 +459,7 @@ pub(super) fn show(
         egui::Popup::menu(&export).show(|ui| editor.export_menu(ui, host));
     }
 
-    prompts(&ctx, &mut st, editor, events);
+    prompts(&ctx, &mut st, editor, events, host);
     let notice = st.notice.clone();
     store(&ctx, st);
     notice
@@ -579,6 +579,7 @@ fn prompts(
     st: &mut ListState,
     editor: &mut PatternEditorState,
     events: &mut Vec<HatchEvent>,
+    host: &dyn HatchHost,
 ) {
     if let Some(target) = st.guard.asking().cloned() {
         let mut choice = None;
@@ -630,9 +631,7 @@ fn prompts(
         let mut answer = None;
         modal(ctx, "hatch_list_delete", |ui| {
             ui.heading("Delete pattern");
-            ui.label(format!(
-                "Delete '{name}' from this drawing's hatch patterns? Undo brings it back."
-            ));
+            ui.label(host.delete_question(&name));
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 if pill_button(ui, true, "Delete", APPLY_FILL).clicked() {
@@ -809,6 +808,79 @@ mod tests {
         fn delete_blocker(&self, name: &str) -> Option<String> {
             (name == "Brick").then(|| "Brick is used by 1 fill".to_owned())
         }
+    }
+
+    /// A host that words its own delete question.
+    struct NamedQuestionHost;
+
+    impl HatchHost for NamedQuestionHost {
+        fn theme(&self) -> HatchTheme {
+            TestHost.theme()
+        }
+
+        fn line_patterns(&self) -> &[LinePattern] {
+            &[]
+        }
+
+        fn pattern_unit(&self) -> PatternUnit {
+            PatternUnit::Millimeters
+        }
+
+        fn pat_description(&self) -> &str {
+            ""
+        }
+
+        fn delete_question(&self, name: &str) -> String {
+            format!("Host asks about {name}.")
+        }
+    }
+
+    /// Every text string painted in `shapes`, one per line.
+    fn painted_text(shapes: &[egui::epaint::ClippedShape]) -> String {
+        fn walk(shape: &egui::Shape, out: &mut String) {
+            match shape {
+                egui::Shape::Text(text) => {
+                    out.push_str(text.galley.text());
+                    out.push('\n');
+                }
+                egui::Shape::Vec(inner) => inner.iter().for_each(|s| walk(s, out)),
+                _ => {}
+            }
+        }
+        let mut out = String::new();
+        for clipped in shapes {
+            walk(&clipped.shape, &mut out);
+        }
+        out
+    }
+
+    #[test]
+    fn delete_box_paints_what_the_host_says() {
+        let ctx = egui::Context::default();
+        ctx.set_pixels_per_point(1.0);
+        let mut st = ListState {
+            confirm_delete: Some("Brick".into()),
+            ..Default::default()
+        };
+        let mut editor = PatternEditorState::default();
+        let mut events = Vec::new();
+        // Two frames: a window is placed on the first and painted on the second.
+        let mut text = String::new();
+        for _ in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(600.0, 500.0),
+                )),
+                ..Default::default()
+            };
+            let mut frame = ctx.run_ui(input, |ui| {
+                prompts(ui.ctx(), &mut st, &mut editor, &mut events, &NamedQuestionHost);
+            });
+            text = painted_text(&frame.shapes);
+            frame.textures_delta.clear();
+        }
+        assert!(text.contains("Host asks about Brick."), "{text}");
     }
 
     #[test]

@@ -301,6 +301,13 @@ pub trait HatchHost {
         None
     }
 
+    /// The question the Delete box asks before it removes pattern `name`. The
+    /// default is the kit's own wording; a host overrides it to name its own
+    /// document or undo.
+    fn delete_question(&self, name: &str) -> String {
+        format!("Delete '{name}' from this drawing's hatch patterns? Undo brings it back.")
+    }
+
     /// Whether the host can write a DWG for a pattern. The editor offers
     /// Export to DWG only when this is `true`.
     fn can_export_dwg(&self) -> bool {
@@ -437,6 +444,14 @@ mod tests {
         let (drawn, count) = glyph_shape_count("no.such.key");
         assert!(!drawn, "unknown key should return false");
         assert_eq!(count, 0, "unknown key should paint nothing");
+    }
+
+    #[test]
+    fn default_delete_question_is_todays_sentence() {
+        assert_eq!(
+            host().delete_question("Brick"),
+            "Delete 'Brick' from this drawing's hatch patterns? Undo brings it back."
+        );
     }
 
     #[test]
