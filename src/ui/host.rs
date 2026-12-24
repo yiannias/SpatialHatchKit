@@ -227,6 +227,14 @@ pub trait HatchHost {
     /// app that made it.
     fn pat_description(&self) -> &str;
 
+    /// Whether the Line tool may move a free start point so that a line ending
+    /// on an object snap runs at an angle the tile can repeat. Only applies
+    /// with Polar on and Ortho off. The default keeps the start where it was
+    /// clicked, so the line stays red when its angle cannot repeat.
+    fn free_line_start_moves(&self) -> bool {
+        false
+    }
+
     /// Paints the monochrome glyph for `key` into `rect` in `color`. Returns
     /// `false` when there is no art for `key`, and the caller falls back to
     /// its own letter glyph. The default draws the shared kit icon for `key`

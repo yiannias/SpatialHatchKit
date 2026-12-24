@@ -454,6 +454,12 @@ pub struct PatternEditorState {
     /// answered successfully. An Apply that fails leaves the editor open.
     close_after_apply: bool,
     pending_points: Vec<Coordinate>,
+    /// Whether the pending line's start was placed free: no assist moved it
+    /// and it does not lie on a tile edge. Only a free start may move.
+    pending_start_free: bool,
+    /// The host allows a free Line start to move. Set from the host each frame
+    /// in `show`.
+    free_line_start_moves: bool,
     gesture: PointerGesture,
     resize_origin: Option<PatternTile>,
     preview_snapshot: Option<PatternTile>,
@@ -573,6 +579,8 @@ impl PatternEditorState {
             apply_in_flight: false,
             close_after_apply: false,
             pending_points: Vec::new(),
+            pending_start_free: false,
+            free_line_start_moves: false,
             gesture: PointerGesture::None,
             resize_origin: None,
             preview_snapshot: None,
@@ -922,6 +930,7 @@ impl PatternEditorState {
     /// Drops any half-placed element, such as a line with one point set.
     pub fn cancel_pending_element(&mut self) {
         self.pending_points.clear();
+        self.pending_start_free = false;
     }
 
     /// The four assist toggles, bottom-right of the canvas, laid out like the
@@ -1001,13 +1010,15 @@ impl PatternEditorState {
 
     /// The far end of a line started at `start`: the assists above plus ortho
     /// and angle snap, which need an anchor.
-    fn assist_line_end(&self, start: Coordinate, cursor: Coordinate) -> Coordinate {
+    ///
+    /// Also returns whether the end is the nearest-point object snap.
+    fn assist_line_end(&self, start: Coordinate, cursor: Coordinate) -> (Coordinate, bool) {
         // An object snap near the raw pointer beats ortho, angle snap and grid
         // snap, even when the line's angle then cannot repeat (the red warning
         // shows that).
         if self.assists.object_snap {
             if let Some(snap) = self.tile.nearest_point_snap(cursor, self.snap_reach_mm()) {
-                return snap;
+                return (snap, true);
             }
         }
         let mut end = cursor;
@@ -1043,7 +1054,55 @@ impl PatternEditorState {
                 end = snapped;
             }
         }
-        end
+        (end, false)
+    }
+
+    /// The start and end a line from `start` to `cursor` is previewed and
+    /// committed with. Both call this, so they always match. A free start may
+    /// move (see `repeating_line_start`) when the line ends on a nearest-point
+    /// object snap at an angle the tile cannot repeat, the host allows it, and
+    /// Polar is on with Ortho off.
+    fn line_start_and_end(
+        &self,
+        start: Coordinate,
+        cursor: Coordinate,
+        start_free: bool,
+    ) -> (Coordinate, Coordinate) {
+        let (end, from_point_snap) = self.assist_line_end(start, cursor);
+        let may_move = start_free
+            && from_point_snap
+            && self.free_line_start_moves
+            && self.assists.angle_snap
+            && !self.assists.ortho;
+        if !may_move {
+            return (start, end);
+        }
+        match repeating_line_start(&self.tile, start, end, self.assists.angle_cone_deg) {
+            Some(moved) => (moved, end),
+            None => (start, end),
+        }
+    }
+
+    /// Whether a first click is free. It is not free when grid snap is on,
+    /// when object snap finds an existing point in reach, or when the
+    /// boundary snap would move the click. This holds even if the click lands
+    /// exactly on the target, so the snap still counts as a snap. A click that
+    /// moved, or that lies on a tile edge, is not free either.
+    fn start_is_free(&self, raw: Coordinate, assisted: Coordinate) -> bool {
+        let eps = crate::model::editor::BOUNDARY_EPSILON_MM;
+        let reach = self.snap_reach_mm();
+        let snap_in_play = self.assists.grid_snap
+            || (self.assists.object_snap
+                && (self.tile.nearest_point_snap(raw, reach).is_some()
+                    || snap_to_existing_boundary(&self.tile, raw, reach) != raw));
+        let moved = (raw.x() - assisted.x()).hypot(raw.y() - assisted.y()) > eps;
+        let (x, y) = (assisted.x(), assisted.y());
+        let (w, h) = (self.tile.width, self.tile.height);
+        let on_vertical_edge =
+            (x.abs() <= eps || (x - w).abs() <= eps) && y >= -eps && y <= h + eps;
+        let on_horizontal_edge =
+            (y.abs() <= eps || (y - h).abs() <= eps) && x >= -eps && x <= w + eps;
+        !snap_in_play && !moved && !on_vertical_edge && !on_horizontal_edge
     }
 
     /// The grip of the selected element under screen position `pos`, if any.
@@ -1162,6 +1221,7 @@ impl PatternEditorState {
                 .map(|(index, _)| index);
             return;
         }
+        let raw_point = point;
         let point = self.assist_point(point);
         match self.tool {
             PatternEditorTool::Move
@@ -1284,7 +1344,8 @@ impl PatternEditorState {
             PatternEditorTool::Select => {}
             PatternEditorTool::Line => {
                 if let Some(start) = self.pending_points.first().copied() {
-                    let end = self.assist_line_end(start, point);
+                    let (start, end) =
+                        self.line_start_and_end(start, point, self.pending_start_free);
                     if (end.x() - start.x()).hypot(end.y() - start.y())
                         <= crate::model::editor::BOUNDARY_EPSILON_MM
                     {
@@ -1293,7 +1354,9 @@ impl PatternEditorState {
                         self.add_element(TileElement::Line { p0: start, p1: end });
                     }
                     self.pending_points.clear();
+                    self.pending_start_free = false;
                 } else {
+                    self.pending_start_free = self.start_is_free(raw_point, point);
                     self.pending_points.push(point);
                 }
             }
@@ -1390,11 +1453,8 @@ impl PatternEditorState {
                 points: points.to_vec(),
             }),
             (PatternEditorTool::Line, [start]) => {
-                let end = self.assist_line_end(*start, point);
-                (end != *start).then_some(TileElement::Line {
-                    p0: *start,
-                    p1: end,
-                })
+                let (start, end) = self.line_start_and_end(*start, point, self.pending_start_free);
+                (end != start).then_some(TileElement::Line { p0: start, p1: end })
             }
             // One click so far: the radius or chord the arc will be built on.
             (PatternEditorTool::Arc, [first]) => (point != *first).then_some(TileElement::Line {
@@ -1746,6 +1806,7 @@ impl PatternEditorState {
         host: &dyn HatchHost,
         units: TileUnitPreference,
     ) -> (egui::Rect, egui::Rect) {
+        self.free_line_start_moves = host.free_line_start_moves();
         let weak = ui.visuals().weak_text_color();
         let surface = host.theme().surface;
         // The pattern name lives in the list (right-click or F2 to rename).
@@ -3350,6 +3411,57 @@ fn untileable_lines_message(count: usize) -> String {
 /// The object snap for `point`: the nearest point snap in reach (boundary
 /// points, ends, midpoints, centers, crossings), else the plain clamp onto a
 /// tile edge line.
+/// The start that makes the line from it to `end` (same length, same `end`)
+/// run at the nearest repeating angle within `cone_deg`. Tries the simple
+/// snap directions first, then every exportable direction. `None` when no
+/// repeating angle is in the cone, or the result would not repeat.
+fn repeating_line_start(
+    tile: &PatternTile,
+    start: Coordinate,
+    end: Coordinate,
+    cone_deg: f64,
+) -> Option<Coordinate> {
+    let (dx, dy) = (end.x() - start.x(), end.y() - start.y());
+    let length = dx.hypot(dy);
+    if length <= crate::model::editor::BOUNDARY_EPSILON_MM {
+        return None;
+    }
+    let theta = dy.atan2(dx);
+    let cone = cone_deg.to_radians();
+    // Distance between two line angles, where a line and its reverse match.
+    let line_gap = |a: f64| {
+        let d = (theta - a).rem_euclid(std::f64::consts::PI);
+        d.min(std::f64::consts::PI - d)
+    };
+    let nearest_in_cone = |dirs: Vec<f64>| {
+        dirs.into_iter()
+            .map(|a| (line_gap(a), a))
+            .filter(|(gap, _)| *gap <= cone)
+            .min_by(|x, y| x.0.total_cmp(&y.0))
+            .map(|(_, a)| a)
+    };
+    let angle = nearest_in_cone(crate::model::editor::snap_directions(tile)).or_else(|| {
+        nearest_in_cone(crate::model::editor::exportable_directions(
+            tile.width,
+            tile.height,
+        ))
+    })?;
+    // Keep the sense of the original start-to-end vector: the repeating
+    // direction or its reverse, whichever points the same way.
+    let phi = if (angle - theta).cos() >= 0.0 {
+        angle
+    } else {
+        angle + std::f64::consts::PI
+    };
+    let moved = Coordinate::new(end.x() - length * phi.cos(), end.y() - length * phi.sin());
+    crate::model::editor::is_exportable_direction(
+        (end.x() - moved.x(), end.y() - moved.y()),
+        tile.width,
+        tile.height,
+    )
+    .then_some(moved)
+}
+
 fn snap_to_existing_boundary(
     tile: &PatternTile,
     mut point: Coordinate,
@@ -5694,6 +5806,153 @@ mod existing_pattern_tests {
         assert_eq!(state.tile.elements().len(), 2);
         assert!(!state.can_redo());
         assert!(!state.redo(), "nothing left to redo");
+    }
+
+    /// A drafting state for the free-start tests: object snap and Polar on,
+    /// Ortho and grid off, the host allowing a free start to move, and a 40 by
+    /// 30 tile holding one line whose ends are the snap points.
+    fn free_start_state() -> PatternEditorState {
+        let mut state = plain_state();
+        state.assists.object_snap = true;
+        state.assists.angle_snap = true;
+        state.mm_per_px = 0.1;
+        state.free_line_start_moves = true;
+        state.tile = PatternTile::new_rectangular(40.0, 30.0);
+        state
+            .tile
+            .try_add(TileElement::Line {
+                p0: Coordinate::new(5.0, 25.0),
+                p1: Coordinate::new(35.0, 5.0),
+            })
+            .unwrap();
+        state
+    }
+
+    /// The endpoints of the newest element, which must be a line.
+    fn last_line(state: &PatternEditorState) -> (Coordinate, Coordinate) {
+        match state.tile.elements().last() {
+            Some(TileElement::Line { p0, p1 }) => (*p0, *p1),
+            other => panic!("expected a committed line, got {other:?}"),
+        }
+    }
+
+    /// The direction from `p0` to `p1`, as the export check sees it.
+    fn direction_of(p0: Coordinate, p1: Coordinate) -> (f64, f64) {
+        (p1.x() - p0.x(), p1.y() - p0.y())
+    }
+
+    #[test]
+    fn free_start_moves_so_a_snapped_end_runs_at_a_repeating_angle() {
+        let mut state = free_start_state();
+        state.set_tool(PatternEditorTool::Line);
+        let raw = Coordinate::new(2.0, 12.0);
+        let cursor = Coordinate::new(35.1, 5.05);
+        assert!(
+            !crate::model::editor::is_exportable_direction(
+                (35.0 - raw.x(), 5.0 - raw.y()),
+                40.0,
+                30.0
+            ),
+            "the test needs a line that cannot repeat as drawn"
+        );
+        state.click_tile(raw);
+        state.click_tile(cursor);
+        let (p0, p1) = last_line(&state);
+        assert_eq!(p1, Coordinate::new(35.0, 5.0), "the snap point stays exact");
+        assert_ne!(p0, raw, "the free start moved");
+        assert!(crate::model::editor::is_exportable_direction(
+            direction_of(p0, p1),
+            40.0,
+            30.0
+        ));
+        let before = raw.distance_to(&p1);
+        let after = p0.distance_to(&p1);
+        assert!((before - after).abs() < 1e-9, "the length is kept");
+    }
+
+    #[test]
+    fn snapped_start_stays_where_the_object_snap_put_it() {
+        let mut state = free_start_state();
+        state.set_tool(PatternEditorTool::Line);
+        state.click_tile(Coordinate::new(5.05, 24.95));
+        state.click_tile(Coordinate::new(35.1, 5.05));
+        let (p0, p1) = last_line(&state);
+        assert_eq!(p0, Coordinate::new(5.0, 25.0));
+        assert_eq!(p1, Coordinate::new(35.0, 5.0));
+    }
+
+    #[test]
+    fn start_clicked_exactly_on_a_line_end_stays_there() {
+        let mut state = free_start_state();
+        state.set_tool(PatternEditorTool::Line);
+        state.click_tile(Coordinate::new(5.0, 25.0));
+        state.click_tile(Coordinate::new(35.1, 5.05));
+        let (p0, _) = last_line(&state);
+        assert_eq!(p0, Coordinate::new(5.0, 25.0));
+    }
+
+    #[test]
+    fn default_host_keeps_the_start_where_it_was_clicked() {
+        let mut state = free_start_state();
+        state.free_line_start_moves = false;
+        state.set_tool(PatternEditorTool::Line);
+        let raw = Coordinate::new(2.0, 12.0);
+        state.click_tile(raw);
+        state.click_tile(Coordinate::new(35.1, 5.05));
+        let (p0, p1) = last_line(&state);
+        assert_eq!(p0, raw);
+        assert_eq!(p1, Coordinate::new(35.0, 5.0));
+    }
+
+    #[test]
+    fn polar_off_or_ortho_on_keeps_the_start_where_it_was_clicked() {
+        let raw = Coordinate::new(2.0, 12.0);
+        for (angle_snap, ortho) in [(false, false), (true, true)] {
+            let mut state = free_start_state();
+            state.assists.angle_snap = angle_snap;
+            state.assists.ortho = ortho;
+            state.set_tool(PatternEditorTool::Line);
+            state.click_tile(raw);
+            state.click_tile(Coordinate::new(35.1, 5.05));
+            let (p0, _) = last_line(&state);
+            assert_eq!(p0, raw, "angle snap {angle_snap}, ortho {ortho}");
+        }
+    }
+
+    #[test]
+    fn line_preview_matches_the_committed_line_with_a_moved_start() {
+        let mut state = free_start_state();
+        state.set_tool(PatternEditorTool::Line);
+        let cursor = Coordinate::new(35.1, 5.05);
+        state.click_tile(Coordinate::new(2.0, 12.0));
+        let preview = state.pending_element_preview(cursor);
+        state.click_tile(cursor);
+        assert_eq!(preview, state.tile.elements().last().cloned());
+    }
+
+    #[test]
+    fn free_start_near_an_edge_whose_moved_start_falls_outside_still_clips() {
+        let mut state = free_start_state();
+        state.mm_per_px = 0.05;
+        state.assists.angle_cone_deg = 10.0;
+        state.set_tool(PatternEditorTool::Line);
+        let raw = Coordinate::new(38.5, 28.5);
+        let end = Coordinate::new(35.0, 5.0);
+        let moved = repeating_line_start(&state.tile, raw, end, state.assists.angle_cone_deg);
+        assert!(
+            moved.is_some_and(|m| !state.tile.contains(m)),
+            "the test needs a moved start outside the tile"
+        );
+        state.click_tile(raw);
+        state.click_tile(Coordinate::new(35.1, 5.05));
+        let (p0, p1) = last_line(&state);
+        assert_eq!(p1, end, "the end stays exact");
+        assert!(state.tile.contains(p0), "the clipped start is inside");
+        assert!(crate::model::editor::is_exportable_direction(
+            direction_of(p0, p1),
+            40.0,
+            30.0
+        ));
     }
 
     #[test]
