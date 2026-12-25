@@ -66,6 +66,30 @@ pub fn pattern_def_to_pat_text(
     out
 }
 
+/// Adds host comment lines after the pattern text in `base`.
+///
+/// The comments follow the pattern's hatch lines, with every line break
+/// written in the file's own line ending and a newline after the last line.
+/// An empty comment string leaves `base` unchanged, so a host with no
+/// comments gets the same bytes as today.
+pub fn pat_text_with_comments(base: &str, comments: &str) -> String {
+    let newline = if base.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut normalized = comments.replace("\r\n", "\n").replace('\r', "\n");
+    if normalized.is_empty() {
+        return base.to_owned();
+    }
+    if !normalized.ends_with('\n') {
+        normalized.push('\n');
+    }
+    let mut out = base.to_owned();
+    if newline == "\r\n" {
+        out.push_str(&normalized.replace('\n', "\r\n"));
+    } else {
+        out.push_str(&normalized);
+    }
+    out
+}
+
 /// AutoCAD reads a `.pat` line of at most this many columns.
 const PAT_LINE_COLUMNS: usize = 80;
 /// Most decimals a number is written with.

@@ -363,6 +363,28 @@ pub trait HatchHost {
         format!("Delete '{name}' from this drawing's hatch patterns? Undo brings it back.")
     }
 
+    /// A plain line shown under the import clash question ("Replace it, keep
+    /// both, or skip") when pattern `name` clashes with one already present.
+    /// The default shows no line.
+    fn replace_note(&self, _name: &str) -> Option<String> {
+        None
+    }
+
+    /// Comment lines to write after pattern `name`'s hatch lines in a `.pat`
+    /// export. `tile` is the drawn tile and `chord_tolerance_mm` is the
+    /// tolerance the export compiles it with. Returned text is written after
+    /// the hatch lines, ending with a newline in the file's line endings.
+    /// `None`, the default, writes the file byte for byte as before.
+    fn pat_comments(&self, _tile: &PatternTile, _chord_tolerance_mm: f64) -> Option<String> {
+        None
+    }
+
+    /// Receives the `;%` comment lines an imported `.pat` file gives pattern
+    /// `name`, in file order and unchanged, when the kit parses the file for
+    /// import. Called once for each pattern that has comments. The default
+    /// does nothing; the kit does not interpret the comments.
+    fn pat_comments_read(&self, _name: &str, _comments: &[String]) {}
+
     /// Whether the host can write a DWG for a pattern. The editor offers
     /// Export to DWG only when this is `true`.
     fn can_export_dwg(&self) -> bool {
@@ -536,6 +558,9 @@ mod tests {
         ));
         assert!(!host.paint_thumbnail(&painter, Rect::EVERYTHING, &entry()));
         assert_eq!(host.delete_blocker("Test"), None);
+        assert_eq!(host.replace_note("Test"), None);
+        assert_eq!(host.pat_comments(&tile, 0.05), None);
+        host.pat_comments_read("Test", &[]);
         assert!(!host.can_export_dwg());
         assert!(!host.footer_messages());
         assert!(!host.can_import_dwg());

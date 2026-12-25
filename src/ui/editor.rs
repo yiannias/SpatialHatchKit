@@ -3023,11 +3023,19 @@ impl PatternEditorState {
         let repaint_ctx = ctx.clone();
         let description = host.pat_description().to_owned();
         let unit = host.pattern_unit();
+        let comments = host.pat_comments(&tile, tolerance);
         self.export_in_progress = true;
         self.export_kind = "PAT";
         self.export_message = None;
         std::thread::spawn(move || {
-            let text = pattern_tile_pat_text_for(&tile, &name, tolerance, &description, unit);
+            let text = pat_text_for_export(
+                &tile,
+                &name,
+                tolerance,
+                &description,
+                unit,
+                comments.as_deref(),
+            );
             let result = std::fs::write(&path, text)
                 .map(|()| path.display().to_string())
                 .map_err(|error| format!("Could not write the PAT file: {error}"));
@@ -3894,6 +3902,25 @@ pub fn pattern_tile_pat_text_for(
 ) -> String {
     let definition = crate::model::editor::to_fill_pattern_def(tile, chord_tolerance_mm);
     crate::model::editor::pattern_def_to_pat_text(name, description, &definition, Some(unit))
+}
+
+/// The `.pat` text an export writes: the tile through
+/// [`pattern_tile_pat_text_for`], then the host's comment lines when it gave
+/// any, ending with the file's newline. With no comments the text is the same
+/// byte for byte as [`pattern_tile_pat_text_for`].
+fn pat_text_for_export(
+    tile: &PatternTile,
+    name: &str,
+    chord_tolerance_mm: f64,
+    description: &str,
+    unit: PatternUnit,
+    comments: Option<&str>,
+) -> String {
+    let base = pattern_tile_pat_text_for(tile, name, chord_tolerance_mm, description, unit);
+    match comments {
+        Some(comments) => crate::model::editor::pat_text_with_comments(&base, comments),
+        None => base,
+    }
 }
 
 /// Clears the editor session so a new window open starts from a clean tile.
@@ -8073,6 +8100,74 @@ mod existing_pattern_tests {
         assert!(
             !state.is_resizing(),
             "a click without a drag is not a resize"
+        );
+    }
+}
+
+#[cfg(test)]
+mod export_comment_tests {
+    use super::*;
+    use crate::model::editor::{parse_pat_comments, parse_pat_text};
+
+    fn test_tile() -> PatternTile {
+        let mut tile = PatternTile::new_square(10.0);
+        tile.try_add(TileElement::Line {
+            p0: Coordinate::new(0.0, 5.0),
+            p1: Coordinate::new(10.0, 5.0),
+        })
+        .unwrap();
+        tile
+    }
+
+    #[test]
+    fn export_without_comments_equals_todays_bytes() {
+        let tile = test_tile();
+        let today = pattern_tile_pat_text_for(
+            &tile,
+            "TEST",
+            0.05,
+            "test description",
+            PatternUnit::Millimeters,
+        );
+        let exported = pat_text_for_export(
+            &tile,
+            "TEST",
+            0.05,
+            "test description",
+            PatternUnit::Millimeters,
+            None,
+        );
+        assert_eq!(exported.as_bytes(), today.as_bytes());
+        assert!(exported.starts_with(";%UNITS=MM\n*TEST,test description\n"));
+    }
+
+    #[test]
+    fn export_with_comments_reads_back_same_lines_and_comments() {
+        let tile = test_tile();
+        let base = pattern_tile_pat_text_for(
+            &tile,
+            "TEST",
+            0.05,
+            "test description",
+            PatternUnit::Millimeters,
+        );
+        let text = pat_text_for_export(
+            &tile,
+            "TEST",
+            0.05,
+            "test description",
+            PatternUnit::Millimeters,
+            Some(";% note one\r\n;% note two"),
+        );
+        let parsed_base = parse_pat_text(&base);
+        let parsed = parse_pat_text(&text);
+        assert_eq!(parsed.patterns[0].def, parsed_base.patterns[0].def);
+        assert_eq!(
+            parse_pat_comments(&text),
+            vec![(
+                "TEST".to_owned(),
+                vec![";% note one".to_owned(), ";% note two".to_owned()]
+            )]
         );
     }
 }

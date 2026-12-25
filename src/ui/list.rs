@@ -26,7 +26,7 @@
 use super::editor::{APPLY_FILL, PatternEditorState, SECONDARY_FILL, pill_button};
 use crate::model::PatternUnit;
 use crate::model::catalog::{ImportChoice, PatternCatalog};
-use crate::model::editor::parse_pat_text;
+use crate::model::editor::{parse_pat_comments, parse_pat_text};
 use crate::session::{GuardStep, ImportSession, SwitchChoice, SwitchGuard, SwitchTarget};
 /// Draft-name helpers the list shares with the session module.
 pub(super) use crate::session::{copy_draft_name, new_draft_name};
@@ -594,7 +594,7 @@ fn import_from_file(st: &mut ListState, host: &dyn HatchHost, catalog: &dyn Patt
             return;
         }
     };
-    match import_session_from_text(&text, catalog) {
+    match import_session_from_text(&text, catalog, host) {
         Ok(session) => {
             st.import_to_all = false;
             st.import = Some(session);
@@ -639,8 +639,14 @@ fn begin_pattern_import(
 fn import_session_from_text(
     text: &str,
     catalog: &dyn PatternCatalog,
+    host: &dyn HatchHost,
 ) -> Result<ImportSession, String> {
     let mut parse = parse_pat_text(text);
+    for (name, comments) in parse_pat_comments(text) {
+        if !comments.is_empty() {
+            host.pat_comments_read(&name, &comments);
+        }
+    }
     if parse.patterns.is_empty() {
         let why = parse
             .warnings
@@ -788,6 +794,9 @@ fn prompts(
                 ui.label(format!(
                     "This drawing already has a pattern named '{name}'. Replace it, keep both, or skip the one in the file?"
                 ));
+                if let Some(note) = host.replace_note(&name) {
+                    ui.label(note);
+                }
                 if left > 1 {
                     ui.checkbox(
                         &mut to_all,
@@ -847,6 +856,8 @@ fn guard_apply_enabled(editor: &PatternEditorState) -> bool {
 mod tests {
     use super::*;
     use crate::model::catalog::FillPatternDefData;
+    use crate::model::editor::ParsedPattern;
+    use crate::model::fill::FillPatternDef;
     use crate::model::line_pattern::LinePattern;
     use crate::ui::HatchTheme;
     use egui::Color32;
@@ -930,6 +941,61 @@ mod tests {
         }
     }
 
+    /// A host that remembers the comment lines read from imported `.pat` text.
+    #[derive(Default)]
+    struct CommentsHost {
+        seen: std::cell::RefCell<Vec<(String, Vec<String>)>>,
+    }
+
+    impl HatchHost for CommentsHost {
+        fn theme(&self) -> HatchTheme {
+            TestHost.theme()
+        }
+
+        fn line_patterns(&self) -> &[LinePattern] {
+            &[]
+        }
+
+        fn pattern_unit(&self) -> PatternUnit {
+            PatternUnit::Millimeters
+        }
+
+        fn pat_description(&self) -> &str {
+            ""
+        }
+
+        fn pat_comments_read(&self, name: &str, comments: &[String]) {
+            self.seen
+                .borrow_mut()
+                .push((name.to_owned(), comments.to_vec()));
+        }
+    }
+
+    /// A host that words its own note under the import clash question.
+    struct ReplaceNoteHost;
+
+    impl HatchHost for ReplaceNoteHost {
+        fn theme(&self) -> HatchTheme {
+            TestHost.theme()
+        }
+
+        fn line_patterns(&self) -> &[LinePattern] {
+            &[]
+        }
+
+        fn pattern_unit(&self) -> PatternUnit {
+            PatternUnit::Millimeters
+        }
+
+        fn pat_description(&self) -> &str {
+            ""
+        }
+
+        fn replace_note(&self, name: &str) -> Option<String> {
+            (name == "Built-in").then(|| "Replacing keeps the old definition in undo.".to_owned())
+        }
+    }
+
     /// Every text string painted in `shapes`, one per line.
     fn painted_text(shapes: &[egui::epaint::ClippedShape]) -> String {
         fn walk(shape: &egui::Shape, out: &mut String) {
@@ -984,6 +1050,86 @@ mod tests {
         assert!(text.contains("Host asks about Brick."), "{text}");
     }
 
+    fn prompt_text(st: &mut ListState, host: &dyn HatchHost) -> String {
+        let ctx = egui::Context::default();
+        ctx.set_pixels_per_point(1.0);
+        let mut editor = PatternEditorState::default();
+        let mut events = Vec::new();
+        let mut text = String::new();
+        for _ in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(600.0, 500.0),
+                )),
+                ..Default::default()
+            };
+            let mut frame = ctx.run_ui(input, |ui| {
+                prompts(ui.ctx(), st, &mut editor, &mut events, host);
+            });
+            text = painted_text(&frame.shapes);
+            frame.textures_delta.clear();
+        }
+        text
+    }
+
+    #[test]
+    fn import_gives_each_pattern_with_comments_to_the_host() {
+        let host = CommentsHost::default();
+        let text = ";%UNITS=MM
+*ONE, first
+;% one note
+0, 0,0, 0,5
+*TWO, second
+0, 0,0, 0,4
+*THREE, third
+;% three note
+0, 0,0, 0,3
+";
+        let _session = import_session_from_text(text, &NoPatterns, &host).unwrap();
+        assert_eq!(
+            *host.seen.borrow(),
+            vec![
+                ("ONE".to_owned(), vec![";% one note".to_owned()]),
+                ("THREE".to_owned(), vec![";% three note".to_owned()]),
+            ]
+        );
+    }
+
+    #[test]
+    fn replace_note_shows_only_when_the_host_gives_one() {
+        let session = ImportSession::new(
+            vec![ParsedPattern {
+                name: "Built-in".into(),
+                description: String::new(),
+                def: FillPatternDef { lines: Vec::new() },
+                unit: None,
+            }],
+            0,
+            &Reserving,
+        );
+        let mut with_note = ListState {
+            import: Some(session.clone()),
+            ..Default::default()
+        };
+        let text = prompt_text(&mut with_note, &ReplaceNoteHost);
+        assert!(text.contains("Replace it, keep both, or skip"), "{text}");
+        assert!(
+            text.contains("Replacing keeps the old definition in undo."),
+            "{text}"
+        );
+        let mut without_note = ListState {
+            import: Some(session),
+            ..Default::default()
+        };
+        let text = prompt_text(&mut without_note, &TestHost);
+        assert!(text.contains("Replace it, keep both, or skip"), "{text}");
+        assert!(
+            !text.contains("Replacing keeps the old definition in undo."),
+            "{text}"
+        );
+    }
+
     #[test]
     fn the_switch_prompt_cannot_choose_apply_while_one_is_in_flight() {
         let mut editor = PatternEditorState::default();
@@ -998,7 +1144,7 @@ mod tests {
 0, 0,0, 0,0.125, 0.5,-0.25
 ";
         let first = |text: &str| {
-            let session = import_session_from_text(text, &NoPatterns).unwrap();
+            let session = import_session_from_text(text, &NoPatterns, &TestHost).unwrap();
             session.into_items().remove(0).0
         };
         let inch = first(&format!(
@@ -1065,7 +1211,7 @@ mod tests {
         let text = "*Brick, test
 0, 0,0, 0,0.125, 0.5,-0.25
 ";
-        let session = import_session_from_text(text, &NoPatterns).unwrap();
+        let session = import_session_from_text(text, &NoPatterns, &TestHost).unwrap();
         assert!(session.is_complete());
         match import_event(session) {
             HatchEvent::Import { items } => {

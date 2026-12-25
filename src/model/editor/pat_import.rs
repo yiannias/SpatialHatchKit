@@ -165,6 +165,78 @@ pub fn parse_pat_text(text: &str) -> PatParse {
     out
 }
 
+/// The `;%` comment lines each parsed pattern carries, in file order.
+///
+/// One `(name, comments)` entry per pattern [`parse_pat_text`] keeps, in the
+/// same order; a pattern with no comments has an empty list. A comment is a
+/// line that starts with `;%` after leading whitespace, stands after that
+/// pattern's `*NAME` header and before the next header, and is not a
+/// `;%UNITS` directive. Each line is returned unchanged apart from its line
+/// ending. Patterns the parser skips are not listed.
+pub fn parse_pat_comments(text: &str) -> Vec<(String, Vec<String>)> {
+    let mut out: Vec<(String, Vec<String>)> = Vec::new();
+    // (name, comments so far, whether a usable pattern line has been seen)
+    let mut current: Option<(String, Vec<String>, bool)> = None;
+    let mut seen_header = false;
+    let finish = |current: &mut Option<(String, Vec<String>, bool)>,
+                  out: &mut Vec<(String, Vec<String>)>| {
+        if let Some((name, comments, usable)) = current.take()
+            && usable
+        {
+            out.push((name, comments));
+        }
+    };
+    for raw in text.lines() {
+        if !seen_header && parse_units_line(raw).is_some() {
+            continue;
+        }
+        if let Some(rest) = raw.trim_start().strip_prefix(";%") {
+            let is_units = match rest.split_once('=') {
+                Some((key, _)) => key.trim().eq_ignore_ascii_case("units"),
+                None => rest.trim().eq_ignore_ascii_case("units"),
+            };
+            if !is_units && let Some((_, comments, _)) = current.as_mut() {
+                comments.push(raw.to_owned());
+            }
+            continue;
+        }
+        let line = raw.split(';').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(header) = line.strip_prefix('*') {
+            finish(&mut current, &mut out);
+            seen_header = true;
+            let name = match header.split_once(',') {
+                Some((name, _)) => name.trim(),
+                None => header.trim(),
+            };
+            if name.is_empty() {
+                continue;
+            }
+            current = Some((name.to_owned(), Vec::new(), false));
+            continue;
+        }
+        let Some((_, _, usable)) = current.as_mut() else {
+            continue;
+        };
+        let numbers: Result<Vec<f64>, _> =
+            line.split(',').map(|n| n.trim().parse::<f64>()).collect();
+        if let Ok(n) = numbers
+            && n.len() >= 5
+            && n.iter().all(|v| v.is_finite())
+        {
+            let angle = n[0].to_radians();
+            let offset = offset_from_line_frame(angle, n[3], n[4]);
+            if offset.x().hypot(offset.y()) >= 1e-9 {
+                *usable = true;
+            }
+        }
+    }
+    finish(&mut current, &mut out);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -190,6 +262,78 @@ mod tests {
         assert_eq!(
             parsed.patterns[1].def.lines[0].dash_lengths,
             vec![0.0, -5.0]
+        );
+    }
+
+    #[test]
+    fn two_patterns_keep_their_own_comments() {
+        let text = ";%UNITS=MM
+;% file note
+*FIRST, first
+;% first one
+;%UNITS=INCH
+;% first two
+0, 0,0, 0,5
+*EMPTY
+;% skipped pattern note
+*SECOND
+;% second note
+0, 0,0, 0,4
+*THIRD
+0, 0,0, 0,3
+";
+        let parsed = parse_pat_text(text);
+        let comments = parse_pat_comments(text);
+        assert_eq!(
+            comments,
+            vec![
+                (
+                    "FIRST".to_owned(),
+                    vec![";% first one".to_owned(), ";% first two".to_owned()]
+                ),
+                ("SECOND".to_owned(), vec![";% second note".to_owned()]),
+                ("THIRD".to_owned(), Vec::new()),
+            ]
+        );
+        let names: Vec<&str> = comments.iter().map(|(name, _)| name.as_str()).collect();
+        let parsed_names: Vec<&str> = parsed
+            .patterns
+            .iter()
+            .map(|pattern| pattern.name.as_str())
+            .collect();
+        assert_eq!(names, parsed_names);
+    }
+
+    #[test]
+    fn export_with_comments_reads_back_same_lines_and_comments() {
+        let mut tile = PatternTile::new_square(10.0);
+        tile.try_add(TileElement::Line {
+            p0: Coordinate::new(0.0, 5.0),
+            p1: Coordinate::new(10.0, 5.0),
+        })
+        .unwrap();
+        let def = to_fill_pattern_def(&tile, 0.05);
+        let base = pat_export::pattern_def_to_pat_text(
+            "ROUND",
+            "round trip",
+            &def,
+            Some(PatternUnit::Millimeters),
+        );
+        let with_comments =
+            pat_export::pat_text_with_comments(&base, ";% first note\r\n;% second note");
+        assert_eq!(
+            with_comments,
+            format!("{base};% first note\n;% second note\n")
+        );
+        let base_parsed = parse_pat_text(&base);
+        let parsed = parse_pat_text(&with_comments);
+        assert_eq!(parsed.patterns[0].def, base_parsed.patterns[0].def);
+        assert_eq!(
+            parse_pat_comments(&with_comments),
+            vec![(
+                "ROUND".to_owned(),
+                vec![";% first note".to_owned(), ";% second note".to_owned()]
+            )]
         );
     }
 
