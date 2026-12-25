@@ -787,6 +787,21 @@ fn prompts(
     if let Some(session) = st.import.as_mut() {
         if let Some((pattern, left)) = session.pending() {
             let name = pattern.name.clone();
+            let other_names: Vec<String> = session
+                .pending_names()
+                .into_iter()
+                .skip(1)
+                .map(str::to_owned)
+                .collect();
+            let others: Vec<(String, Option<String>)> = other_names
+                .into_iter()
+                .map(|other| {
+                    let note = host.replace_note(&other);
+                    (other, note)
+                })
+                .collect();
+            let current_note = host.replace_note(&name);
+            let note_lines = clash_note_lines(current_note.as_deref(), &others);
             let mut choice = None;
             let mut to_all = st.import_to_all;
             modal(ctx, "hatch_list_import_clash", |ui| {
@@ -794,7 +809,7 @@ fn prompts(
                 ui.label(format!(
                     "This drawing already has a pattern named '{name}'. Replace it, keep both, or skip the one in the file?"
                 ));
-                if let Some(note) = host.replace_note(&name) {
+                for note in &note_lines {
                     ui.label(note);
                 }
                 if left > 1 {
@@ -833,6 +848,40 @@ fn prompts(
             }));
         }
     }
+}
+
+/// Note lines shown under the import clash question. The current clash's note
+/// stands alone; notes for the other still-undecided clashes each read
+/// "NAME: note", unless they all share one text, which is shown once.
+fn clash_note_lines(
+    current_note: Option<&str>,
+    others: &[(String, Option<String>)],
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Some(note) = current_note {
+        lines.push(note.to_owned());
+    }
+    let other_notes: Vec<(&str, &str)> = others
+        .iter()
+        .filter_map(|(name, note)| note.as_deref().map(|note| (name.as_str(), note)))
+        .collect();
+    if other_notes.is_empty() {
+        return lines;
+    }
+    let all_same = other_notes
+        .iter()
+        .all(|(_, note)| *note == other_notes[0].1);
+    if all_same && other_notes.len() > 1 {
+        let shared = other_notes[0].1;
+        if current_note != Some(shared) {
+            lines.push(shared.to_owned());
+        }
+    } else {
+        for (name, note) in other_notes {
+            lines.push(format!("{name}: {note}"));
+        }
+    }
+    lines
 }
 
 fn modal(
@@ -996,6 +1045,49 @@ mod tests {
         }
     }
 
+    /// A catalog where every name clashes.
+    struct ReservingAll;
+
+    impl PatternCatalog for ReservingAll {
+        fn patterns(&self) -> &[FillPatternDefData] {
+            &[]
+        }
+
+        fn is_reserved(&self, _name: &str) -> bool {
+            true
+        }
+    }
+
+    /// A host with one replace note per pattern name.
+    struct NamedNotesHost {
+        notes: &'static [(&'static str, &'static str)],
+    }
+
+    impl HatchHost for NamedNotesHost {
+        fn theme(&self) -> HatchTheme {
+            TestHost.theme()
+        }
+
+        fn line_patterns(&self) -> &[LinePattern] {
+            &[]
+        }
+
+        fn pattern_unit(&self) -> PatternUnit {
+            PatternUnit::Millimeters
+        }
+
+        fn pat_description(&self) -> &str {
+            ""
+        }
+
+        fn replace_note(&self, name: &str) -> Option<String> {
+            self.notes
+                .iter()
+                .find(|(pattern, _)| *pattern == name)
+                .map(|(_, note)| (*note).to_owned())
+        }
+    }
+
     /// Every text string painted in `shapes`, one per line.
     fn painted_text(shapes: &[egui::epaint::ClippedShape]) -> String {
         fn walk(shape: &egui::Shape, out: &mut String) {
@@ -1128,6 +1220,70 @@ mod tests {
             !text.contains("Replacing keeps the old definition in undo."),
             "{text}"
         );
+    }
+
+    fn clash_state(names: &[&str]) -> ListState {
+        let patterns = names
+            .iter()
+            .map(|name| ParsedPattern {
+                name: (*name).to_owned(),
+                description: String::new(),
+                def: FillPatternDef { lines: Vec::new() },
+                unit: None,
+            })
+            .collect();
+        ListState {
+            import: Some(ImportSession::new(patterns, 0, &ReservingAll)),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn import_clash_shows_notes_for_every_undecided_clash() {
+        let notes = NamedNotesHost {
+            notes: &[
+                ("ONE", "One note."),
+                ("TWO", "Two is used by one fill."),
+                ("THREE", "Three is used by two fills."),
+            ],
+        };
+        let mut st = clash_state(&["ONE", "TWO", "THREE"]);
+        let text = prompt_text(&mut st, &notes);
+        assert!(text.contains("One note."), "{text}");
+        assert!(text.contains("TWO: Two is used by one fill."), "{text}");
+        assert!(
+            text.contains("THREE: Three is used by two fills."),
+            "{text}"
+        );
+        assert!(!text.contains("ONE: One note."), "{text}");
+
+        let shared = NamedNotesHost {
+            notes: &[
+                ("ONE", "One note."),
+                ("TWO", "Same note."),
+                ("THREE", "Same note."),
+            ],
+        };
+        let mut st = clash_state(&["ONE", "TWO", "THREE"]);
+        let text = prompt_text(&mut st, &shared);
+        assert!(text.contains("One note."), "{text}");
+        assert_eq!(text.matches("Same note.").count(), 1, "{text}");
+        assert!(!text.contains("TWO:"), "{text}");
+        assert!(!text.contains("THREE:"), "{text}");
+
+        let all_same = NamedNotesHost {
+            notes: &[
+                ("ONE", "Same note."),
+                ("TWO", "Same note."),
+                ("THREE", "Same note."),
+            ],
+        };
+        let mut st = clash_state(&["ONE", "TWO", "THREE"]);
+        let text = prompt_text(&mut st, &all_same);
+        assert_eq!(text.matches("Same note.").count(), 1, "{text}");
+        assert!(!text.contains("ONE: Same note."), "{text}");
+        assert!(!text.contains("TWO: Same note."), "{text}");
+        assert!(!text.contains("THREE: Same note."), "{text}");
     }
 
     #[test]

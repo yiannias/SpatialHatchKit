@@ -3892,7 +3892,9 @@ pub fn note_unretargeted(ctx: &egui::Context, session_id: u64) {
 }
 
 /// Converts one tile into PAT text through the shared core conversion path,
-/// with the description and unit the host supplies.
+/// with the description and unit the host supplies. The tile converts to
+/// millimetres, then the definition is converted from millimetres to `unit`
+/// before it is written.
 pub fn pattern_tile_pat_text_for(
     tile: &PatternTile,
     name: &str,
@@ -3900,7 +3902,8 @@ pub fn pattern_tile_pat_text_for(
     description: &str,
     unit: PatternUnit,
 ) -> String {
-    let definition = crate::model::editor::to_fill_pattern_def(tile, chord_tolerance_mm);
+    let definition = crate::model::editor::to_fill_pattern_def(tile, chord_tolerance_mm)
+        .converted(PatternUnit::Millimeters, unit);
     crate::model::editor::pattern_def_to_pat_text(name, description, &definition, Some(unit))
 }
 
@@ -8169,6 +8172,37 @@ mod export_comment_tests {
                 vec![";% note one".to_owned(), ";% note two".to_owned()]
             )]
         );
+    }
+
+    #[test]
+    fn inch_export_reads_back_same_millimeter_lines() {
+        let tile = test_tile();
+        let tolerance = 0.05;
+        let original = crate::model::editor::to_fill_pattern_def(&tile, tolerance);
+        let text = pattern_tile_pat_text_for(
+            &tile,
+            "TEST",
+            tolerance,
+            "test description",
+            PatternUnit::Inches,
+        );
+        assert!(text.starts_with(";%UNITS=INCH\n"), "{text}");
+        let parsed = parse_pat_text(&text);
+        assert_eq!(parsed.patterns[0].unit, Some(PatternUnit::Inches));
+        // The same conversion `import_session_from_text` applies.
+        let back = parsed.patterns[0]
+            .def
+            .converted(PatternUnit::Inches, PatternUnit::Millimeters);
+        assert_eq!(back.lines.len(), original.lines.len());
+        for (a, b) in original.lines.iter().zip(&back.lines) {
+            assert!((a.angle - b.angle).abs() < 1e-6);
+            assert!(a.origin.distance_to(&b.origin) < 1e-4, "{a:?} vs {b:?}");
+            assert!(a.offset.distance_to(&b.offset) < 1e-4, "{a:?} vs {b:?}");
+            assert_eq!(a.dash_lengths.len(), b.dash_lengths.len());
+            for (x, y) in a.dash_lengths.iter().zip(&b.dash_lengths) {
+                assert!((x - y).abs() < 1e-4, "{a:?} vs {b:?}");
+            }
+        }
     }
 }
 

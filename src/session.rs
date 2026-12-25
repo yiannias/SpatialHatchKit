@@ -179,6 +179,17 @@ impl ImportSession {
             .map(|i| (&self.items[i], left))
     }
 
+    /// The names of every clashing pattern still awaiting a decision, in file
+    /// order. The first is the one [`pending`](Self::pending) asks about.
+    pub fn pending_names(&self) -> Vec<&str> {
+        self.items
+            .iter()
+            .zip(&self.choices)
+            .filter(|(_, choice)| choice.is_none())
+            .map(|(item, _)| item.name.as_str())
+            .collect()
+    }
+
     /// Decides the first undecided clash, or every remaining one with `to_all`.
     pub fn decide(&mut self, choice: ImportChoice, to_all: bool) {
         for slot in self.choices.iter_mut().filter(|c| c.is_none()) {
