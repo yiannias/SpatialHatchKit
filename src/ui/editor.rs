@@ -3563,10 +3563,10 @@ impl PatternEditorState {
 /// The width a footer label of `text` takes at the footer's text size.
 fn footer_text_width(ui: &egui::Ui, text: &str, scale: f32) -> f32 {
     let font = egui::FontId::proportional(12.0 * scale);
-    ui.painter()
-        .layout_no_wrap(text.to_owned(), font, ui.visuals().text_color())
-        .size()
-        .x
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), font, ui.visuals().text_color());
+    galley.rect.width()
 }
 
 /// The Don't-show-again box for the lossy PAT export warning.
