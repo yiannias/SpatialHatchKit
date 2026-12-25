@@ -323,6 +323,20 @@ pub trait HatchHost {
         None
     }
 
+    /// Outline and fill colors for the selection rectangle: `[window, crossing]`.
+    /// A window is left to right, a crossing right to left. The default uses the
+    /// published theme's blue and green at about 25 percent fill strength.
+    fn selection_box_colors(&self, ui: &Ui) -> [(Color32, Color32); 2] {
+        let colors = spatial_ui_kit::interface_tokens::theme_colors(ui)
+            .unwrap_or(spatial_ui_kit::interface_tokens::InterfaceColors::DARK);
+        let fill =
+            |color: Color32| Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 64);
+        [
+            (colors.pill_active, fill(colors.pill_active)),
+            (colors.highlight, fill(colors.highlight)),
+        ]
+    }
+
     /// Draws the grid snap, object snap, and ortho toggles, for an editor whose
     /// fourth one is the Hatch Angles choice. Same rules as
     /// [`Self::drawing_assist_caps`]. The default draws plain labels.

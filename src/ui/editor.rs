@@ -171,6 +171,14 @@ struct GripDrag {
     to: Coordinate,
 }
 
+/// A selection rectangle being placed, either click-click or press-drag.
+#[derive(Clone, Debug)]
+struct SelectionBox {
+    start: Coordinate,
+    end: Coordinate,
+    dragging: bool,
+}
+
 /// Pixels either side of a grip's centre that still hit it.
 const GRIP_REACH_PX: f32 = 8.0;
 
@@ -481,6 +489,9 @@ pub struct PatternEditorState {
     /// Drawing assists (grid, ortho, snapping) for the tile canvas.
     pub assists: DrawingAssists,
     grip_drag: Option<GripDrag>,
+    /// The selection rectangle being placed in Select, modify selection, or
+    /// Trim/Extend target mode.
+    selection_box: Option<SelectionBox>,
     /// Arc entry mode the Arc tool opens with.
     pub arc_mode: ArcMode,
     /// Millimetres per screen pixel on the editor canvas, kept current by
@@ -778,6 +789,7 @@ impl PatternEditorState {
             last_tool: None,
             assists: DrawingAssists::default(),
             grip_drag: None,
+            selection_box: None,
             arc_mode: ArcMode::CenterStartEnd,
             mm_per_px: size_mm / 680.0,
             creation_style: LinePattern::continuous(),
@@ -1244,6 +1256,7 @@ impl PatternEditorState {
         self.pending_points.clear();
         self.pending_start_free = false;
         self.copy_has_placed = false;
+        self.selection_box = None;
     }
 
     /// The four assist toggles, bottom-right of the canvas, laid out like the
@@ -1361,7 +1374,9 @@ impl PatternEditorState {
 
     /// Which shapes the host's cursor look draws in the current tool state.
     fn cursor_look_mode(&self) -> Option<CursorLookMode> {
-        if self.wants_pickbox() {
+        if self.selection_box.is_some() {
+            Some(CursorLookMode::Crosshair)
+        } else if self.wants_pickbox() {
             Some(if self.tool == PatternEditorTool::Select {
                 CursorLookMode::CrosshairWithBox
             } else {
@@ -1583,6 +1598,7 @@ impl PatternEditorState {
         if removed {
             self.selected.clear();
             self.selection_highlight = None;
+            self.selection_box = None;
             if self.is_pick_modify_tool() {
                 self.modify_selecting = true;
                 self.cancel_pending_element();
@@ -1712,14 +1728,144 @@ impl PatternEditorState {
             .map(|(index, _)| index)
     }
 
+    fn tool_uses_selection_box(&self) -> bool {
+        self.tool == PatternEditorTool::Select
+            || (self.is_pick_modify_tool() && self.modify_selecting)
+            || matches!(
+                self.tool,
+                PatternEditorTool::Trim | PatternEditorTool::Extend
+            )
+    }
+
+    fn start_selection_box(&mut self, start: Coordinate, dragging: bool) {
+        self.selection_box = Some(SelectionBox {
+            start,
+            end: start,
+            dragging,
+        });
+        self.error = None;
+    }
+
+    fn finish_selection_box(&mut self, end: Coordinate, shift: bool) {
+        let Some(mut boxed) = self.selection_box.take() else {
+            return;
+        };
+        boxed.end = end;
+        self.apply_selection_box(boxed, shift);
+    }
+
+    fn apply_selection_box(&mut self, boxed: SelectionBox, shift: bool) {
+        if matches!(
+            self.tool,
+            PatternEditorTool::Trim | PatternEditorTool::Extend
+        ) && !self.trim_selecting_edges
+        {
+            let area = selection_box_area(boxed.start, boxed.end);
+            let matched = selection_box_matches(self.tile.elements(), &boxed);
+            if matched.is_empty() {
+                return;
+            }
+            let extend = match self.tool {
+                PatternEditorTool::Extend => !shift,
+                PatternEditorTool::Trim => shift,
+                _ => false,
+            };
+            let picks: Vec<(usize, Coordinate)> = matched
+                .into_iter()
+                .filter_map(|index| {
+                    self.tile
+                        .elements()
+                        .get(index)
+                        .map(|element| (index, pick_point_in_area(element, &area)))
+                })
+                .collect();
+            self.selection_highlight = None;
+            for (index, pick) in picks.into_iter().rev() {
+                self.apply_trim_extend(index, pick, extend);
+            }
+            return;
+        }
+        let matched = selection_box_matches(self.tile.elements(), &boxed);
+        if matched.is_empty() {
+            return;
+        }
+        self.selection_highlight = None;
+        if shift {
+            self.selected.retain(|index| !matched.contains(index));
+        } else {
+            for index in matched {
+                if !self.selected.contains(&index) {
+                    self.selected.push(index);
+                }
+            }
+        }
+        self.error = None;
+    }
+
+    fn select_all(&mut self) {
+        if self.tool == PatternEditorTool::Select
+            || (self.is_pick_modify_tool() && self.modify_selecting)
+            || (matches!(
+                self.tool,
+                PatternEditorTool::Trim | PatternEditorTool::Extend
+            ) && self.trim_selecting_edges)
+        {
+            self.selected = (0..self.tile.elements().len()).collect();
+            self.selection_highlight = None;
+            self.error = None;
+        }
+    }
+
     fn handle_tile_click(&mut self, point: Coordinate, shift: bool) {
         self.error = None;
-        if self.tool == PatternEditorTool::Select {
-            self.selected.clear();
-            self.selection_highlight = None;
-            if let Some(picked) = self.pick_element_at(point) {
-                self.selected.push(picked);
+        if self.tool_uses_selection_box()
+            && let Some(boxed) = self.selection_box.take()
+        {
+            if !boxed.dragging {
+                self.apply_selection_box(
+                    SelectionBox {
+                        end: point,
+                        ..boxed
+                    },
+                    shift,
+                );
+                return;
             }
+            self.selection_box = Some(boxed);
+        }
+        if self.tool == PatternEditorTool::Select {
+            if let Some(picked) = self.pick_element_at(point) {
+                self.selection_highlight = None;
+                if shift {
+                    self.selected.retain(|&index| index != picked);
+                } else if !self.selected.contains(&picked) {
+                    self.selected.push(picked);
+                }
+                self.error = None;
+            } else if self.tool_uses_selection_box() {
+                self.start_selection_box(point, false);
+            }
+            return;
+        }
+        if self.is_pick_modify_tool() && self.modify_selecting {
+            if let Some(picked) = self.pick_element_at(point) {
+                self.selection_highlight = None;
+                if shift {
+                    self.selected.retain(|&index| index != picked);
+                } else if !self.selected.contains(&picked) {
+                    self.selected.push(picked);
+                }
+                self.error = None;
+            } else if self.tool_uses_selection_box() {
+                self.start_selection_box(point, false);
+            }
+            return;
+        }
+        if matches!(
+            self.tool,
+            PatternEditorTool::Trim | PatternEditorTool::Extend
+        ) {
+            self.handle_trim_extend_click(point, point, shift);
             return;
         }
         let raw_point = point;
@@ -1992,11 +2138,12 @@ impl PatternEditorState {
                     }
                     self.error = None;
                 }
-                None => {}
+                None => self.start_selection_box(raw_point, false),
             }
             return;
         }
         let Some(target) = self.pick_element_at(raw_point) else {
+            self.start_selection_box(raw_point, false);
             return;
         };
         let extend = match self.tool {
@@ -2062,6 +2209,7 @@ impl PatternEditorState {
             self.tool,
             PatternEditorTool::Trim | PatternEditorTool::Extend
         ) || self.trim_selecting_edges
+            || self.selection_box.is_some()
         {
             return None;
         }
@@ -2877,6 +3025,9 @@ impl PatternEditorState {
             let escape = ui.input(|input| input.key_pressed(egui::Key::Escape));
             if escape && self.hatch_help_open && self.hatch_angles.is_some() {
                 self.hatch_help_open = false;
+            } else if escape && self.selection_box.take().is_some() {
+                // One Esc drops the rectangle and keeps the selection.
+                self.pending_crossing_since = None;
             } else if escape && !spatial_ui_kit::dropdown::dropdown_owns_escape(ui.ctx()) {
                 if self.tool != PatternEditorTool::Select {
                     // One press ends the command and leaves Select armed with
@@ -2917,6 +3068,9 @@ impl PatternEditorState {
                 }
                 if ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::U)) {
                     self.command_line_letter(false);
+                }
+                if ui.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::A)) {
+                    self.select_all();
                 }
             }
             if ui.input(|input| {
@@ -3340,7 +3494,9 @@ impl PatternEditorState {
             let over_edge = hit_resize_edge(fit_rect, pos).is_some();
             let over_grip = self.grip_at(tile_rect, pos).is_some() || self.grip_drag.is_some();
             if !over_edge && !over_grip && !self.is_resizing() {
-                if self.wants_pickbox() {
+                if self.selection_box.is_some() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+                } else if self.wants_pickbox() {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::None);
                     let square = egui::Rect::from_center_size(pos, egui::vec2(9.0, 9.0));
                     painter.rect_stroke(
@@ -3528,12 +3684,65 @@ impl PatternEditorState {
         self.hover_point = if response.hovered() {
             hover_pos.and_then(|pos| {
                 (rect.contains(pos)
-                    && (tile_rect.contains(pos) || self.is_drawing_tool() || self.is_modify_tool()))
-                .then(|| screen_to_model(tile_rect, self.tile.width, self.tile.height, pos))
+                    && (tile_rect.contains(pos)
+                        || self.is_drawing_tool()
+                        || self.is_modify_tool()
+                        || self.tool == PatternEditorTool::Select))
+                    .then(|| screen_to_model(tile_rect, self.tile.width, self.tile.height, pos))
             })
         } else {
             None
         };
+        if let Some(boxed) = self.selection_box.as_mut()
+            && !boxed.dragging
+            && let Some(hover) = self.hover_point
+        {
+            boxed.end = hover;
+        }
+        if let Some(boxed) = self.selection_box.as_ref() {
+            let area = selection_box_area(boxed.start, boxed.end);
+            if area.width() > 1e-9 && area.height() > 1e-9 {
+                let crossing = boxed.end.x() < boxed.start.x();
+                let colors = host.selection_box_colors(ui);
+                let (outline, fill) = if crossing { colors[1] } else { colors[0] };
+                let a = model_to_screen(
+                    tile_rect,
+                    self.tile.width,
+                    self.tile.height,
+                    Coordinate::new(area.min.x(), area.min.y()),
+                );
+                let b = model_to_screen(
+                    tile_rect,
+                    self.tile.width,
+                    self.tile.height,
+                    Coordinate::new(area.max.x(), area.max.y()),
+                );
+                let screen_area = egui::Rect::from_two_pos(a, b);
+                painter.rect_filled(screen_area, 0.0, fill);
+                if crossing {
+                    let corners = [
+                        screen_area.left_top(),
+                        screen_area.right_top(),
+                        screen_area.right_bottom(),
+                        screen_area.left_bottom(),
+                        screen_area.left_top(),
+                    ];
+                    painter.extend(egui::Shape::dashed_line(
+                        &corners,
+                        egui::Stroke::new(1.0, outline),
+                        6.0,
+                        4.0,
+                    ));
+                } else {
+                    painter.rect_stroke(
+                        screen_area,
+                        0.0,
+                        egui::Stroke::new(1.0, outline),
+                        egui::StrokeKind::Middle,
+                    );
+                }
+            }
+        }
         // Object snap preview: a marker where the cursor will land when snap
         // moves it (onto a pink boundary dot, a tile edge, ...). A tool asking
         // for objects does not snap: AutoCAD snaps only when asking for points.
@@ -3581,6 +3790,10 @@ impl PatternEditorState {
                     || self.is_modify_tool())
                 && self.grip_at(tile_rect, pos).is_none()
                 && hit_resize_edge(fit_rect, pos).is_none()
+                && !ui
+                    .ctx()
+                    .layer_id_at(pos)
+                    .is_some_and(|layer| layer != ui.layer_id())
             {
                 self.click_tile_with_shift(
                     screen_to_model(tile_rect, self.tile.width, self.tile.height, pos),
@@ -3619,6 +3832,46 @@ impl PatternEditorState {
                     }
                 } else if let Some(edge) = hit_resize_edge(fit_rect, pressed) {
                     self.begin_resize(edge);
+                } else if self.tool_uses_selection_box()
+                    && self.selection_box.is_none()
+                    && rect.contains(pressed)
+                    && !ui
+                        .ctx()
+                        .layer_id_at(pressed)
+                        .is_some_and(|layer| layer != ui.layer_id())
+                {
+                    let start =
+                        screen_to_model(tile_rect, self.tile.width, self.tile.height, pressed);
+                    if self.pick_element_at(start).is_none() {
+                        self.start_selection_box(start, true);
+                    }
+                }
+            }
+            if let Some(boxed) = self.selection_box.as_mut()
+                && boxed.dragging
+                && response.dragged_by(egui::PointerButton::Primary)
+            {
+                boxed.end = screen_to_model(tile_rect, self.tile.width, self.tile.height, pos);
+            }
+            if self
+                .selection_box
+                .as_ref()
+                .is_some_and(|boxed| boxed.dragging)
+                && response.drag_stopped_by(egui::PointerButton::Primary)
+            {
+                let end = screen_to_model(tile_rect, self.tile.width, self.tile.height, pos);
+                self.drop_angle_note();
+                let before = self.hatch_angles.map(|_| self.tile.clone());
+                self.finish_selection_box(end, shift_held);
+                let changed = self.tile != self.history_base;
+                self.record_step();
+                if let Some(before) = before.filter(|_| changed)
+                    && !matches!(
+                        self.tool,
+                        PatternEditorTool::Trim | PatternEditorTool::Extend
+                    )
+                {
+                    self.angles_after_edit(&before);
                 }
             }
             if self.grip_drag.is_some() {
@@ -5575,6 +5828,255 @@ fn screen_to_model(rect: egui::Rect, width: f64, height: f64, p: egui::Pos2) -> 
     )
 }
 
+/// The bounds of a selection rectangle, in tile millimetres.
+fn selection_box_area(start: Coordinate, end: Coordinate) -> spatial_geometry::Area {
+    spatial_geometry::Area::new(
+        Coordinate::new(start.x().min(end.x()), start.y().min(end.y())),
+        Coordinate::new(start.x().max(end.x()), start.y().max(end.y())),
+    )
+}
+
+fn area_contains(area: &spatial_geometry::Area, point: &Coordinate) -> bool {
+    let eps = 1e-7;
+    point.x() >= area.min.x() - eps
+        && point.x() <= area.max.x() + eps
+        && point.y() >= area.min.y() - eps
+        && point.y() <= area.max.y() + eps
+}
+
+/// The bounds of an arc, including the cardinal points it sweeps through.
+fn arc_bounds(
+    center: Coordinate,
+    radius: f64,
+    start_angle: f64,
+    end_angle: f64,
+) -> (Coordinate, Coordinate) {
+    if (end_angle - start_angle).abs() >= std::f64::consts::TAU - 1e-9 {
+        return (
+            Coordinate::new(center.x() - radius, center.y() - radius),
+            Coordinate::new(center.x() + radius, center.y() + radius),
+        );
+    }
+    let (lo, hi) = if start_angle <= end_angle {
+        (start_angle, end_angle)
+    } else {
+        (end_angle, start_angle)
+    };
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    let mut add = |angle: f64| {
+        let x = center.x() + radius * angle.cos();
+        let y = center.y() + radius * angle.sin();
+        min_x = min_x.min(x);
+        min_y = min_y.min(y);
+        max_x = max_x.max(x);
+        max_y = max_y.max(y);
+    };
+    add(start_angle);
+    add(end_angle);
+    for k in -2..=2 {
+        for base in [
+            0.0,
+            std::f64::consts::FRAC_PI_2,
+            std::f64::consts::PI,
+            3.0 * std::f64::consts::FRAC_PI_2,
+        ] {
+            let angle = base + k as f64 * std::f64::consts::TAU;
+            if angle >= lo - 1e-12 && angle <= hi + 1e-12 {
+                add(angle);
+            }
+        }
+    }
+    (Coordinate::new(min_x, min_y), Coordinate::new(max_x, max_y))
+}
+
+/// Whether the whole real curve of `element` lies in `area`.
+fn element_in_area(element: &TileElement, area: &spatial_geometry::Area) -> bool {
+    match element {
+        TileElement::Point { at } => area_contains(area, at),
+        TileElement::Line { p0, p1 } => area_contains(area, p0) && area_contains(area, p1),
+        TileElement::Arc {
+            center,
+            radius,
+            start_angle,
+            end_angle,
+        } => {
+            let (min, max) = arc_bounds(*center, *radius, *start_angle, *end_angle);
+            area_contains(area, &min) && area_contains(area, &max)
+        }
+        TileElement::Sketch { points } => points.iter().all(|p| area_contains(area, p)),
+        TileElement::Spline { .. } => element
+            .stroke_points(0.01)
+            .iter()
+            .all(|p| area_contains(area, p)),
+    }
+}
+
+fn segment_touches_area(a: Coordinate, b: Coordinate, area: &spatial_geometry::Area) -> bool {
+    spatial_geometry::intersection::segment_intersects_area(&a, &b, area)
+}
+
+/// Whether any point of the real curve of `element` lies in or touches `area`.
+fn element_touches_area(element: &TileElement, area: &spatial_geometry::Area) -> bool {
+    match element {
+        TileElement::Point { at } => area_contains(area, at),
+        TileElement::Line { p0, p1 } => segment_touches_area(*p0, *p1, area),
+        TileElement::Sketch { points } => {
+            points.iter().any(|p| area_contains(area, p))
+                || points
+                    .windows(2)
+                    .any(|pair| segment_touches_area(pair[0], pair[1], area))
+        }
+        TileElement::Spline { .. } => {
+            let points = element.stroke_points(0.01);
+            points.iter().any(|p| area_contains(area, p))
+                || points
+                    .windows(2)
+                    .any(|pair| segment_touches_area(pair[0], pair[1], area))
+        }
+        TileElement::Arc {
+            center,
+            radius,
+            start_angle,
+            end_angle,
+        } => {
+            let full = (end_angle - start_angle).abs() >= std::f64::consts::TAU - 1e-9;
+            let at = |angle: f64| {
+                Coordinate::new(
+                    center.x() + radius * angle.cos(),
+                    center.y() + radius * angle.sin(),
+                )
+            };
+            if full {
+                let (min, max) = arc_bounds(*center, *radius, *start_angle, *end_angle);
+                if area_contains(area, &min) && area_contains(area, &max) {
+                    return true;
+                }
+            } else if area_contains(area, &at(*start_angle)) || area_contains(area, &at(*end_angle))
+            {
+                return true;
+            }
+            let corners = [
+                Coordinate::new(area.min.x(), area.min.y()),
+                Coordinate::new(area.max.x(), area.min.y()),
+                Coordinate::new(area.max.x(), area.max.y()),
+                Coordinate::new(area.min.x(), area.max.y()),
+            ];
+            for i in 0..4 {
+                let a = corners[i];
+                let b = corners[(i + 1) % 4];
+                for point in spatial_geometry::intersection::line_circle(&a, &b, center, *radius) {
+                    let dx = b.x() - a.x();
+                    let dy = b.y() - a.y();
+                    let len = dx * dx + dy * dy;
+                    let t = if len > 1e-18 {
+                        ((point.x() - a.x()) * dx + (point.y() - a.y()) * dy) / len
+                    } else {
+                        0.0
+                    };
+                    if !(-1e-9..=1.0 + 1e-9).contains(&t) {
+                        continue;
+                    }
+                    if full
+                        || spatial_geometry::angle_in_arc_range(
+                            center.angle_to(&point),
+                            *start_angle,
+                            *end_angle,
+                            end_angle > start_angle,
+                        )
+                    {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+    }
+}
+
+fn selection_box_matches(elements: &[TileElement], boxed: &SelectionBox) -> Vec<usize> {
+    let area = selection_box_area(boxed.start, boxed.end);
+    if area.width() <= 1e-9 || area.height() <= 1e-9 {
+        return Vec::new();
+    }
+    let crossing = boxed.end.x() < boxed.start.x();
+    elements
+        .iter()
+        .enumerate()
+        .filter_map(|(index, element)| {
+            let hit = if crossing {
+                element_touches_area(element, &area)
+            } else {
+                element_in_area(element, &area)
+            };
+            hit.then_some(index)
+        })
+        .collect()
+}
+
+/// A point on the part of `element` in or nearest to `area`, for trimming or
+/// extending everything a crossing rectangle touches.
+fn pick_point_in_area(element: &TileElement, area: &spatial_geometry::Area) -> Coordinate {
+    if let TileElement::Line { p0, p1 } = element {
+        let (dx, dy) = (p1.x() - p0.x(), p1.y() - p0.y());
+        let (mut t0, mut t1) = (0.0_f64, 1.0_f64);
+        let p = [-dx, dx, -dy, dy];
+        let q = [
+            p0.x() - area.min.x(),
+            area.max.x() - p0.x(),
+            p0.y() - area.min.y(),
+            area.max.y() - p0.y(),
+        ];
+        let mut inside = true;
+        for i in 0..4 {
+            if p[i].abs() < 1e-12 {
+                if q[i] < 0.0 {
+                    inside = false;
+                    break;
+                }
+            } else {
+                let r = q[i] / p[i];
+                if p[i] < 0.0 {
+                    if r > t1 {
+                        inside = false;
+                        break;
+                    }
+                    if r > t0 {
+                        t0 = r;
+                    }
+                } else {
+                    if r < t0 {
+                        inside = false;
+                        break;
+                    }
+                    if r < t1 {
+                        t1 = r;
+                    }
+                }
+            }
+        }
+        if inside && t0 <= t1 + 1e-9 {
+            return p0.lerp(p1, ((t0 + t1) * 0.5).clamp(0.0, 1.0));
+        }
+        return area.center();
+    }
+    let points = element.stroke_points(0.01);
+    let center = area.center();
+    points
+        .iter()
+        .find(|p| area_contains(area, p))
+        .copied()
+        .or_else(|| {
+            points
+                .iter()
+                .copied()
+                .min_by(|a, b| a.distance_to(&center).total_cmp(&b.distance_to(&center)))
+        })
+        .unwrap_or(center)
+}
+
 fn draw_styled_element(
     host: &dyn HatchHost,
     painter: &egui::Painter,
@@ -5989,6 +6491,30 @@ mod existing_pattern_tests {
         TestHost {
             lines: test_lines(),
             dwg,
+        }
+    }
+
+    /// A host with its own selection rectangle colors.
+    struct ColorHost {
+        window: (egui::Color32, egui::Color32),
+        crossing: (egui::Color32, egui::Color32),
+    }
+
+    impl HatchHost for ColorHost {
+        fn theme(&self) -> HatchTheme {
+            test_host(false).theme()
+        }
+        fn line_patterns(&self) -> &[LinePattern] {
+            &[]
+        }
+        fn pattern_unit(&self) -> PatternUnit {
+            PatternUnit::Millimeters
+        }
+        fn pat_description(&self) -> &str {
+            "color host"
+        }
+        fn selection_box_colors(&self, _ui: &egui::Ui) -> [(egui::Color32, egui::Color32); 2] {
+            [self.window, self.crossing]
         }
     }
 
@@ -7274,8 +7800,8 @@ mod existing_pattern_tests {
         state.click_tile(Coordinate::new(76.0, 61.0));
         assert_eq!(state.selected, vec![1]);
         // Trim/Extend refuse it rather than corrupting the tile.
+        state.selected = vec![0];
         state.set_tool(PatternEditorTool::Trim);
-        state.click_tile(Coordinate::new(100.0, 60.0));
         state.click_tile(Coordinate::new(75.0, 60.0));
         assert!(state.error.is_some());
         assert_eq!(state.tile.elements().len(), 2);
@@ -8959,6 +9485,73 @@ mod existing_pattern_tests {
     ) {
         let host = test_host(false);
         canvas_click_with_host(ctx, state, &host, canvas, at, time);
+    }
+
+    /// Presses the primary button at `from`, drags to `to` over `steps` frames,
+    /// and releases, through the tile canvas for the chosen host.
+    fn canvas_drag_with_host(
+        ctx: &egui::Context,
+        state: &mut PatternEditorState,
+        host: &dyn HatchHost,
+        canvas: egui::Rect,
+        from: egui::Pos2,
+        to: egui::Pos2,
+        steps: u32,
+        time: &mut f64,
+    ) {
+        *time += 1.0 / 60.0;
+        canvas_frame_with_host(
+            ctx,
+            state,
+            host,
+            canvas,
+            *time,
+            vec![egui::Event::PointerMoved(from)],
+        )
+        .drop_without_applying_deltas();
+        *time += 1.0 / 60.0;
+        canvas_frame_with_host(
+            ctx,
+            state,
+            host,
+            canvas,
+            *time,
+            vec![egui::Event::PointerButton {
+                pos: from,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        )
+        .drop_without_applying_deltas();
+        for step in 1..=steps {
+            *time += 1.0 / 60.0;
+            let at = from.lerp(to, step as f32 / steps as f32);
+            canvas_frame_with_host(
+                ctx,
+                state,
+                host,
+                canvas,
+                *time,
+                vec![egui::Event::PointerMoved(at)],
+            )
+            .drop_without_applying_deltas();
+        }
+        *time += 1.0 / 60.0;
+        canvas_frame_with_host(
+            ctx,
+            state,
+            host,
+            canvas,
+            *time,
+            vec![egui::Event::PointerButton {
+                pos: to,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        )
+        .drop_without_applying_deltas();
     }
 
     fn command_frame(
@@ -11024,7 +11617,7 @@ mod existing_pattern_tests {
     }
 
     #[test]
-    fn select_click_on_empty_space_deselects_inside_and_outside_the_tile() {
+    fn select_click_on_empty_space_starts_a_rectangle_and_escape_clears() {
         let ctx = egui::Context::default();
         let mut state = plain_state();
         draw_line(&mut state, (20.0, 80.0), (40.0, 80.0));
@@ -11049,7 +11642,47 @@ mod existing_pattern_tests {
         assert!(canvas.contains(outside) && !tile_rect.contains(outside));
         let mut time = 0.0;
         canvas_click(&ctx, &mut state, canvas, inside, &mut time);
+        assert_eq!(
+            state.selected,
+            vec![0],
+            "a click on empty space no longer deselects"
+        );
+        assert!(state.selection_box.is_some(), "it starts a rectangle");
+        canvas_click(&ctx, &mut state, canvas, inside, &mut time);
+        assert_eq!(
+            state.selected,
+            vec![0],
+            "an empty rectangle changes nothing"
+        );
+        assert!(state.selection_box.is_none());
+        let before = state.tile.clone();
+        canvas_click(&ctx, &mut state, canvas, outside, &mut time);
+        assert_eq!(state.selected, vec![0]);
+        assert!(state.selection_box.is_some());
+        assert_eq!(state.tile, before, "a Select click adds no geometry");
+        // One Esc drops the rectangle and keeps the selection; another clears.
+        command_key(&ctx, &mut state, &mut time, egui::Key::Escape);
+        assert!(state.selection_box.is_none());
+        assert_eq!(state.selected, vec![0]);
+        command_key(&ctx, &mut state, &mut time, egui::Key::Escape);
         assert!(state.selected.is_empty());
+        assert!(
+            state.selection_box.is_none(),
+            "no rectangle is left in progress"
+        );
+        assert_eq!(state.tool, PatternEditorTool::Select);
+        assert!(state.pending_points.is_empty());
+        // The full frame above kept the tile below the ribbon inset, so use
+        // the same fit for the click that follows.
+        let mut fit_bounds = canvas;
+        fit_bounds.min.y = (canvas.min.y + state.tile_fit_top_inset).min(canvas.max.y - 40.0);
+        let tile_rect = fitted_tile_rect(
+            fit_bounds,
+            state.tile.width,
+            state.tile.height,
+            state.tile_zoom,
+            state.tile_pan,
+        );
         let on_line = model_to_screen(
             tile_rect,
             state.tile.width,
@@ -11057,11 +11690,7 @@ mod existing_pattern_tests {
             Coordinate::new(30.0, 80.0),
         );
         canvas_click(&ctx, &mut state, canvas, on_line, &mut time);
-        assert_eq!(state.selected, vec![0], "the line is picked again");
-        let before = state.tile.clone();
-        canvas_click(&ctx, &mut state, canvas, outside, &mut time);
-        assert!(state.selected.is_empty());
-        assert_eq!(state.tile, before, "a Select click adds no geometry");
+        assert_eq!(state.selected, vec![0], "a click on the line picks it");
     }
 
     #[test]
@@ -11132,8 +11761,8 @@ mod existing_pattern_tests {
             draw_line(&mut state, (20.0, 20.0), (40.0, 20.0));
             let original = state.tile.clone();
             state.set_tool(PatternEditorTool::Select);
-            state.click_tile(Coordinate::new(80.0, 80.0));
-            assert!(state.selected.is_empty());
+            state.selected.clear();
+            state.selection_highlight = None;
             state.set_tool(tool);
             assert!(state.modify_selecting, "{tool:?}");
             state.click_tile(Coordinate::new(30.0, 20.0));
@@ -11171,14 +11800,15 @@ mod existing_pattern_tests {
             let mut empty = plain_state();
             draw_line(&mut empty, (20.0, 20.0), (40.0, 20.0));
             empty.set_tool(PatternEditorTool::Select);
-            empty.click_tile(Coordinate::new(80.0, 80.0));
+            empty.selected.clear();
+            empty.selection_highlight = None;
             empty.set_tool(tool);
+            assert!(empty.modify_selecting, "{tool:?}");
             empty.click_tile(Coordinate::new(80.0, 80.0));
             assert!(empty.selected.is_empty(), "{tool:?} on empty space");
-            assert_eq!(
-                empty.error.as_deref(),
-                Some("Select geometry before modifying it"),
-                "{tool:?}"
+            assert!(
+                empty.selection_box.is_some(),
+                "{tool:?}: an empty click starts a rectangle"
             );
             assert!(empty.pending_points.is_empty(), "{tool:?}");
         }
@@ -11604,6 +12234,7 @@ mod existing_pattern_tests {
             state.selected.is_empty(),
             "without a look three percent does not reach five millimetres"
         );
+        state.cancel_pending_element();
         canvas_click_with_host(&ctx, &mut state, &big, canvas, far, &mut time);
         assert_eq!(state.selected, vec![0], "the thirty pixel box reaches it");
         state.selected.clear();
@@ -11618,6 +12249,7 @@ mod existing_pattern_tests {
             state.selected.is_empty(),
             "the one pixel box does not reach one millimetre"
         );
+        state.cancel_pending_element();
         canvas_click_with_host(&ctx, &mut state, &no_look, canvas, near, &mut time);
         assert_eq!(
             state.selected,
@@ -11814,6 +12446,570 @@ mod existing_pattern_tests {
         let ink = text_ink(&out, "The pattern was refused.");
         out.drop_without_applying_deltas();
         assert_ne!(ink, warn, "a refusal still uses the error color");
+    }
+
+    #[test]
+    fn window_and_crossing_select_lines_by_the_real_curve_not_the_box() {
+        let mut state = plain_state();
+        state
+            .tile
+            .try_add(TileElement::Line {
+                p0: Coordinate::new(25.0, 25.0),
+                p1: Coordinate::new(55.0, 35.0),
+            })
+            .unwrap();
+        state
+            .tile
+            .try_add(TileElement::Line {
+                p0: Coordinate::new(30.0, 30.0),
+                p1: Coordinate::new(80.0, 30.0),
+            })
+            .unwrap();
+        state
+            .tile
+            .try_add(TileElement::Line {
+                p0: Coordinate::new(60.0, 60.0),
+                p1: Coordinate::new(80.0, 80.0),
+            })
+            .unwrap();
+        state
+            .tile
+            .try_add(TileElement::Arc {
+                center: Coordinate::new(70.0, 70.0),
+                radius: 10.0,
+                start_angle: 0.0,
+                end_angle: std::f64::consts::TAU,
+            })
+            .unwrap();
+        state.clear_history();
+        state.set_tool(PatternEditorTool::Select);
+        let before = state.tile.clone();
+        // Left to right is a window: only the wholly inside line.
+        state.click_tile(Coordinate::new(20.0, 20.0));
+        assert!(state.selection_box.is_some());
+        state.click_tile(Coordinate::new(60.0, 60.0));
+        assert!(state.selection_box.is_none());
+        assert_eq!(state.selected, vec![0], "window takes only what is inside");
+        assert_eq!(state.tile, before, "selection adds no geometry");
+        // Right to left is a crossing: whole, part, and touched; not the
+        // circle whose box touches the corner but whose curve does not.
+        state.selected.clear();
+        state.click_tile(Coordinate::new(60.0, 20.0));
+        state.click_tile(Coordinate::new(20.0, 60.0));
+        assert_eq!(
+            state.selected,
+            vec![0, 1, 2],
+            "crossing takes what the curve touches, not a box"
+        );
+    }
+
+    #[test]
+    fn clicks_rectangles_shift_and_ctrl_a_edit_the_selection_list() {
+        let ctx = egui::Context::default();
+        let mut state = plain_state();
+        for y in [20.0, 60.0] {
+            state
+                .tile
+                .try_add(TileElement::Line {
+                    p0: Coordinate::new(20.0, y),
+                    p1: Coordinate::new(40.0, y),
+                })
+                .unwrap();
+        }
+        state.clear_history();
+        state.set_tool(PatternEditorTool::Select);
+        state.click_tile(Coordinate::new(30.0, 20.0));
+        assert_eq!(state.selected, vec![0]);
+        state.click_tile(Coordinate::new(30.0, 60.0));
+        assert_eq!(state.selected, vec![0, 1], "another click adds");
+        state.click_tile_with_shift(Coordinate::new(30.0, 20.0), true);
+        assert_eq!(state.selected, vec![1], "Shift-click removes");
+        editor_shortcut(&ctx, &mut state, egui::Key::A, egui::Modifiers::COMMAND);
+        assert_eq!(state.selected, vec![0, 1], "Ctrl+A selects all");
+        // A Shift crossing rectangle removes only what it touches.
+        state.click_tile(Coordinate::new(50.0, 10.0));
+        state.click_tile_with_shift(Coordinate::new(10.0, 40.0), true);
+        assert_eq!(state.selected, vec![1]);
+        // An empty rectangle changes nothing.
+        state.click_tile(Coordinate::new(50.0, 10.0));
+        state.click_tile(Coordinate::new(50.0, 10.0));
+        assert_eq!(state.selected, vec![1]);
+        assert!(state.selection_box.is_none());
+    }
+
+    #[test]
+    fn dragging_a_rectangle_selects_and_uses_crosshair_only() {
+        let ctx = egui::Context::default();
+        ctx.set_pixels_per_point(1.0);
+        let canvas = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 500.0));
+        let x = egui::Color32::from_rgb(0xE1, 0x22, 0x33);
+        let y = egui::Color32::from_rgb(0x22, 0xCC, 0x44);
+        let look = CursorLook {
+            size_percent: 50.0,
+            pick_box: 4.0,
+            x,
+            y,
+        };
+        let host = look_host(Some(look));
+        let mut state = plain_state();
+        for line_y in [20.0, 60.0] {
+            state
+                .tile
+                .try_add(TileElement::Line {
+                    p0: Coordinate::new(20.0, line_y),
+                    p1: Coordinate::new(40.0, line_y),
+                })
+                .unwrap();
+        }
+        state.clear_history();
+        state.set_tool(PatternEditorTool::Select);
+        let tile_rect = fitted_tile_rect(
+            canvas,
+            state.tile.width,
+            state.tile.height,
+            state.tile_zoom,
+            state.tile_pan,
+        );
+        let start = model_to_screen(
+            tile_rect,
+            state.tile.width,
+            state.tile.height,
+            Coordinate::new(50.0, 70.0),
+        );
+        let end = model_to_screen(
+            tile_rect,
+            state.tile.width,
+            state.tile.height,
+            Coordinate::new(10.0, 10.0),
+        );
+        let mut time = ctx.input(|input| input.time) + 1.0;
+        time += 1.0 / 60.0;
+        canvas_frame_with_host(
+            &ctx,
+            &mut state,
+            &host,
+            canvas,
+            time,
+            vec![egui::Event::PointerMoved(start)],
+        )
+        .drop_without_applying_deltas();
+        time += 1.0 / 60.0;
+        canvas_frame_with_host(
+            &ctx,
+            &mut state,
+            &host,
+            canvas,
+            time,
+            vec![egui::Event::PointerButton {
+                pos: start,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        )
+        .drop_without_applying_deltas();
+        for step in 1..=5 {
+            time += 1.0 / 60.0;
+            let at = start.lerp(end, step as f32 / 5.0);
+            let out = canvas_frame_with_host(
+                &ctx,
+                &mut state,
+                &host,
+                canvas,
+                time,
+                vec![egui::Event::PointerMoved(at)],
+            );
+            if step == 3 {
+                let icon = out.platform_output.cursor_icon;
+                let (x_lines, y_lines, boxes) = cursor_parts(&out, x, y);
+                assert_eq!(icon, egui::CursorIcon::None);
+                assert_eq!(x_lines.len(), 1, "crosshair only");
+                assert_eq!(y_lines.len(), 1, "crosshair only");
+                assert!(boxes.is_empty(), "no pickbox while dragging");
+            }
+            out.drop_without_applying_deltas();
+        }
+        time += 1.0 / 60.0;
+        canvas_frame_with_host(
+            &ctx,
+            &mut state,
+            &host,
+            canvas,
+            time,
+            vec![egui::Event::PointerButton {
+                pos: end,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        )
+        .drop_without_applying_deltas();
+        assert_eq!(state.selected, vec![0, 1], "crossing drag selects both");
+        assert!(state.selection_box.is_none());
+    }
+
+    #[test]
+    fn selection_box_colors_come_from_the_host() {
+        let window = (
+            egui::Color32::from_rgb(1, 2, 3),
+            egui::Color32::from_rgb(4, 5, 6),
+        );
+        let crossing = (
+            egui::Color32::from_rgb(7, 8, 9),
+            egui::Color32::from_rgb(10, 11, 12),
+        );
+        let host = ColorHost { window, crossing };
+        let ctx = egui::Context::default();
+        let canvas = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 500.0));
+        let mut time = ctx.input(|input| input.time) + 1.0;
+        let mut state = plain_state();
+        state.set_tool(PatternEditorTool::Select);
+        state.selection_box = Some(SelectionBox {
+            start: Coordinate::new(20.0, 20.0),
+            end: Coordinate::new(60.0, 60.0),
+            dragging: false,
+        });
+        time += 1.0 / 60.0;
+        let out = canvas_frame_with_host(&ctx, &mut state, &host, canvas, time, vec![]);
+        let shapes = flat_shapes(&out);
+        assert!(
+            shapes.iter().any(|shape| matches!(
+                shape,
+                egui::Shape::Rect(rect) if rect.fill == window.1 && rect.rect.width() > 10.0
+            )),
+            "window fill from host"
+        );
+        assert!(
+            shapes.iter().any(|shape| matches!(
+                shape,
+                egui::Shape::Rect(rect)
+                    if rect.stroke.color == window.0 && rect.stroke.width == 1.0
+            )),
+            "window solid outline from host"
+        );
+        out.drop_without_applying_deltas();
+
+        state.selection_box = Some(SelectionBox {
+            start: Coordinate::new(60.0, 20.0),
+            end: Coordinate::new(20.0, 60.0),
+            dragging: false,
+        });
+        time += 1.0 / 60.0;
+        let out = canvas_frame_with_host(&ctx, &mut state, &host, canvas, time, vec![]);
+        let shapes = flat_shapes(&out);
+        assert!(
+            shapes.iter().any(|shape| matches!(
+                shape,
+                egui::Shape::Rect(rect) if rect.fill == crossing.1 && rect.rect.width() > 10.0
+            )),
+            "crossing fill from host"
+        );
+        assert!(
+            shapes.iter().any(|shape| matches!(
+                shape,
+                egui::Shape::LineSegment { stroke, .. }
+                    if stroke.color == crossing.0 && stroke.width == 1.0
+            )),
+            "crossing dashed outline from host"
+        );
+        out.drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn a_crossing_rectangle_trims_and_extends_every_object_it_touches() {
+        let mut state = plain_state();
+        state
+            .tile
+            .try_add(TileElement::Line {
+                p0: Coordinate::new(20.0, 50.0),
+                p1: Coordinate::new(80.0, 50.0),
+            })
+            .unwrap();
+        state
+            .tile
+            .try_add(TileElement::Line {
+                p0: Coordinate::new(35.0, 10.0),
+                p1: Coordinate::new(35.0, 90.0),
+            })
+            .unwrap();
+        state
+            .tile
+            .try_add(TileElement::Line {
+                p0: Coordinate::new(65.0, 10.0),
+                p1: Coordinate::new(65.0, 90.0),
+            })
+            .unwrap();
+        state.clear_history();
+        state.selected = vec![1, 2];
+        state.set_tool(PatternEditorTool::Trim);
+        state.click_tile(Coordinate::new(55.0, 60.0));
+        state.click_tile(Coordinate::new(45.0, 40.0));
+        assert_eq!(state.tile.elements().len(), 4);
+        let mut horizontal: Vec<_> = state
+            .tile
+            .elements()
+            .iter()
+            .filter_map(|element| match element {
+                TileElement::Line { p0, p1 }
+                    if (p0.y() - 50.0).abs() < 1e-6 && (p1.y() - 50.0).abs() < 1e-6 =>
+                {
+                    Some((*p0, *p1))
+                }
+                _ => None,
+            })
+            .collect();
+        horizontal.sort_by(|a, b| a.0.x().total_cmp(&b.0.x()));
+        assert_eq!(horizontal.len(), 2);
+        assert!(horizontal[0].0.distance_to(&Coordinate::new(20.0, 50.0)) < 1e-6);
+        assert!(horizontal[0].1.distance_to(&Coordinate::new(35.0, 50.0)) < 1e-6);
+        assert!(horizontal[1].0.distance_to(&Coordinate::new(65.0, 50.0)) < 1e-6);
+        assert!(horizontal[1].1.distance_to(&Coordinate::new(80.0, 50.0)) < 1e-6);
+        assert!(state.undo());
+        assert_eq!(state.tile.elements().len(), 3, "all trims one step");
+
+        let mut state = plain_state();
+        state
+            .tile
+            .try_add(TileElement::Line {
+                p0: Coordinate::new(20.0, 50.0),
+                p1: Coordinate::new(60.0, 50.0),
+            })
+            .unwrap();
+        state
+            .tile
+            .try_add(TileElement::Line {
+                p0: Coordinate::new(80.0, 10.0),
+                p1: Coordinate::new(80.0, 90.0),
+            })
+            .unwrap();
+        state.clear_history();
+        state.selected = vec![1];
+        state.set_tool(PatternEditorTool::Extend);
+        state.click_tile(Coordinate::new(65.0, 55.0));
+        state.click_tile(Coordinate::new(55.0, 45.0));
+        let (a, b) = state.tile.elements()[0].endpoints().unwrap();
+        assert!(a.distance_to(&Coordinate::new(20.0, 50.0)) < 1e-6);
+        assert!(b.distance_to(&Coordinate::new(80.0, 50.0)) < 1e-6, "{b:?}");
+    }
+
+    #[test]
+    fn multiple_selection_moves_deletes_and_drags_grips_as_one_step() {
+        let ctx = egui::Context::default();
+        let mut state = plain_state();
+        for y in [20.0, 40.0, 60.0] {
+            state
+                .tile
+                .try_add(TileElement::Line {
+                    p0: Coordinate::new(10.0, y),
+                    p1: Coordinate::new(30.0, y),
+                })
+                .unwrap();
+        }
+        state.clear_history();
+        state.set_tool(PatternEditorTool::Select);
+        editor_shortcut(&ctx, &mut state, egui::Key::A, egui::Modifiers::COMMAND);
+        assert_eq!(state.selected, vec![0, 1, 2]);
+        state.set_tool(PatternEditorTool::Move);
+        state.click_tile(Coordinate::new(0.0, 0.0));
+        state.click_tile(Coordinate::new(5.0, 5.0));
+        assert!(
+            state.selected.is_empty(),
+            "a finished command leaves nothing selected"
+        );
+        for (index, y) in [25.0, 45.0, 65.0].into_iter().enumerate() {
+            let (a, b) = state.tile.elements()[index].endpoints().unwrap();
+            assert!(a.distance_to(&Coordinate::new(15.0, y)) < 1e-9);
+            assert!(b.distance_to(&Coordinate::new(35.0, y)) < 1e-9);
+        }
+        assert!(state.undo());
+        assert!(state.selected.is_empty(), "undo leaves no stale selection");
+        for (index, y) in [20.0, 40.0, 60.0].into_iter().enumerate() {
+            let (a, _) = state.tile.elements()[index].endpoints().unwrap();
+            assert!(a.distance_to(&Coordinate::new(10.0, y)) < 1e-9);
+        }
+        assert!(state.redo());
+        assert!(state.selected.is_empty());
+
+        state.set_tool(PatternEditorTool::Select);
+        editor_shortcut(&ctx, &mut state, egui::Key::A, egui::Modifiers::COMMAND);
+        state.delete_selected();
+        assert!(state.tile.elements().is_empty());
+        assert!(state.selected.is_empty());
+        assert!(state.undo());
+        assert_eq!(state.tile.elements().len(), 3, "delete of all is one step");
+        assert!(state.redo());
+        assert!(state.tile.elements().is_empty());
+
+        // Grips show on both selected lines; dragging one changes only it.
+        let mut state = plain_state();
+        state
+            .tile
+            .try_add(TileElement::Line {
+                p0: Coordinate::new(20.0, 20.0),
+                p1: Coordinate::new(40.0, 20.0),
+            })
+            .unwrap();
+        state
+            .tile
+            .try_add(TileElement::Line {
+                p0: Coordinate::new(20.0, 60.0),
+                p1: Coordinate::new(40.0, 60.0),
+            })
+            .unwrap();
+        state.clear_history();
+        state.set_tool(PatternEditorTool::Select);
+        state.click_tile(Coordinate::new(30.0, 20.0));
+        state.click_tile(Coordinate::new(30.0, 60.0));
+        assert_eq!(state.selected, vec![0, 1]);
+        state.grip_drag = Some(GripDrag {
+            index: 0,
+            kind: GripKind::End,
+            original: state.tile.elements()[0].clone(),
+            from: Coordinate::new(40.0, 20.0),
+            to: Coordinate::new(55.0, 30.0),
+        });
+        state.finish_grip_drag();
+        assert_eq!(
+            state.tile.elements()[0],
+            TileElement::Line {
+                p0: Coordinate::new(20.0, 60.0),
+                p1: Coordinate::new(40.0, 60.0),
+            },
+            "the other selected line stays put"
+        );
+        assert_eq!(
+            state.tile.elements()[1],
+            TileElement::Line {
+                p0: Coordinate::new(20.0, 20.0),
+                p1: Coordinate::new(55.0, 30.0),
+            }
+        );
+        assert_eq!(state.selected, vec![0, 1], "both stay selected");
+    }
+
+    #[test]
+    fn a_rectangle_never_starts_on_a_grip_a_resize_handle_or_a_button() {
+        let ctx = egui::Context::default();
+        ctx.set_pixels_per_point(1.0);
+        let host = test_host(false);
+        let canvas = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 500.0));
+
+        // A grip drag moves the line and starts no rectangle.
+        let mut state = plain_state();
+        draw_line(&mut state, (20.0, 20.0), (40.0, 20.0));
+        state.set_tool(PatternEditorTool::Select);
+        state.click_tile(Coordinate::new(30.0, 20.0));
+        let tile_rect = fitted_tile_rect(
+            canvas,
+            state.tile.width,
+            state.tile.height,
+            state.tile_zoom,
+            state.tile_pan,
+        );
+        let grip = model_to_screen(
+            tile_rect,
+            state.tile.width,
+            state.tile.height,
+            Coordinate::new(40.0, 20.0),
+        );
+        let target = model_to_screen(
+            tile_rect,
+            state.tile.width,
+            state.tile.height,
+            Coordinate::new(40.0, 35.0),
+        );
+        let mut time = ctx.input(|input| input.time) + 1.0;
+        canvas_drag_with_host(&ctx, &mut state, &host, canvas, grip, target, 5, &mut time);
+        assert!(state.selection_box.is_none(), "a grip is not empty space");
+        let (_, moved_end) = state.tile.elements()[0].endpoints().unwrap();
+        assert!((moved_end.y() - 35.0).abs() < 0.5, "{moved_end:?}");
+
+        // A resize handle drag resizes and starts no rectangle.
+        let mut state = plain_state();
+        state.set_tool(PatternEditorTool::Select);
+        let tile_rect = fitted_tile_rect(
+            canvas,
+            state.tile.width,
+            state.tile.height,
+            state.tile_zoom,
+            state.tile_pan,
+        );
+        let handle = tile_rect.right_center();
+        canvas_drag_with_host(
+            &ctx,
+            &mut state,
+            &host,
+            canvas,
+            handle,
+            handle + egui::vec2(50.0, 0.0),
+            5,
+            &mut time,
+        );
+        assert!(state.selection_box.is_none());
+        assert!(state.tile.width > 100.0, "{}", state.tile.width);
+
+        // A press-drag on the floating ribbon over the canvas starts no
+        // rectangle.
+        let ctx = egui::Context::default();
+        let mut state = plain_state();
+        state
+            .tile
+            .try_add(TileElement::Line {
+                p0: Coordinate::new(20.0, 20.0),
+                p1: Coordinate::new(40.0, 20.0),
+            })
+            .unwrap();
+        state.set_tool(PatternEditorTool::Select);
+        let mut time = ctx.input(|input| input.time) + 1.0;
+        for _ in 0..3 {
+            command_frame(&ctx, &mut state, &mut time, vec![]).drop_without_applying_deltas();
+        }
+        let ribbon = state.ribbon_rect.expect("the ribbon has a rect");
+        let start = ribbon.center();
+        let end = start + egui::vec2(40.0, 40.0);
+        command_frame(
+            &ctx,
+            &mut state,
+            &mut time,
+            vec![egui::Event::PointerMoved(start)],
+        )
+        .drop_without_applying_deltas();
+        command_frame(
+            &ctx,
+            &mut state,
+            &mut time,
+            vec![egui::Event::PointerButton {
+                pos: start,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        )
+        .drop_without_applying_deltas();
+        for step in 1..=4 {
+            command_frame(
+                &ctx,
+                &mut state,
+                &mut time,
+                vec![egui::Event::PointerMoved(
+                    start.lerp(end, step as f32 / 4.0),
+                )],
+            )
+            .drop_without_applying_deltas();
+        }
+        command_frame(
+            &ctx,
+            &mut state,
+            &mut time,
+            vec![egui::Event::PointerButton {
+                pos: end,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        )
+        .drop_without_applying_deltas();
+        assert!(state.selection_box.is_none(), "a button is not empty space");
     }
 
     #[test]
