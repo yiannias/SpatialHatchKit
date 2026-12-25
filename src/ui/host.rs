@@ -118,6 +118,22 @@ pub enum HatchEvent {
     },
 }
 
+/// The AutoCAD-style cursor a host asks the pattern editor to draw in place
+/// of the built-in cursor look.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CursorLook {
+    /// Length of each crosshair line as a percentage of the drawing area's
+    /// width or height, centered on the cursor. `100` reaches the edges.
+    pub size_percent: f32,
+    /// Half-width of the pick box in pixels. The box is `2 * pick_box + 1`
+    /// across.
+    pub pick_box: f32,
+    /// Color of the horizontal crosshair line and the pick box.
+    pub x: egui::Color32,
+    /// Color of the vertical crosshair line.
+    pub y: egui::Color32,
+}
+
 /// The colors the hatch list and editor paint with, already resolved for the
 /// active light or dark palette. The host builds this from its own theme.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -298,6 +314,27 @@ pub trait HatchHost {
     /// corners. The default is no, so a host keeps the pens as they are today.
     fn pane_borders(&self) -> bool {
         false
+    }
+
+    /// The AutoCAD-style cursor look for the editor's drawing area, or `None`
+    /// to keep the built-in cursor shapes and icons. The default is `None`, so
+    /// nothing changes for a host that does not ask.
+    fn cursor_look(&self) -> Option<CursorLook> {
+        None
+    }
+
+    /// Outline and fill colors for the selection rectangle: `[window, crossing]`.
+    /// A window is left to right, a crossing right to left. The default uses the
+    /// published theme's blue and green at about 25 percent fill strength.
+    fn selection_box_colors(&self, ui: &Ui) -> [(Color32, Color32); 2] {
+        let colors = spatial_ui_kit::interface_tokens::theme_colors(ui)
+            .unwrap_or(spatial_ui_kit::interface_tokens::InterfaceColors::DARK);
+        let fill =
+            |color: Color32| Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 64);
+        [
+            (colors.pill_active, fill(colors.pill_active)),
+            (colors.highlight, fill(colors.highlight)),
+        ]
     }
 
     /// Draws the grid snap, object snap, and ortho toggles, for an editor whose
@@ -569,6 +606,7 @@ mod tests {
         assert_eq!(host.pat_comments(&tile, 0.05), None);
         host.pat_comments_read("Test", &[]);
         assert!(!host.pane_borders());
+        assert_eq!(host.cursor_look(), None);
         assert!(!host.can_export_dwg());
         assert!(!host.footer_messages());
         assert!(!host.can_import_dwg());

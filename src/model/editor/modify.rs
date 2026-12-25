@@ -1,5 +1,6 @@
 //! Native tile transforms. Validation is transactional: rejected gestures
 //! never mutate the caller's draft or flatten a curve into PAT families.
+use super::clip::clip_to_tile;
 use super::{PatternTile, TileElement};
 use crate::model::Coordinate;
 
@@ -17,17 +18,8 @@ pub enum Modification {
     },
 }
 
-/// Produces a replacement tile, optionally retaining the source for Copy.
-pub fn apply(
-    tile: &PatternTile,
-    selected: usize,
-    operation: Modification,
-    copy: bool,
-) -> Result<PatternTile, String> {
-    let source = tile
-        .elements()
-        .get(selected)
-        .ok_or("Select geometry first")?;
+/// One element under `operation`, before any clipping to the tile.
+pub(crate) fn transform_element(element: &TileElement, operation: Modification) -> TileElement {
     let map = |point: Coordinate| -> Coordinate {
         match operation {
             Modification::Move { delta } => {
@@ -46,12 +38,7 @@ pub fn apply(
             }
         }
     };
-    if let Modification::Mirror { first, second } = operation {
-        if first.distance_to(&second) < 1e-9 {
-            return Err("Choose two different mirror-axis points".into());
-        }
-    }
-    let changed = match source {
+    match element {
         TileElement::Line { p0, p1 } => TileElement::Line {
             p0: map(*p0),
             p1: map(*p1),
@@ -84,7 +71,26 @@ pub fn apply(
                 end_angle: end,
             }
         }
-    };
+    }
+}
+
+/// Produces a replacement tile, optionally retaining the source for Copy.
+pub fn apply(
+    tile: &PatternTile,
+    selected: usize,
+    operation: Modification,
+    copy: bool,
+) -> Result<PatternTile, String> {
+    let source = tile
+        .elements()
+        .get(selected)
+        .ok_or("Select geometry first")?;
+    if let Modification::Mirror { first, second } = operation {
+        if first.distance_to(&second) < 1e-9 {
+            return Err("Choose two different mirror-axis points".into());
+        }
+    }
+    let changed = transform_element(source, operation);
     let mut result = PatternTile::new_rectangular(tile.width, tile.height);
     for (index, element) in tile.elements().iter().enumerate() {
         result
@@ -104,11 +110,91 @@ pub fn apply(
         result
             .try_add(changed)
             .map_err(|_| "The copied geometry must stay inside the tile boundary".to_string())?;
-    }
-    if copy {
         result.set_style(result.elements().len() - 1, tile.style(selected));
     }
     Ok(result)
+}
+
+/// Applies `operation` to every element in `selected`, clipping each result to
+/// the tile like a freshly drawn element. `copy` keeps the originals and adds
+/// the transformed pieces; otherwise the pieces replace their sources. Returns
+/// the new tile and the indices of the selected results. Refuses only when
+/// nothing at all is left inside the tile.
+pub fn apply_clipped(
+    tile: &PatternTile,
+    selected: &[usize],
+    operation: Modification,
+    copy: bool,
+) -> Result<(PatternTile, Vec<usize>), String> {
+    if selected.is_empty() {
+        return Err("Select geometry first".into());
+    }
+    if let Modification::Mirror { first, second } = operation {
+        if first.distance_to(&second) < 1e-9 {
+            return Err("Choose two different mirror-axis points".into());
+        }
+    }
+    for &index in selected {
+        if index >= tile.elements().len() {
+            return Err("Select geometry first".into());
+        }
+    }
+    let mut indices = selected.to_vec();
+    indices.sort_unstable();
+    indices.dedup();
+    let mut pieces: Vec<(usize, Vec<TileElement>)> = Vec::new();
+    let mut total = 0usize;
+    for &index in &indices {
+        let changed = transform_element(&tile.elements()[index], operation);
+        let clipped = clip_to_tile(&changed, tile.width, tile.height);
+        total += clipped.len();
+        pieces.push((index, clipped));
+    }
+    if total == 0 {
+        return Err("None of that is inside the tile".into());
+    }
+    let mut result = PatternTile::new_rectangular(tile.width, tile.height);
+    let mut new_selection = Vec::new();
+    if copy {
+        for (index, element) in tile.elements().iter().enumerate() {
+            result.try_add(element.clone()).map_err(|_| {
+                "The transformed geometry must stay inside the tile boundary".to_string()
+            })?;
+            result.set_style(index, tile.style(index));
+        }
+        for (index, clipped) in pieces {
+            let style = tile.style(index);
+            for piece in clipped {
+                let new_index = result.elements().len();
+                result.try_add(piece).map_err(|_| {
+                    "The transformed geometry must stay inside the tile boundary".to_string()
+                })?;
+                result.set_style(new_index, style.clone());
+            }
+        }
+        new_selection = indices;
+    } else {
+        for (index, element) in tile.elements().iter().enumerate() {
+            if let Some((_, clipped)) = pieces.iter().find(|(source, _)| *source == index) {
+                let style = tile.style(index);
+                for piece in clipped {
+                    let new_index = result.elements().len();
+                    result.try_add(piece.clone()).map_err(|_| {
+                        "The transformed geometry must stay inside the tile boundary".to_string()
+                    })?;
+                    result.set_style(new_index, style.clone());
+                    new_selection.push(new_index);
+                }
+            } else {
+                let new_index = result.elements().len();
+                result.try_add(element.clone()).map_err(|_| {
+                    "The transformed geometry must stay inside the tile boundary".to_string()
+                })?;
+                result.set_style(new_index, tile.style(index));
+            }
+        }
+    }
+    Ok((result, new_selection))
 }
 
 #[cfg(test)]
