@@ -445,6 +445,7 @@ impl PatternEditorState {
             .map(|point| point.is_continuation.then(Instant::now))
             .collect();
         self.record_step();
+        self.sync_line_last_vertex();
     }
 
     /// The yes to a note: makes a proposed move, and closes the note.
@@ -994,9 +995,20 @@ impl PatternEditorState {
             Some(0) => self.accept_angle_note(),
             Some(_) if proposed => self.drop_angle_note(),
             // The adjustment is the last step, since any other action closes
-            // the note.
+            // the note. A running Line keeps its points and picks up the
+            // restored end.
             Some(_) => {
+                let run = (self.tool == PatternEditorTool::Line && self.pending_points.len() >= 2)
+                    .then(|| (self.pending_points.clone(), self.pending_start_free));
                 self.undo();
+                if let Some((points, start_free)) = run
+                    && self.tool == PatternEditorTool::Line
+                    && self.pending_points.is_empty()
+                {
+                    self.pending_points = points;
+                    self.pending_start_free = start_free;
+                    self.sync_line_last_vertex();
+                }
             }
             None => {}
         }
@@ -1342,6 +1354,90 @@ mod tests {
         let end = |i: usize| state.tile.elements()[i].endpoints().unwrap().1;
         assert_eq!(end(2), end(3));
         assert_eq!(end(2), end(4));
+    }
+
+    #[test]
+    fn a_line_run_follows_the_line_after_hatch_angles_moves_or_puts_it_back() {
+        let next_segment = |state: &mut PatternEditorState, from: Coordinate, name: &str| {
+            state.click_tile(Coordinate::new(from.x(), 90.0));
+            assert_eq!(state.tile.elements().len(), 2, "{name}");
+            let (start, _) = state.tile.elements()[1].endpoints().unwrap();
+            assert!(
+                start.distance_to(&from) < 1e-6,
+                "{name}: {start:?} vs {from:?}"
+            );
+        };
+
+        // Put It Back restores the line and keeps the run going.
+        {
+            let mut state = state(Some(HatchAngles::AfterDrawing));
+            state.set_tool(PatternEditorTool::Line);
+            state.click_tile(Coordinate::new(THIRTY.0.0, THIRTY.0.1));
+            state.click_tile(Coordinate::new(THIRTY.1.0, THIRTY.1.1));
+            let (_, turned_end) = state.tile.elements()[0].endpoints().unwrap();
+            assert!(
+                state
+                    .pending_points
+                    .last()
+                    .is_some_and(|last| last.distance_to(&turned_end) < 1e-9)
+            );
+            state.answer_angle_note(Some(1));
+            assert_eq!(state.tool, PatternEditorTool::Line);
+            assert_eq!(state.pending_points.len(), 2, "the run keeps going");
+            let (_, restored_end) = state.tile.elements()[0].endpoints().unwrap();
+            assert!(restored_end.distance_to(&Coordinate::new(THIRTY.1.0, THIRTY.1.1)) < 1e-9);
+            assert!(
+                state
+                    .pending_points
+                    .last()
+                    .is_some_and(|last| last.distance_to(&restored_end) < 1e-9)
+            );
+            next_segment(&mut state, restored_end, "after Put It Back");
+        }
+
+        // Accepting a proposed move continues from the turned end.
+        {
+            let mut state = state(Some(HatchAngles::AfterDrawing));
+            state.set_tool(PatternEditorTool::Line);
+            state.click_tile(Coordinate::new(FAR.0.0, FAR.0.1));
+            state.click_tile(Coordinate::new(FAR.1.0, FAR.1.1));
+            assert!(
+                state
+                    .angle_note
+                    .as_ref()
+                    .is_some_and(|note| note.proposal.is_some())
+            );
+            state.answer_angle_note(Some(0));
+            let (_, moved_end) = state.tile.elements()[0].endpoints().unwrap();
+            assert!(
+                state
+                    .pending_points
+                    .last()
+                    .is_some_and(|last| last.distance_to(&moved_end) < 1e-9)
+            );
+            next_segment(&mut state, moved_end, "after Use");
+        }
+
+        // The red-line button also continues from the moved end.
+        {
+            let mut state = state(Some(HatchAngles::AfterDrawing));
+            state.set_tool(PatternEditorTool::Line);
+            state.click_tile(Coordinate::new(FAR.0.0, FAR.0.1));
+            state.click_tile(Coordinate::new(FAR.1.0, FAR.1.1));
+            state.answer_angle_note(Some(1));
+            assert_eq!(state.tool, PatternEditorTool::Line);
+            let turn = state.turn_of_the_only_red_line();
+            assert!(turn.is_some());
+            state.apply_red_line_action(turn);
+            let (_, action_end) = state.tile.elements()[0].endpoints().unwrap();
+            assert!(
+                state
+                    .pending_points
+                    .last()
+                    .is_some_and(|last| last.distance_to(&action_end) < 1e-9)
+            );
+            next_segment(&mut state, action_end, "after the red-line button");
+        }
     }
 
     #[test]

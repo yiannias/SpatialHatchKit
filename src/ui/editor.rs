@@ -467,6 +467,9 @@ pub struct PatternEditorState {
     saved: Option<(String, PatternTile, f64)>,
     document_name: Option<String>,
     selected: Vec<usize>,
+    /// The element newly drawn and highlighted by `add_one`, while that
+    /// highlight has not been replaced by the person's own selection.
+    selection_highlight: Option<usize>,
     /// Whether a modify tool is still collecting objects before its points.
     modify_selecting: bool,
     /// Whether Trim or Extend is still asking for its cutting or boundary edges.
@@ -768,6 +771,7 @@ impl PatternEditorState {
             saved: None,
             document_name: None,
             selected: Vec::new(),
+            selection_highlight: None,
             modify_selecting: false,
             trim_selecting_edges: false,
             trim_all_edges: false,
@@ -837,6 +841,7 @@ impl PatternEditorState {
         self.pending_crossing_since = None;
         self.continuation_ready_at.clear();
         self.selected.clear();
+        self.selection_highlight = None;
         self.modify_selecting = false;
         self.trim_selecting_edges = false;
         self.trim_all_edges = false;
@@ -885,6 +890,7 @@ impl PatternEditorState {
         self.drop_angle_note();
         self.cancel_pending_element();
         self.selected.clear();
+        self.selection_highlight = None;
         self.modify_selecting = self.is_pick_modify_tool();
         self.trim_selecting_edges = matches!(
             self.tool,
@@ -1210,6 +1216,7 @@ impl PatternEditorState {
             self.pending_crossing_since = None;
             self.error = None;
             self.selected.clear();
+            self.selection_highlight = None;
             self.modify_selecting = false;
             self.trim_selecting_edges = false;
             self.trim_all_edges = false;
@@ -1547,6 +1554,7 @@ impl PatternEditorState {
             preserved_selection.extend(first_new..self.tile.elements().len());
         }
         self.selected = preserved_selection;
+        self.selection_highlight = None;
         self.refresh_untileable_lines();
         self.continuation_ready_at = self
             .tile
@@ -1574,6 +1582,7 @@ impl PatternEditorState {
         }
         if removed {
             self.selected.clear();
+            self.selection_highlight = None;
             if self.is_pick_modify_tool() {
                 self.modify_selecting = true;
                 self.cancel_pending_element();
@@ -1615,6 +1624,15 @@ impl PatternEditorState {
                 | PatternEditorTool::Rotate
                 | PatternEditorTool::Mirror
         ) && self.selected.is_empty();
+        let highlight_only = self
+            .selection_highlight
+            .is_some_and(|index| self.selected.len() == 1 && self.selected[0] == index);
+        if matches!(tool, PatternEditorTool::Trim | PatternEditorTool::Extend) {
+            if highlight_only {
+                self.selected.clear();
+            }
+            self.selection_highlight = None;
+        }
         self.trim_selecting_edges =
             matches!(tool, PatternEditorTool::Trim | PatternEditorTool::Extend)
                 && self.selected.is_empty();
@@ -1632,7 +1650,12 @@ impl PatternEditorState {
         self.handle_tile_click(point, shift);
         let changed = self.tile != self.history_base;
         self.record_step();
-        if let Some(before) = before.filter(|_| changed) {
+        if let Some(before) = before.filter(|_| changed)
+            && !matches!(
+                self.tool,
+                PatternEditorTool::Trim | PatternEditorTool::Extend
+            )
+        {
             self.angles_after_edit(&before);
         }
         if self.tool == PatternEditorTool::Line && self.pending_points.len() >= 2 {
@@ -1647,6 +1670,7 @@ impl PatternEditorState {
         }
         self.cancel_pending_element();
         self.selected.clear();
+        self.selection_highlight = None;
         self.modify_selecting = false;
         self.trim_selecting_edges = false;
         self.trim_all_edges = false;
@@ -1692,6 +1716,7 @@ impl PatternEditorState {
         self.error = None;
         if self.tool == PatternEditorTool::Select {
             self.selected.clear();
+            self.selection_highlight = None;
             if let Some(picked) = self.pick_element_at(point) {
                 self.selected.push(picked);
             }
@@ -1767,6 +1792,7 @@ impl PatternEditorState {
         if self.modify_selecting {
             match self.pick_element_at(raw_point) {
                 Some(index) => {
+                    self.selection_highlight = None;
                     if shift {
                         self.selected.retain(|&selected| selected != index);
                     } else if !self.selected.contains(&index) {
@@ -1877,6 +1903,9 @@ impl PatternEditorState {
     }
 
     fn sync_line_last_vertex(&mut self) {
+        if self.tool != PatternEditorTool::Line || self.pending_points.len() < 2 {
+            return;
+        }
         let Some(old) = self.pending_points.last().copied() else {
             return;
         };
@@ -1894,18 +1923,25 @@ impl PatternEditorState {
     }
 
     fn close_line_run(&mut self) {
-        if self.tool != PatternEditorTool::Line || self.pending_points.len() < 2 {
+        if self.tool != PatternEditorTool::Line || self.pending_points.len() < 3 {
             return;
         }
         let first = self.pending_points[0];
-        if self
-            .pending_points
-            .last()
-            .is_some_and(|last| last.distance_to(&first) < 1e-9)
-        {
+        let last = *self.pending_points.last().unwrap();
+        if last.distance_to(&first) < 1e-9 {
             return;
         }
-        self.click_tile(first);
+        self.drop_angle_note();
+        let before = self.hatch_angles.map(|_| self.tile.clone());
+        self.add_element(TileElement::Line {
+            p0: last,
+            p1: first,
+        });
+        let changed = self.tile != self.history_base;
+        self.record_step();
+        if let Some(before) = before.filter(|_| changed) {
+            self.angles_after_edit(&before);
+        }
         self.finish_command();
     }
 
@@ -1920,6 +1956,7 @@ impl PatternEditorState {
         if self.tile.remove(last_index).is_some() {
             self.pending_points.pop();
             self.selected.clear();
+            self.selection_highlight = None;
             self.refresh_untileable_lines();
             self.continuation_ready_at = self
                 .tile
@@ -1947,6 +1984,7 @@ impl PatternEditorState {
         if self.trim_selecting_edges {
             match self.pick_element_at(raw_point) {
                 Some(index) => {
+                    self.selection_highlight = None;
                     if shift {
                         self.selected.retain(|&selected| selected != index);
                     } else if !self.selected.contains(&index) {
@@ -1985,22 +2023,24 @@ impl PatternEditorState {
                 let old_len = self.tile.elements().len();
                 let new_len = tile.elements().len();
                 self.tile = tile;
+                let delta = new_len as isize - old_len as isize;
+                let pieces = (delta + 1).max(0) as usize;
                 if !self.trim_all_edges {
-                    let delta = new_len as isize - old_len as isize;
                     self.selected = self
                         .selected
                         .iter()
-                        .filter_map(|&index| {
+                        .flat_map(|&index| {
                             if index == target {
-                                None
+                                (target..target + pieces).collect::<Vec<_>>()
                             } else if index > target {
-                                Some((index as isize + delta).max(0) as usize)
+                                vec![(index as isize + delta).max(0) as usize]
                             } else {
-                                Some(index)
+                                vec![index]
                             }
                         })
                         .collect();
                 }
+                self.selection_highlight = None;
                 self.refresh_untileable_lines();
                 self.continuation_ready_at = self
                     .tile
@@ -2055,6 +2095,7 @@ impl PatternEditorState {
             Ok((tile, new_selection)) => {
                 self.tile = tile;
                 self.selected = new_selection;
+                self.selection_highlight = None;
                 self.refresh_untileable_lines();
                 self.continuation_ready_at = self
                     .tile
@@ -2185,6 +2226,7 @@ impl PatternEditorState {
             self.error = Some("The geometry must stay inside the tile boundary".into());
         } else {
             self.selected = vec![self.tile.elements().len() - 1];
+            self.selection_highlight = Some(self.tile.elements().len() - 1);
             self.tile
                 .set_style(self.tile.elements().len() - 1, self.creation_style.clone());
             self.refresh_untileable_lines();
@@ -2618,10 +2660,11 @@ impl PatternEditorState {
         let asking = self.tool == PatternEditorTool::Mirror
             && !self.modify_selecting
             && self.pending_points.len() >= 2;
-        let line_buttons = self.tool == PatternEditorTool::Line && self.pending_points.len() >= 2;
+        let line_close = self.tool == PatternEditorTool::Line && self.pending_points.len() >= 3;
+        let line_undo = self.tool == PatternEditorTool::Line && self.pending_points.len() >= 2;
         let mut answer = None;
-        let mut line_close = false;
-        let mut line_undo = false;
+        let mut close_clicked = false;
+        let mut undo_clicked = false;
         let visuals = ctx.global_style().visuals.clone();
         egui::Area::new(egui::Id::unique("pattern_editor_command_prompt"))
             .order(spatial_ui_kit::layers::Layer::Floating.order())
@@ -2644,12 +2687,14 @@ impl PatternEditorState {
                                     answer = Some(false);
                                 }
                             }
-                            if line_buttons {
+                            if line_close {
                                 if spatial_ui_kit::row_button::row_button(ui, "Close").clicked() {
-                                    line_close = true;
+                                    close_clicked = true;
                                 }
+                            }
+                            if line_undo {
                                 if spatial_ui_kit::row_button::row_button(ui, "Undo").clicked() {
-                                    line_undo = true;
+                                    undo_clicked = true;
                                 }
                             }
                         });
@@ -2657,9 +2702,9 @@ impl PatternEditorState {
             });
         if let Some(erase) = answer {
             self.answer_mirror(erase);
-        } else if line_close {
+        } else if close_clicked {
             self.close_line_run();
-        } else if line_undo {
+        } else if undo_clicked {
             self.undo_line_segment();
         }
     }
@@ -2847,6 +2892,7 @@ impl PatternEditorState {
                     }
                     self.cancel_pending_element();
                     self.selected.clear();
+                    self.selection_highlight = None;
                     self.modify_selecting = false;
                     self.trim_selecting_edges = false;
                     self.trim_all_edges = false;
@@ -3489,8 +3535,12 @@ impl PatternEditorState {
             None
         };
         // Object snap preview: a marker where the cursor will land when snap
-        // moves it (onto a pink boundary dot, a tile edge, ...).
-        if let Some(hover) = self.hover_point.filter(|_| self.assists.object_snap) {
+        // moves it (onto a pink boundary dot, a tile edge, ...). A tool asking
+        // for objects does not snap: AutoCAD snaps only when asking for points.
+        if let Some(hover) = self
+            .hover_point
+            .filter(|_| self.assists.object_snap && !self.wants_pickbox())
+        {
             let snapped = self.assist_point(hover);
             if (snapped.x() - hover.x()).hypot(snapped.y() - hover.y()) > 1e-9 {
                 let at = model_to_screen(tile_rect, self.tile.width, self.tile.height, snapped);
@@ -3673,25 +3723,30 @@ impl PatternEditorState {
         let x_color = cursor_look_color(ui, surface, look.x);
         let y_color = cursor_look_color(ui, surface, look.y);
         // On the snapped point when a snap holds the cursor, as the drawn
-        // line is.
-        let pos = match self.hover_point {
-            Some(hover) => {
-                let snapped = if self.tool == PatternEditorTool::Line
-                    && let Some(start) = self.pending_points.last().copied()
-                {
-                    let start_free = self.pending_start_free && self.pending_points.len() == 1;
-                    self.line_start_and_end(start, hover, start_free).1
-                } else {
-                    self.assist_point(hover)
-                };
-                if (snapped.x() - hover.x()).abs() > 1e-9 || (snapped.y() - hover.y()).abs() > 1e-9
-                {
-                    model_to_screen(tile_rect, self.tile.width, self.tile.height, snapped)
-                } else {
-                    pos
+        // line is. A pickbox asks for objects, so its cursor stays raw.
+        let pos = if self.wants_pickbox() {
+            pos
+        } else {
+            match self.hover_point {
+                Some(hover) => {
+                    let snapped = if self.tool == PatternEditorTool::Line
+                        && let Some(start) = self.pending_points.last().copied()
+                    {
+                        let start_free = self.pending_start_free && self.pending_points.len() == 1;
+                        self.line_start_and_end(start, hover, start_free).1
+                    } else {
+                        self.assist_point(hover)
+                    };
+                    if (snapped.x() - hover.x()).abs() > 1e-9
+                        || (snapped.y() - hover.y()).abs() > 1e-9
+                    {
+                        model_to_screen(tile_rect, self.tile.width, self.tile.height, snapped)
+                    } else {
+                        pos
+                    }
                 }
+                None => pos,
             }
-            None => pos,
         };
         let ppp = ui.ctx().pixels_per_point();
         let snap_px = |value: f32| (value * ppp).round() / ppp;
@@ -10279,9 +10334,59 @@ mod existing_pattern_tests {
         state.click_tile(p2);
         assert_eq!(state.tile.elements().len(), 1);
         command_key(&ctx, &mut state, &mut time, egui::Key::C);
-        assert_eq!(state.tile.elements().len(), 2, "C closes the run");
+        assert_eq!(
+            state.tile.elements().len(),
+            1,
+            "Close needs at least two segments"
+        );
+        assert_eq!(state.tool, PatternEditorTool::Line);
+        assert_eq!(state.pending_points.len(), 2);
+        state.click_tile(p3);
+        assert_eq!(state.tile.elements().len(), 2);
+        command_key(&ctx, &mut state, &mut time, egui::Key::C);
+        assert_eq!(state.tile.elements().len(), 3, "C closes the run");
         assert_eq!(state.tool, PatternEditorTool::Select);
         assert!(state.selected.is_empty());
+        assert!(state.pending_points.is_empty());
+    }
+
+    #[test]
+    fn line_close_needs_two_segments_and_goes_straight_to_the_stored_first_point() {
+        let mut state = plain_state();
+        state.assists = DrawingAssists {
+            grid_snap: true,
+            ortho: true,
+            angle_snap: true,
+            object_snap: true,
+            ..Default::default()
+        };
+        let p1 = Coordinate::new(13.0, 21.0);
+        let p2 = Coordinate::new(68.0, 24.0);
+        let p3 = Coordinate::new(57.0, 79.0);
+        state
+            .tile
+            .try_add(TileElement::Line { p0: p1, p1: p2 })
+            .unwrap();
+        state
+            .tile
+            .try_add(TileElement::Line { p0: p2, p1: p3 })
+            .unwrap();
+        state.clear_history();
+        state.set_tool(PatternEditorTool::Line);
+        state.pending_points = vec![p1, p2];
+        state.close_line_run();
+        assert_eq!(state.tile.elements().len(), 2, "one segment is not enough");
+        assert_eq!(state.tool, PatternEditorTool::Line);
+        assert_eq!(state.pending_points.len(), 2);
+        state.pending_points.push(p3);
+        state.close_line_run();
+        assert_eq!(state.tile.elements().len(), 3);
+        let (a, b) = state.tile.elements()[2].endpoints().unwrap();
+        assert!(
+            a.distance_to(&p3) < 1e-9 && b.distance_to(&p1) < 1e-9,
+            "close went straight from the last point to the stored first: {a:?} {b:?}"
+        );
+        assert_eq!(state.tool, PatternEditorTool::Select);
         assert!(state.pending_points.is_empty());
     }
 
@@ -10539,6 +10644,143 @@ mod existing_pattern_tests {
         command_key(&ctx, &mut state, &mut time, egui::Key::Enter);
         assert_eq!(state.tool, PatternEditorTool::Select);
         assert!(state.selected.is_empty());
+    }
+
+    #[test]
+    fn trim_and_extend_start_at_edges_after_drawing_until_the_person_selects() {
+        for tool in [PatternEditorTool::Trim, PatternEditorTool::Extend] {
+            let mut state = plain_state();
+            draw_line(&mut state, (20.0, 20.0), (40.0, 20.0));
+            assert_eq!(state.selected, vec![0], "drawing leaves a highlight");
+            state.set_tool(tool);
+            assert!(state.trim_selecting_edges, "{tool:?} asks for edges");
+            assert!(
+                state.selected.is_empty(),
+                "{tool:?}: the drawing highlight is not a selection"
+            );
+            let prompt = state.modify_prompt_text().unwrap();
+            assert!(prompt.contains("edges"), "{tool:?}: {prompt}");
+            state.command_confirm();
+            assert!(state.trim_all_edges, "{tool:?}: Enter takes all edges");
+        }
+        for tool in [PatternEditorTool::Trim, PatternEditorTool::Extend] {
+            let mut state = plain_state();
+            draw_line(&mut state, (20.0, 20.0), (40.0, 20.0));
+            state.set_tool(PatternEditorTool::Select);
+            state.click_tile(Coordinate::new(30.0, 20.0));
+            assert_eq!(state.selected, vec![0]);
+            state.set_tool(tool);
+            assert!(!state.trim_selecting_edges, "{tool:?} keeps the selection");
+            assert_eq!(state.selected, vec![0]);
+        }
+    }
+
+    #[test]
+    fn trimming_a_selected_edge_keeps_its_remaining_pieces_as_edges() {
+        let mut state = plain_state();
+        state
+            .tile
+            .try_add(TileElement::Line {
+                p0: Coordinate::new(20.0, 50.0),
+                p1: Coordinate::new(80.0, 50.0),
+            })
+            .unwrap();
+        state
+            .tile
+            .try_add(TileElement::Line {
+                p0: Coordinate::new(40.0, 10.0),
+                p1: Coordinate::new(40.0, 90.0),
+            })
+            .unwrap();
+        state
+            .tile
+            .try_add(TileElement::Line {
+                p0: Coordinate::new(60.0, 10.0),
+                p1: Coordinate::new(60.0, 90.0),
+            })
+            .unwrap();
+        state.clear_history();
+        state.selected = vec![0, 1, 2];
+        state.set_tool(PatternEditorTool::Trim);
+        assert!(!state.trim_selecting_edges);
+        state.click_tile(Coordinate::new(50.0, 50.0));
+        assert_eq!(state.tile.elements().len(), 4);
+        assert_eq!(
+            state.selected,
+            vec![0, 1, 2, 3],
+            "the two pieces replace the trimmed edge and stay edges"
+        );
+    }
+
+    #[test]
+    fn hatch_angles_after_i_draw_leaves_trim_and_extend_pieces_alone() {
+        let tan30 = 30.0_f64.to_radians().tan();
+        let mut state = plain_state();
+        state.hatch_angles = Some(HatchAngles::AfterDrawing);
+        let p0 = Coordinate::new(10.0, 10.0);
+        let p1 = Coordinate::new(79.282_032_302_755, 50.0);
+        state.tile.try_add(TileElement::Line { p0, p1 }).unwrap();
+        state
+            .tile
+            .try_add(TileElement::Line {
+                p0: Coordinate::new(40.0, 10.0),
+                p1: Coordinate::new(40.0, 90.0),
+            })
+            .unwrap();
+        state
+            .tile
+            .try_add(TileElement::Line {
+                p0: Coordinate::new(60.0, 10.0),
+                p1: Coordinate::new(60.0, 90.0),
+            })
+            .unwrap();
+        state.clear_history();
+        state.selected = vec![1, 2];
+        state.set_tool(PatternEditorTool::Trim);
+        state.click_tile(Coordinate::new(50.0, 10.0 + 40.0 * tan30));
+        assert_eq!(state.tile.elements().len(), 4);
+        assert!(state.angle_note.is_none(), "trim pieces were not turned");
+        let left_end = Coordinate::new(40.0, 10.0 + 30.0 * tan30);
+        let right_start = Coordinate::new(60.0, 10.0 + 50.0 * tan30);
+        let (l0, l1) = state.tile.elements()[0].endpoints().unwrap();
+        assert!(
+            l0.distance_to(&p0) < 1e-6 && l1.distance_to(&left_end) < 1e-6,
+            "{l0:?} {l1:?}"
+        );
+        let (r0, r1) = state.tile.elements()[1].endpoints().unwrap();
+        assert!(
+            r0.distance_to(&right_start) < 1e-6 && r1.distance_to(&p1) < 1e-6,
+            "{r0:?} {r1:?}"
+        );
+        assert!(state.resize_invalid_lines.contains(&0));
+        assert!(state.resize_invalid_lines.contains(&1));
+
+        let mut state = plain_state();
+        state.hatch_angles = Some(HatchAngles::AfterDrawing);
+        let short_end = Coordinate::new(50.0, 10.0 + 40.0 * tan30);
+        state
+            .tile
+            .try_add(TileElement::Line { p0, p1: short_end })
+            .unwrap();
+        state
+            .tile
+            .try_add(TileElement::Line {
+                p0: Coordinate::new(70.0, 10.0),
+                p1: Coordinate::new(70.0, 70.0),
+            })
+            .unwrap();
+        state.clear_history();
+        state.selected = vec![1];
+        state.set_tool(PatternEditorTool::Extend);
+        state.click_tile(short_end);
+        assert!(state.angle_note.is_none(), "extend pieces were not turned");
+        let (e0, e1) = state.tile.elements()[0].endpoints().unwrap();
+        assert!(e0.distance_to(&p0) < 1e-6);
+        assert!(
+            e1.distance_to(&Coordinate::new(70.0, 10.0 + 60.0 * tan30)) < 1e-6,
+            "{e1:?}"
+        );
+        assert!(state.resize_invalid_lines.contains(&0));
     }
 
     #[test]
@@ -10949,7 +11191,9 @@ mod existing_pattern_tests {
         let at = canvas.center();
         let mut state = plain_state();
         draw_line(&mut state, (20.0, 80.0), (40.0, 80.0));
-        state.selected = vec![0];
+        state.set_tool(PatternEditorTool::Select);
+        state.click_tile(Coordinate::new(30.0, 80.0));
+        assert_eq!(state.selected, vec![0], "the person selected the line");
         for tool in [PatternEditorTool::Trim, PatternEditorTool::Extend] {
             state.set_tool(tool);
             assert_eq!(
@@ -10963,6 +11207,93 @@ mod existing_pattern_tests {
             canvas_cursor(&ctx, &mut state, canvas, at),
             egui::CursorIcon::Crosshair
         );
+    }
+
+    #[test]
+    fn pickbox_tools_show_no_object_snap_mark_and_do_not_snap_the_cursor() {
+        let canvas = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 500.0));
+        let x = egui::Color32::from_rgb(0xE1, 0x22, 0x33);
+        let y = egui::Color32::from_rgb(0x22, 0xCC, 0x44);
+        let look = CursorLook {
+            size_percent: 50.0,
+            pick_box: 4.0,
+            x,
+            y,
+        };
+        let host = look_host(Some(look));
+        let ctx = egui::Context::default();
+        ctx.set_pixels_per_point(1.0);
+        let mut state = plain_state();
+        state.assists.object_snap = true;
+        state
+            .tile
+            .try_add(TileElement::Line {
+                p0: Coordinate::new(20.0, 50.0),
+                p1: Coordinate::new(60.0, 50.0),
+            })
+            .unwrap();
+        let tile_rect = fitted_tile_rect(
+            canvas,
+            state.tile.width,
+            state.tile.height,
+            state.tile_zoom,
+            state.tile_pan,
+        );
+        let raw_model = Coordinate::new(40.5, 50.4);
+        let snapped_model = state.assist_point(raw_model);
+        assert!(
+            snapped_model.distance_to(&Coordinate::new(40.0, 50.0)) < 1e-9,
+            "object snap reaches the midpoint"
+        );
+        let raw = model_to_screen(tile_rect, 100.0, 100.0, raw_model);
+        let snapped = model_to_screen(tile_rect, 100.0, 100.0, snapped_model);
+        assert!(raw.distance(snapped) > 1.5);
+        let snap_marks = |out: &egui::FullOutput| -> usize {
+            flat_shapes(out)
+                .iter()
+                .filter(|shape| {
+                    matches!(
+                        shape,
+                        egui::Shape::Rect(rect)
+                            if (rect.stroke.width - 2.0).abs() < 0.01
+                                && rect.stroke.color == BOUNDARY_DOT_COLOR
+                    )
+                })
+                .count()
+        };
+        for tool in [
+            PatternEditorTool::Select,
+            PatternEditorTool::Trim,
+            PatternEditorTool::Extend,
+            PatternEditorTool::Move,
+        ] {
+            state.set_tool(tool);
+            let out = look_canvas_output(&ctx, &mut state, &host, canvas, raw);
+            let (_, _, boxes) = cursor_parts(&out, x, y);
+            assert_eq!(snap_marks(&out), 0, "{tool:?}: no object snap mark");
+            assert_eq!(boxes.len(), 1, "{tool:?}: one pickbox");
+            assert!(
+                boxes[0].center().distance(raw) <= 1.0,
+                "{tool:?}: cursor stays at the pointer: {:?} vs {raw:?}",
+                boxes[0].center()
+            );
+            assert!(
+                boxes[0].center().distance(snapped) > 1.0,
+                "{tool:?}: cursor did not snap"
+            );
+            out.drop_without_applying_deltas();
+        }
+        // Asking for points still snaps and marks the snap.
+        state.set_tool(PatternEditorTool::Line);
+        let out = look_canvas_output(&ctx, &mut state, &host, canvas, raw);
+        let (x_lines, y_lines, _) = cursor_parts(&out, x, y);
+        assert_eq!(snap_marks(&out), 1, "the point tool shows the mark");
+        assert!(
+            (x_lines[0][0].y - snapped.y).abs() <= 1.0
+                && (y_lines[0][0].x - snapped.x).abs() <= 1.0,
+            "the point tool cursor snaps: {x_lines:?} {y_lines:?} vs {snapped:?}"
+        );
+        out.drop_without_applying_deltas();
     }
 
     #[test]

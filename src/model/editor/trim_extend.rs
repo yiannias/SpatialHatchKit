@@ -485,34 +485,79 @@ pub(crate) fn trim_result(
         return Err("A point cannot be trimmed or extended".into());
     }
     let edges = cutting_edges(tile, target_index, edge_indices);
-    let cuts: Vec<f64> = roots_along(source, &edges, 0.0, 1.0)
-        .into_iter()
-        .filter(|t| *t > 1e-8 && *t < 1.0 - 1e-8)
-        .collect();
-    let pick_t = nearest(source, pick).0;
-    let left = cuts
-        .iter()
-        .copied()
-        .filter(|t| *t <= pick_t)
-        .max_by(f64::total_cmp)
-        .unwrap_or(0.0);
-    let right = cuts
-        .iter()
-        .copied()
-        .filter(|t| *t > pick_t)
-        .min_by(f64::total_cmp)
-        .unwrap_or(1.0);
-    if right <= left + 1e-9 {
+    let closed = matches!(
+        source,
+        TileElement::Arc {
+            start_angle,
+            end_angle,
+            ..
+        } if (end_angle - start_angle).abs() >= std::f64::consts::TAU - 1e-9
+    );
+    let mut cuts: Vec<f64> = if closed {
+        roots_along(source, &edges, 0.0, 1.0)
+            .into_iter()
+            .map(|t| {
+                let t = t.rem_euclid(1.0);
+                if t < 1e-7 || t > 1.0 - 1e-7 { 0.0 } else { t }
+            })
+            .collect()
+    } else {
+        roots_along(source, &edges, 0.0, 1.0)
+            .into_iter()
+            .filter(|t| *t > 1e-8 && *t < 1.0 - 1e-8)
+            .collect()
+    };
+    cuts.sort_by(f64::total_cmp);
+    cuts.dedup_by(|a, b| (*a - *b).abs() < 1e-7);
+    if closed && cuts.len() == 1 {
         return Ok((tile.clone(), None));
     }
-    let removed = Some(span(source, left, right));
-    let mut pieces: Vec<TileElement> = Vec::new();
-    if left > 1e-8 {
-        pieces.push(span(source, 0.0, left));
-    }
-    if right < 1.0 - 1e-8 {
-        pieces.push(span(source, right, 1.0));
-    }
+    let pick_t = nearest(source, pick).0;
+    let (removed, pieces) = if closed && cuts.len() >= 2 {
+        let pick_t = pick_t.rem_euclid(1.0);
+        let next = cuts
+            .iter()
+            .position(|t| *t > pick_t + 1e-9)
+            .unwrap_or(cuts.len());
+        let right = if next < cuts.len() {
+            cuts[next]
+        } else {
+            cuts[0] + 1.0
+        };
+        let left = if next > 0 {
+            cuts[next - 1]
+        } else {
+            cuts[cuts.len() - 1] - 1.0
+        };
+        (
+            Some(span(source, left, right)),
+            vec![span(source, right, left + 1.0)],
+        )
+    } else {
+        let left = cuts
+            .iter()
+            .copied()
+            .filter(|t| *t <= pick_t)
+            .max_by(f64::total_cmp)
+            .unwrap_or(0.0);
+        let right = cuts
+            .iter()
+            .copied()
+            .filter(|t| *t > pick_t)
+            .min_by(f64::total_cmp)
+            .unwrap_or(1.0);
+        if right <= left + 1e-9 {
+            return Ok((tile.clone(), None));
+        }
+        let mut pieces: Vec<TileElement> = Vec::new();
+        if left > 1e-8 {
+            pieces.push(span(source, 0.0, left));
+        }
+        if right < 1.0 - 1e-8 {
+            pieces.push(span(source, right, 1.0));
+        }
+        (Some(span(source, left, right)), pieces)
+    };
     let mut out = PatternTile::new_rectangular(tile.width, tile.height);
     for (index, element) in tile.elements().iter().enumerate() {
         if index == target_index {
@@ -553,23 +598,40 @@ pub(crate) fn extend_result(
         .endpoints()
         .ok_or("A closed circle has no endpoint to extend")?;
     let extend_start = pick.distance_to(&endpoints.0) < pick.distance_to(&endpoints.1);
-    let reach = match source {
-        TileElement::Arc {
-            start_angle,
-            end_angle,
-            ..
-        } => std::f64::consts::TAU / (end_angle - start_angle).abs(),
-        _ => {
-            let d = derivative(source, if extend_start { 0.0 } else { 1.0 });
-            (2.0 * tile.width.hypot(tile.height) / d.x().hypot(d.y()).max(1e-9)).clamp(2.0, 1024.0)
+    let (lo, hi) = if let TileElement::Arc {
+        start_angle,
+        end_angle,
+        ..
+    } = source
+    {
+        // One arc turn is a whole circle; never search past it, or a crossing
+        // already on this arc turns up again one full circle away.
+        let sweep = (end_angle - start_angle).abs();
+        let period = std::f64::consts::TAU / sweep;
+        if extend_start {
+            let reach = period - 1.0 - 1e-6;
+            if reach <= 0.0 {
+                return Err("No extension reaches that edge".into());
+            }
+            (-reach, 0.0)
+        } else {
+            let reach = period - 1e-6;
+            if reach <= 1.0 {
+                return Err("No extension reaches that edge".into());
+            }
+            (1.0, reach)
+        }
+    } else {
+        let d = derivative(source, if extend_start { 0.0 } else { 1.0 });
+        let reach =
+            (2.0 * tile.width.hypot(tile.height) / d.x().hypot(d.y()).max(1e-9)).clamp(2.0, 1024.0);
+        if extend_start {
+            (-reach, 0.0)
+        } else {
+            (1.0, 1.0 + reach)
         }
     };
     let edges = cutting_edges(tile, target_index, edge_indices);
-    let (lo, hi) = if extend_start {
-        (-reach, 0.0)
-    } else {
-        (1.0, 1.0 + reach)
-    };
     let roots = roots_along(source, &edges, lo, hi);
     let t_ext = if extend_start {
         roots
@@ -939,5 +1001,98 @@ mod tests {
             let u = i as f64 / 10.0;
             assert!(at(&original, 0.5 + 0.5 * u).distance_to(&at(&result.elements()[0], u)) < 1e-7);
         }
+    }
+
+    #[test]
+    fn full_circle_trim_wraps_the_seam_and_needs_two_cuts() {
+        let circle = TileElement::Arc {
+            center: Coordinate::new(50.0, 50.0),
+            radius: 20.0,
+            start_angle: 0.0,
+            end_angle: std::f64::consts::TAU,
+        };
+        let mut tile = PatternTile::new_square(100.0);
+        tile.try_add(circle.clone()).unwrap();
+        tile.try_add(TileElement::Line {
+            p0: Coordinate::new(10.0, 50.0),
+            p1: Coordinate::new(90.0, 50.0),
+        })
+        .unwrap();
+        // Pick the bottom half: the kept top half crosses the 0 degree seam.
+        let (trimmed, removed) = trim_result(&tile, 0, &[1], Coordinate::new(50.0, 30.0)).unwrap();
+        assert!(removed.is_some());
+        let arcs: Vec<_> = trimmed
+            .elements()
+            .iter()
+            .filter_map(|element| match element {
+                TileElement::Arc { .. } => Some(element),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(arcs.len(), 1, "one remaining piece");
+        let (a, b) = arcs[0].endpoints().unwrap();
+        assert!(
+            a.distance_to(&Coordinate::new(70.0, 50.0)) < 1e-6
+                && b.distance_to(&Coordinate::new(30.0, 50.0)) < 1e-6,
+            "{a:?} {b:?}"
+        );
+        assert!(arcs[0].endpoints().is_some());
+
+        // A tangent line touches the circle once and trims nothing.
+        let mut tile = PatternTile::new_square(100.0);
+        tile.try_add(circle).unwrap();
+        tile.try_add(TileElement::Line {
+            p0: Coordinate::new(70.0, 10.0),
+            p1: Coordinate::new(70.0, 90.0),
+        })
+        .unwrap();
+        let before = tile.clone();
+        let (unchanged, removed) =
+            trim_result(&tile, 0, &[1], Coordinate::new(50.0, 70.0)).unwrap();
+        assert!(removed.is_none());
+        assert_eq!(unchanged, before);
+    }
+
+    #[test]
+    fn arc_extend_stops_short_of_one_turn_and_ignores_arc_crossings_one_turn_away() {
+        let quarter = TileElement::Arc {
+            center: Coordinate::new(50.0, 50.0),
+            radius: 20.0,
+            start_angle: 0.0,
+            end_angle: std::f64::consts::FRAC_PI_2,
+        };
+        // This segment crosses the quarter arc at 45 degrees, so extending
+        // backward one full turn would reach it again.
+        let mut tile = PatternTile::new_square(100.0);
+        tile.try_add(quarter).unwrap();
+        tile.try_add(TileElement::Line {
+            p0: Coordinate::new(50.0, 50.0),
+            p1: Coordinate::new(71.0, 71.0),
+        })
+        .unwrap();
+        assert!(
+            extend_result(&tile, 0, &[1], Coordinate::new(70.0, 50.0)).is_err(),
+            "an arc crossing one turn away is not an extension"
+        );
+        // A real crossing just beyond the start extends to it instead.
+        tile.try_add(TileElement::Line {
+            p0: Coordinate::new(50.0, 50.0),
+            p1: Coordinate::new(70.0, 30.0),
+        })
+        .unwrap();
+        let (extended, added) =
+            extend_result(&tile, 0, &[1, 2], Coordinate::new(70.0, 50.0)).unwrap();
+        assert!(added.is_some());
+        let TileElement::Arc {
+            start_angle,
+            end_angle,
+            ..
+        } = extended.elements()[0].clone()
+        else {
+            panic!("expected the extended arc");
+        };
+        assert!((start_angle - (-std::f64::consts::FRAC_PI_4)).abs() < 1e-5);
+        assert!((end_angle - std::f64::consts::FRAC_PI_2).abs() < 1e-5);
+        assert!(end_angle - start_angle <= std::f64::consts::TAU + 1e-6);
     }
 }
