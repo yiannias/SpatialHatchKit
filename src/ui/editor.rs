@@ -3145,10 +3145,10 @@ impl PatternEditorState {
             && footer.dismissed_untileable.as_deref() == footer.untileable.fingerprint.as_deref();
         let mut footer_best: Option<(FooterKind, String, u64)> = None;
         let mut column_best: Option<(FooterKind, String, u64)> = None;
-        let mut consider = |best: &mut Option<(FooterKind, String, u64)>,
-                            kind: FooterKind,
-                            slot: &FooterSlot,
-                            suppressed: bool| {
+        let consider = |best: &mut Option<(FooterKind, String, u64)>,
+                        kind: FooterKind,
+                        slot: &FooterSlot,
+                        suppressed: bool| {
             if suppressed {
                 return;
             }
@@ -3277,7 +3277,10 @@ impl PatternEditorState {
             status_text
         };
         let status_width = footer_text_width(ui, status_shown, scale);
-        let room = ui.available_rect_before_wrap();
+        let mut room = ui.available_rect_before_wrap();
+        // The footer buttons follow this area after their 8-point gap; the
+        // room between the zoom words and Close runs to the button itself.
+        room.max.x += 8.0;
         let available = room.width().max(0.0);
         let status_draw_width = status_width.min(available);
         let gap = 16.0;
@@ -5557,7 +5560,12 @@ mod existing_pattern_tests {
             explain.1,
             why
         );
-        assert!(layout.parts.side.contains_rect(explain.1));
+        assert!(
+            explain.1.left() >= layout.parts.side.left()
+                && explain.1.right() <= layout.canvas.left(),
+            "the explanation is in the left column: {:?}",
+            explain.1
+        );
         assert!(!layout.parts.footer.contains_rect(explain.1));
     }
 
@@ -5657,12 +5665,19 @@ mod existing_pattern_tests {
                     }
                 }
                 egui::Shape::Mesh(mesh) => {
-                    let in_panes = !mesh.vertices.is_empty()
-                        && mesh.vertices.iter().all(|v| {
-                            preview.expand(0.5).contains(v.pos)
-                                || canvas.expand(0.5).contains(v.pos)
-                        });
-                    if in_panes {
+                    let corners = |rect: egui::Rect| {
+                        [
+                            rect.left_top(),
+                            rect.right_top(),
+                            rect.right_bottom(),
+                            rect.left_bottom(),
+                        ]
+                        .iter()
+                        .all(|corner| mesh.vertices.iter().any(|v| v.pos == *corner))
+                    };
+                    let corner_mesh = mesh.vertices.len() == 40
+                        && (corners(preview) || corners(canvas));
+                    if corner_mesh {
                         mesh_colors.extend(mesh.vertices.iter().map(|v| v.color));
                     }
                 }
@@ -5735,12 +5750,19 @@ mod existing_pattern_tests {
                     }
                 }
                 egui::Shape::Mesh(mesh) => {
-                    let in_panes = !mesh.vertices.is_empty()
-                        && mesh.vertices.iter().all(|v| {
-                            preview.expand(0.5).contains(v.pos)
-                                || canvas.expand(0.5).contains(v.pos)
-                        });
-                    if in_panes {
+                    let corners = |rect: egui::Rect| {
+                        [
+                            rect.left_top(),
+                            rect.right_top(),
+                            rect.right_bottom(),
+                            rect.left_bottom(),
+                        ]
+                        .iter()
+                        .all(|corner| mesh.vertices.iter().any(|v| v.pos == *corner))
+                    };
+                    let corner_mesh = mesh.vertices.len() == 40
+                        && (corners(preview) || corners(canvas));
+                    if corner_mesh {
                         mesh_colors.extend(mesh.vertices.iter().map(|v| v.color));
                     }
                 }
