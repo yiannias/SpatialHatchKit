@@ -201,23 +201,55 @@ fn element_grips(element: &TileElement) -> Vec<(GripKind, Coordinate)> {
     }
 }
 
+/// The move a middle grip gives a line. A line that runs from the left edge to
+/// the right edge slides up and down only, so its sideways part is dropped. A
+/// line from the bottom edge to the top edge slides sideways only. A line from
+/// corner to opposite corner keeps the whole move.
+fn line_mid_grip_move(
+    p0: Coordinate,
+    p1: Coordinate,
+    tile_width: f64,
+    tile_height: f64,
+    dx: f64,
+    dy: f64,
+) -> (f64, f64) {
+    let eps = crate::model::editor::BOUNDARY_EPSILON_MM;
+    let at = |v: f64, edge: f64| (v - edge).abs() <= eps;
+    let spans_x = (at(p0.x(), 0.0) && at(p1.x(), tile_width))
+        || (at(p0.x(), tile_width) && at(p1.x(), 0.0));
+    let spans_y = (at(p0.y(), 0.0) && at(p1.y(), tile_height))
+        || (at(p0.y(), tile_height) && at(p1.y(), 0.0));
+    match (spans_x, spans_y) {
+        (true, false) => (0.0, dy),
+        (false, true) => (dx, 0.0),
+        _ => (dx, dy),
+    }
+}
+
 /// `element` with grip `kind` dragged from `from` to `to`, or `None` when the
-/// move does not make a valid element.
+/// move does not make a valid element. `tile_width` and `tile_height` set the
+/// tile edges that a line's middle grip keeps its ends on.
 fn apply_grip(
     element: &TileElement,
     kind: GripKind,
     from: Coordinate,
     to: Coordinate,
+    tile_width: f64,
+    tile_height: f64,
 ) -> Option<TileElement> {
     let (dx, dy) = (to.x() - from.x(), to.y() - from.y());
     let shift = |p: Coordinate| Coordinate::new(p.x() + dx, p.y() + dy);
     Some(match (element, kind) {
         (TileElement::Line { p1, .. }, GripKind::Start) => TileElement::Line { p0: to, p1: *p1 },
         (TileElement::Line { p0, .. }, GripKind::End) => TileElement::Line { p0: *p0, p1: to },
-        (TileElement::Line { p0, p1 }, GripKind::Mid) => TileElement::Line {
-            p0: shift(*p0),
-            p1: shift(*p1),
-        },
+        (TileElement::Line { p0, p1 }, GripKind::Mid) => {
+            let (mdx, mdy) = line_mid_grip_move(*p0, *p1, tile_width, tile_height, dx, dy);
+            let shift_line = |p: Coordinate| Coordinate::new(p.x() + mdx, p.y() + mdy);
+            TileElement::Line {
+                p0: shift_line(*p0),
+                p1: shift_line(*p1),
+            }
+        }
         (
             TileElement::Arc {
                 center,
@@ -1161,7 +1193,14 @@ impl PatternEditorState {
         let Some(drag) = self.grip_drag.take() else {
             return;
         };
-        let Some(moved) = apply_grip(&drag.original, drag.kind, drag.from, drag.to) else {
+        let Some(moved) = apply_grip(
+            &drag.original,
+            drag.kind,
+            drag.from,
+            drag.to,
+            self.tile.width,
+            self.tile.height,
+        ) else {
             return;
         };
         if moved == drag.original {
@@ -2181,8 +2220,15 @@ impl PatternEditorState {
         let sel_style = selection_style(ui.ctx());
         let grip_colour = rgb_to_color32(sel_style.highlight_color, 1.0);
         let shown_selection = match &self.grip_drag {
-            Some(drag) => apply_grip(&drag.original, drag.kind, drag.from, drag.to)
-                .or_else(|| Some(drag.original.clone())),
+            Some(drag) => apply_grip(
+                &drag.original,
+                drag.kind,
+                drag.from,
+                drag.to,
+                self.tile.width,
+                self.tile.height,
+            )
+            .or_else(|| Some(drag.original.clone())),
             None if self.tool == PatternEditorTool::Select => self
                 .selected
                 .and_then(|i| self.tile.elements().get(i).cloned()),
@@ -4095,14 +4141,14 @@ mod existing_pattern_tests {
         // A line has two end grips and a middle one.
         assert_eq!(element_grips(&line).len(), 3);
         assert_eq!(
-            apply_grip(&line, GripKind::End, c(60.0, 20.0), c(80.0, 50.0)),
+            apply_grip(&line, GripKind::End, c(60.0, 20.0), c(80.0, 50.0), 100.0, 100.0),
             Some(TileElement::Line {
                 p0: c(20.0, 20.0),
                 p1: c(80.0, 50.0)
             })
         );
         assert_eq!(
-            apply_grip(&line, GripKind::Mid, c(40.0, 20.0), c(40.0, 30.0)),
+            apply_grip(&line, GripKind::Mid, c(40.0, 20.0), c(40.0, 30.0), 100.0, 100.0),
             Some(TileElement::Line {
                 p0: c(20.0, 30.0),
                 p1: c(60.0, 30.0)
@@ -4117,7 +4163,8 @@ mod existing_pattern_tests {
         };
         let top = c(50.0, 80.0);
         let flatter = c(50.0, 60.0);
-        let Some(TileElement::Arc { radius, .. }) = apply_grip(&arc, GripKind::Mid, top, flatter)
+        let Some(TileElement::Arc { radius, .. }) =
+            apply_grip(&arc, GripKind::Mid, top, flatter, 100.0, 100.0)
         else {
             panic!("an arc bends to an arc");
         };
@@ -4160,6 +4207,94 @@ mod existing_pattern_tests {
             }]
         );
         assert_eq!(state.tile.style(0), dashed);
+    }
+
+    #[test]
+    fn middle_grip_keeps_edge_to_edge_lines_on_their_edges() {
+        let c = |x: f64, y: f64| Coordinate::new(x, y);
+        let (w, h) = (100.0, 100.0);
+        let on = |v: f64, edge: f64| (v - edge).abs() <= crate::model::editor::BOUNDARY_EPSILON_MM;
+
+        // Left edge to right edge, dragged diagonally: only up or down moves.
+        let lr = TileElement::Line {
+            p0: c(0.0, 30.0),
+            p1: c(w, 30.0),
+        };
+        let Some(TileElement::Line { p0, p1 }) =
+            apply_grip(&lr, GripKind::Mid, c(50.0, 30.0), c(70.0, 45.0), w, h)
+        else {
+            panic!("a line moves to a line");
+        };
+        assert!(on(p0.x(), 0.0) && on(p1.x(), w), "ends stay on left and right");
+        assert_eq!((p0.y(), p1.y()), (45.0, 45.0));
+
+        // Bottom edge to top edge, dragged diagonally: only sideways moves.
+        let bt = TileElement::Line {
+            p0: c(30.0, 0.0),
+            p1: c(30.0, h),
+        };
+        let Some(TileElement::Line { p0, p1 }) =
+            apply_grip(&bt, GripKind::Mid, c(30.0, 50.0), c(45.0, 70.0), w, h)
+        else {
+            panic!("a line moves to a line");
+        };
+        assert!(on(p0.y(), 0.0) && on(p1.y(), h), "ends stay on bottom and top");
+        assert_eq!((p0.x(), p1.x()), (45.0, 45.0));
+
+        // A slanted edge-to-edge line keeps both ends on their edges.
+        let slant = TileElement::Line {
+            p0: c(0.0, 20.0),
+            p1: c(w, 60.0),
+        };
+        let Some(TileElement::Line { p0, p1 }) =
+            apply_grip(&slant, GripKind::Mid, c(50.0, 40.0), c(60.0, 55.0), w, h)
+        else {
+            panic!("a line moves to a line");
+        };
+        assert!(on(p0.x(), 0.0), "start stays on the left edge");
+        assert!(on(p1.x(), w), "end stays on the right edge");
+
+        // An interior line moves freely in both directions.
+        let inner = TileElement::Line {
+            p0: c(20.0, 20.0),
+            p1: c(60.0, 20.0),
+        };
+        assert_eq!(
+            apply_grip(&inner, GripKind::Mid, c(40.0, 20.0), c(50.0, 35.0), w, h),
+            Some(TileElement::Line {
+                p0: c(30.0, 35.0),
+                p1: c(70.0, 35.0)
+            })
+        );
+
+        // Corner to opposite corner keeps the whole move.
+        let diag = TileElement::Line {
+            p0: c(0.0, 0.0),
+            p1: c(w, h),
+        };
+        assert_eq!(
+            apply_grip(&diag, GripKind::Mid, c(50.0, 50.0), c(60.0, 40.0), w, h),
+            Some(TileElement::Line {
+                p0: c(10.0, -10.0),
+                p1: c(110.0, 90.0)
+            })
+        );
+
+        // The committed line matches the live preview.
+        let mut state = PatternEditorState::default();
+        state.tile.try_add(lr.clone()).unwrap();
+        let (from, to) = (c(50.0, 30.0), c(70.0, 45.0));
+        let preview = apply_grip(&lr, GripKind::Mid, from, to, w, h);
+        state.selected = Some(0);
+        state.grip_drag = Some(GripDrag {
+            index: 0,
+            kind: GripKind::Mid,
+            original: lr,
+            from,
+            to,
+        });
+        state.finish_grip_drag();
+        assert_eq!(Some(state.tile.elements()[0].clone()), preview);
     }
 
     #[test]
