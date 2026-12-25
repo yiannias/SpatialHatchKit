@@ -293,6 +293,13 @@ pub trait HatchHost {
         false
     }
 
+    /// Whether the editor gives its preview, drawing, and large-view panes a
+    /// one-point rounded border, with the color behind the pane showing in the
+    /// corners. The default is no, so a host keeps the pens as they are today.
+    fn pane_borders(&self) -> bool {
+        false
+    }
+
     /// Draws the grid snap, object snap, and ortho toggles, for an editor whose
     /// fourth one is the Hatch Angles choice. Same rules as
     /// [`Self::drawing_assist_caps`]. The default draws plain labels.
@@ -561,6 +568,7 @@ mod tests {
         assert_eq!(host.replace_note("Test"), None);
         assert_eq!(host.pat_comments(&tile, 0.05), None);
         host.pat_comments_read("Test", &[]);
+        assert!(!host.pane_borders());
         assert!(!host.can_export_dwg());
         assert!(!host.footer_messages());
         assert!(!host.can_import_dwg());

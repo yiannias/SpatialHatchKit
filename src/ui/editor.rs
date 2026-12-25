@@ -33,7 +33,7 @@ static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 // dashed teal line marking the repeating tile, red dots where geometry
 // crosses the tile edge.
 /// Corner radius of the editor's framed panes.
-const PANE_RADIUS: u8 = 12;
+pub(super) const PANE_RADIUS: u8 = 12;
 /// The preview column inside the side: the tiled preview and its settings.
 /// The rest is the tile canvas (the mock's 230 at 1100 wide).
 const PREVIEW_COLUMN_WIDTH: f32 = 230.0;
@@ -635,7 +635,7 @@ impl FooterSlot {
     }
 }
 
-/// The kinds of message that can show in the footer.
+/// The kinds of message the footer and the left column can show.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FooterKind {
     Error,
@@ -673,20 +673,14 @@ struct ExportView {
     is_error: bool,
 }
 
-/// A control in a footer message row, in visual order after the text.
-#[derive(Clone, Debug)]
-enum FooterControl {
-    Suggested(String),
-    Row(String),
-    Button(String),
-    Checkbox(bool),
-}
-
-/// What one footer message row reported back.
-struct FooterRowOutput {
-    clicked: Option<usize>,
-    checked: Option<bool>,
-    rects: Vec<egui::Rect>,
+/// A plain footer message ready to draw, with the kind and fingerprint its
+/// Dismiss button acts on.
+struct FooterLine {
+    kind: FooterKind,
+    fingerprint: String,
+    text: String,
+    ink: egui::Color32,
+    dismiss: bool,
 }
 
 /// Plain-words sentence for the dashed families an import drew solid, or
@@ -2133,11 +2127,33 @@ impl PatternEditorState {
         host: &dyn HatchHost,
         units: TileUnitPreference,
     ) -> (egui::Rect, egui::Rect) {
+        let footer_messages = host.footer_messages();
+        self.footer_messages = footer_messages;
+        if footer_messages {
+            self.sync_hatch_angles(ui.ctx(), host);
+            let notice = super::list::current_notice(ui.ctx());
+            let column_message = self.update_message_selection(false, notice.as_ref()).1;
+            self.show_pane(ui, host, units, None, false, column_message.as_ref())
+        } else {
+            self.show_pane(ui, host, units, None, false, None)
+        }
+    }
+
+    fn show_pane(
+        &mut self,
+        ui: &mut egui::Ui,
+        host: &dyn HatchHost,
+        units: TileUnitPreference,
+        catalog: Option<&dyn PatternCatalog>,
+        retargets: bool,
+        column_message: Option<&(FooterKind, String)>,
+    ) -> (egui::Rect, egui::Rect) {
         self.free_line_start_moves = host.free_line_start_moves();
         self.footer_messages = host.footer_messages();
         self.sync_hatch_angles(ui.ctx(), host);
         let weak = ui.visuals().weak_text_color();
         let surface = host.theme().surface;
+        let pane_border = pane_border_for(ui, host);
         // The pattern name lives in the list (right-click or F2 to rename).
         let name_focused = false;
         if !name_focused && !ui.ctx().egui_wants_keyboard_input() {
@@ -2218,10 +2234,20 @@ impl PatternEditorState {
                     let (rect, response) = ui.allocate_exact_size(size, egui::Sense::drag());
                     preview_rect = rect;
                     self.preview_canvas(ui, host, rect, &response);
-                    finish_pane(ui.painter(), rect, surface);
+                    finish_pane(ui.painter(), rect, surface, pane_border);
                     ui.add_space(10.0 * scale);
                     self.preview_controls(ui, host.line_patterns());
                     self.hatch_angles_choice(ui);
+                    if self.footer_messages
+                        && let Some((kind, fingerprint)) = column_message
+                    {
+                        ui.add_space(if self.hatch_angles.is_some() {
+                            6.0
+                        } else {
+                            14.0
+                        });
+                        self.column_message_area(ui, host, catalog, retargets, *kind, fingerprint);
+                    }
                     self.status_lines(ui, host);
                 },
             );
@@ -2251,7 +2277,7 @@ impl PatternEditorState {
                             weak,
                         );
                     }
-                    finish_pane(ui.painter(), rect, surface);
+                    finish_pane(ui.painter(), rect, surface, pane_border);
                     // Drawn after the canvas so it sits on top and takes
                     // the pointer over its own buttons.
                     let ribbon = spatial_ui_kit::mini_ribbon::show_floating(
@@ -3047,17 +3073,20 @@ impl PatternEditorState {
     }
 
     /// Updates the recency of every active message source and returns the
-    /// newest one still showing, with its fingerprint.
-    fn newest_footer_message(
+    /// newest footer message and the newest left-column message, each with its
+    /// fingerprint. The two places choose independently from the same order.
+    fn update_message_selection(
         &mut self,
         retargets: bool,
         list_notice: Option<&Result<String, String>>,
-    ) -> Option<(FooterKind, String)> {
+    ) -> (Option<(FooterKind, String)>, Option<(FooterKind, String)>) {
         let error_fp = self.error.clone();
         let note_fp = self.note.clone();
-        let copy_fp = self
-            .copy_notice_view(retargets)
-            .map(|view| view.fingerprint());
+        let copy_view = self.copy_notice_view(retargets);
+        let copy_has_actions = copy_view
+            .as_ref()
+            .is_some_and(|view| view.actions != CopyNoticeActions::None);
+        let copy_fp = copy_view.map(|view| view.fingerprint());
         let list_fp = list_notice.map(|notice| match notice {
             Ok(text) => format!("ok:{text}"),
             Err(text) => format!("err:{text}"),
@@ -3114,264 +3143,430 @@ impl PatternEditorState {
             && footer.dismissed_red.as_deref() == footer.red_line.fingerprint.as_deref();
         let untileable_suppressed = footer.dismissed_untileable.is_some()
             && footer.dismissed_untileable.as_deref() == footer.untileable.fingerprint.as_deref();
-        let mut best: Option<(FooterKind, String, u64)> = None;
-        let mut consider = |kind: FooterKind, slot: &FooterSlot, suppressed: bool| {
+        let mut footer_best: Option<(FooterKind, String, u64)> = None;
+        let mut column_best: Option<(FooterKind, String, u64)> = None;
+        let mut consider = |best: &mut Option<(FooterKind, String, u64)>,
+                            kind: FooterKind,
+                            slot: &FooterSlot,
+                            suppressed: bool| {
             if suppressed {
                 return;
             }
             if let Some((fp, seq)) = slot.active()
                 && best.as_ref().is_none_or(|(_, _, top)| seq > *top)
             {
-                best = Some((kind, fp.to_owned(), seq));
+                *best = Some((kind, fp.to_owned(), seq));
             }
         };
-        consider(FooterKind::Error, &footer.error, false);
-        consider(FooterKind::Note, &footer.note, false);
-        consider(FooterKind::Copy, &footer.copy, false);
-        consider(FooterKind::List, &footer.list, false);
-        consider(FooterKind::RedLine, &footer.red_line, red_suppressed);
+        consider(&mut footer_best, FooterKind::Error, &footer.error, false);
+        consider(&mut footer_best, FooterKind::Note, &footer.note, false);
+        if !copy_has_actions {
+            consider(&mut footer_best, FooterKind::Copy, &footer.copy, false);
+        }
+        consider(&mut footer_best, FooterKind::List, &footer.list, false);
         consider(
+            &mut footer_best,
             FooterKind::Untileable,
             &footer.untileable,
             untileable_suppressed,
         );
-        consider(FooterKind::AngleNote, &footer.angle, false);
-        consider(FooterKind::Export, &footer.export, false);
-        consider(FooterKind::PendingPat, &footer.pending_pat, false);
-        best.map(|(kind, fingerprint, _)| (kind, fingerprint))
+        consider(&mut footer_best, FooterKind::Export, &footer.export, false);
+        if copy_has_actions {
+            consider(&mut column_best, FooterKind::Copy, &footer.copy, false);
+        }
+        consider(
+            &mut column_best,
+            FooterKind::RedLine,
+            &footer.red_line,
+            red_suppressed,
+        );
+        consider(
+            &mut column_best,
+            FooterKind::AngleNote,
+            &footer.angle,
+            false,
+        );
+        consider(
+            &mut column_best,
+            FooterKind::PendingPat,
+            &footer.pending_pat,
+            false,
+        );
+        (
+            footer_best.map(|(kind, fingerprint, _)| (kind, fingerprint)),
+            column_best.map(|(kind, fingerprint, _)| (kind, fingerprint)),
+        )
     }
 
-    /// Shows the one newest message in the footer, between the save status and
-    /// Close. Buttons are reserved first and the text truncates into what is
-    /// left.
-    fn show_footer_message(
+    /// The plain footer message selected for this frame, ready to draw.
+    fn footer_line(
+        &self,
+        ui: &egui::Ui,
+        retargets: bool,
+        list_notice: &Option<Result<String, String>>,
+        selected: &Option<(FooterKind, String)>,
+    ) -> Option<FooterLine> {
+        let (kind, fingerprint) = selected.as_ref()?;
+        let plain = ui.visuals().text_color();
+        let warn = ui.visuals().warn_fg_color;
+        let error = hatch_angles::error_ink(ui);
+        let (text, ink, dismiss) = match kind {
+            FooterKind::Error => {
+                let text = self.error.clone().unwrap_or_default();
+                let ink = footer_error_ink(ui, &text);
+                (text, ink, true)
+            }
+            FooterKind::Note => (self.note.clone().unwrap_or_default(), warn, true),
+            FooterKind::Copy => {
+                let view = self.copy_notice_view(retargets)?;
+                if view.actions != CopyNoticeActions::None {
+                    return None;
+                }
+                (view.footer_text(), plain, true)
+            }
+            FooterKind::List => {
+                let notice = list_notice.as_ref()?;
+                let (text, ink) = match notice {
+                    Ok(text) => (text.clone(), plain),
+                    Err(text) => (text.clone(), error),
+                };
+                (text, ink, true)
+            }
+            FooterKind::Untileable => {
+                let count = self.resize_invalid_lines.len();
+                if count == 0 {
+                    return None;
+                }
+                (untileable_lines_message(count), warn, true)
+            }
+            FooterKind::Export => {
+                let view = self.export_view()?;
+                let ink = if view.is_error { error } else { plain };
+                (view.text, ink, self.export_message.is_some())
+            }
+            FooterKind::RedLine | FooterKind::AngleNote | FooterKind::PendingPat => return None,
+        };
+        Some(FooterLine {
+            kind: *kind,
+            fingerprint: fingerprint.clone(),
+            text,
+            ink,
+            dismiss,
+        })
+    }
+
+    /// Draws the footer area when the host asks for footer messages: the save
+    /// status alone centered in the room, or the status and the selected plain
+    /// message as one centered group 16 apart. The message text is cut only
+    /// when the group no longer fits.
+    fn show_footer_area(
+        &mut self,
+        ui: &mut egui::Ui,
+        retargets: bool,
+        list_notice: &mut Option<Result<String, String>>,
+        selected: &Option<(FooterKind, String)>,
+        status: SaveStatus,
+        status_text: &str,
+        status_ink: egui::Color32,
+    ) {
+        let scale = spatial_ui_kit::theme::current_text_scale(ui);
+        let line = self.footer_line(ui, retargets, &*list_notice, selected);
+        let status_shown = if line.is_some() {
+            footer_short_status(status)
+        } else {
+            status_text
+        };
+        let status_width = footer_text_width(ui, status_shown, scale);
+        let room = ui.available_rect_before_wrap();
+        let available = room.width().max(0.0);
+        let status_draw_width = status_width.min(available);
+        let gap = 16.0;
+        let control_gap = 8.0;
+        let (message_draw_width, dismiss_width, total) = if let Some(line) = &line {
+            let message_width = footer_text_width(ui, &line.text, scale);
+            let dismiss_width = if line.dismiss {
+                spatial_ui_kit::row_button::row_button_size(ui, DISMISS_LABEL).x
+            } else {
+                0.0
+            };
+            let controls = if line.dismiss {
+                control_gap + dismiss_width
+            } else {
+                0.0
+            };
+            let max_message = (available - status_draw_width - gap - controls).max(0.0);
+            let message_draw_width = message_width.min(max_message);
+            let total = status_draw_width + gap + message_draw_width + controls;
+            (message_draw_width, dismiss_width, total)
+        } else {
+            (0.0, 0.0, status_draw_width)
+        };
+        let leading = ((available - total) / 2.0).max(0.0);
+        let mut dismiss_clicked = false;
+        ui.allocate_ui_with_layout(
+            room.size(),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                let at = |x: f32, width: f32| {
+                    egui::Rect::from_min_size(
+                        egui::pos2(room.left() + x, room.top()),
+                        egui::vec2(width.max(0.0), room.height()),
+                    )
+                };
+                let mut x = leading;
+                let status_rect = at(x, status_draw_width);
+                ui.scope_builder(
+                    egui::UiBuilder::new()
+                        .max_rect(status_rect)
+                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                    |ui| footer_status_label(ui, status_shown, status_ink, scale),
+                );
+                x += status_draw_width;
+                if let Some(line) = &line {
+                    x += gap;
+                    if message_draw_width > 0.0 {
+                        let message_rect = at(x, message_draw_width);
+                        ui.scope_builder(
+                            egui::UiBuilder::new()
+                                .max_rect(message_rect)
+                                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                            |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(&line.text)
+                                            .size(12.0 * scale)
+                                            .color(line.ink),
+                                    )
+                                    .truncate()
+                                    .selectable(false),
+                                );
+                            },
+                        );
+                    }
+                    x += message_draw_width;
+                    if line.dismiss {
+                        x += control_gap;
+                        let dismiss_rect = at(x, dismiss_width);
+                        ui.scope_builder(
+                            egui::UiBuilder::new()
+                                .max_rect(dismiss_rect)
+                                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                            |ui| {
+                                if spatial_ui_kit::row_button::row_button(ui, DISMISS_LABEL)
+                                    .clicked()
+                                {
+                                    dismiss_clicked = true;
+                                }
+                            },
+                        );
+                    }
+                }
+            },
+        );
+        if dismiss_clicked && let Some(line) = line {
+            match line.kind {
+                FooterKind::Error => self.error = None,
+                FooterKind::Note => self.note = None,
+                FooterKind::Copy => self.copy_notice = None,
+                FooterKind::List => {
+                    *list_notice = None;
+                    super::list::clear_notice(ui.ctx());
+                }
+                FooterKind::Untileable => {
+                    self.footer.dismissed_untileable = Some(line.fingerprint);
+                }
+                FooterKind::Export => self.export_message = None,
+                FooterKind::RedLine | FooterKind::AngleNote | FooterKind::PendingPat => {}
+            }
+        }
+    }
+
+    /// Draws the selected message with buttons in the left column, after the
+    /// Hatch Angles choice. Its text wraps and its buttons wrap below it.
+    fn show_column_message(
         &mut self,
         ui: &mut egui::Ui,
         host: &dyn HatchHost,
-        catalog: &dyn PatternCatalog,
+        catalog: Option<&dyn PatternCatalog>,
         retargets: bool,
-        list_notice: &mut Option<Result<String, String>>,
         kind: FooterKind,
-        fingerprint: String,
+        fingerprint: &str,
     ) {
         let scale = spatial_ui_kit::theme::current_text_scale(ui);
         let plain = ui.visuals().text_color();
         let warn = ui.visuals().warn_fg_color;
-        let error = hatch_angles::error_ink(ui);
+        let text = |ui: &mut egui::Ui, text: &str, ink: egui::Color32| {
+            ui.label(egui::RichText::new(text).size(12.0 * scale).color(ink));
+            ui.add_space(8.0);
+        };
         match kind {
-            FooterKind::Error => {
-                let text = self.error.clone().unwrap_or_default();
-                let ink = footer_error_ink(ui, &text);
-                let controls = [FooterControl::Row(DISMISS_LABEL.into())];
-                let out = footer_message_row(ui, &text, ink, scale, &controls);
-                if out.clicked == Some(0) {
-                    self.error = None;
-                }
-            }
-            FooterKind::Note => {
-                let text = self.note.clone().unwrap_or_default();
-                let controls = [FooterControl::Row(DISMISS_LABEL.into())];
-                let out = footer_message_row(ui, &text, warn, scale, &controls);
-                if out.clicked == Some(0) {
-                    self.note = None;
-                }
-            }
-            FooterKind::Copy => {
-                let Some(view) = self.copy_notice_view(retargets) else {
+            FooterKind::AngleNote => {
+                let Some(view) = self.angle_note_view() else {
                     return;
                 };
-                let controls = match view.actions {
-                    CopyNoticeActions::None => {
-                        vec![FooterControl::Row(DISMISS_LABEL.into())]
+                text(ui, &view.text, warn);
+                let mut pressed = None;
+                let mut why_clicked = false;
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+                    if hatch_angles::suggested_button(ui, &view.labels[0]).clicked() {
+                        pressed = Some(0);
                     }
-                    CopyNoticeActions::NewPattern => vec![
-                        FooterControl::Button(NEW_PATTERN_LABEL.into()),
-                        FooterControl::Row(DISMISS_LABEL.into()),
-                    ],
-                    CopyNoticeActions::NewOrCopy => vec![
-                        FooterControl::Button(NEW_PATTERN_LABEL.into()),
-                        FooterControl::Button(EDIT_A_COPY_LABEL.into()),
-                        FooterControl::Row(DISMISS_LABEL.into()),
-                    ],
-                };
-                let text = view.footer_text();
-                let out = footer_message_row(ui, &text, plain, scale, &controls);
-                let dismiss = controls.len() - 1;
-                if out.clicked == Some(dismiss) {
-                    self.copy_notice = None;
-                } else if out.clicked == Some(0)
-                    && matches!(
-                        view.actions,
-                        CopyNoticeActions::NewPattern | CopyNoticeActions::NewOrCopy
-                    )
-                {
-                    self.new_pattern_from_copy_notice(catalog);
-                } else if out.clicked == Some(1) && view.actions == CopyNoticeActions::NewOrCopy {
-                    self.edit_copy_from_copy_notice();
+                    if spatial_ui_kit::row_button::row_button(ui, &view.labels[1]).clicked() {
+                        pressed = Some(1);
+                    }
+                    if spatial_ui_kit::row_button::row_button(ui, WHY_LABEL).clicked() {
+                        why_clicked = true;
+                    }
+                });
+                if why_clicked {
+                    self.why_open = !self.why_open;
+                    ui.ctx().request_repaint();
                 }
-            }
-            FooterKind::List => {
-                let Some(notice) = list_notice.clone() else {
-                    return;
-                };
-                let ink = match &notice {
-                    Ok(_) => plain,
-                    Err(_) => error,
-                };
-                let text = match notice {
-                    Ok(text) | Err(text) => text,
-                };
-                let controls = [FooterControl::Row(DISMISS_LABEL.into())];
-                let out = footer_message_row(ui, &text, ink, scale, &controls);
-                if out.clicked == Some(0) {
-                    *list_notice = None;
-                    super::list::clear_notice(ui.ctx());
+                if self.why_open {
+                    self.show_why(ui, Some(view.why_angle));
+                }
+                if let Some(which) = pressed {
+                    self.press_angle_note(which);
                 }
             }
             FooterKind::RedLine => {
                 let Some(view) = self.red_line_view() else {
                     return;
                 };
-                let mut controls = Vec::new();
-                if let Some(label) = &view.action {
-                    controls.push(FooterControl::Suggested(label.clone()));
-                }
-                let why_index = controls.len();
-                controls.push(FooterControl::Row(WHY_LABEL.into()));
-                let dismiss_index = controls.len();
-                controls.push(FooterControl::Row(DISMISS_LABEL.into()));
-                let out = footer_message_row(ui, &view.text, plain, scale, &controls);
-                if out.clicked == Some(0) && view.action.is_some() {
+                text(ui, &view.text, plain);
+                let mut action_clicked = false;
+                let mut why_clicked = false;
+                let mut dismiss_clicked = false;
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+                    if let Some(label) = &view.action {
+                        if hatch_angles::suggested_button(ui, label).clicked() {
+                            action_clicked = true;
+                        }
+                    }
+                    if spatial_ui_kit::row_button::row_button(ui, WHY_LABEL).clicked() {
+                        why_clicked = true;
+                    }
+                    if spatial_ui_kit::row_button::row_button(ui, DISMISS_LABEL).clicked() {
+                        dismiss_clicked = true;
+                    }
+                });
+                if action_clicked {
                     self.apply_red_line_action(view.turn);
-                } else if out.clicked == Some(why_index) {
-                    self.why_open = !self.why_open;
-                    ui.ctx().request_repaint();
-                } else if out.clicked == Some(dismiss_index) {
-                    self.footer.dismissed_red = Some(fingerprint.clone());
                 }
-                if self.why_open {
-                    self.show_why_popup(ui.ctx(), out.rects[why_index], view.why_angle);
-                }
-            }
-            FooterKind::Untileable => {
-                let count = self.resize_invalid_lines.len();
-                if count == 0 {
-                    return;
-                }
-                let text = untileable_lines_message(count);
-                let controls = [FooterControl::Row(DISMISS_LABEL.into())];
-                let out = footer_message_row(ui, &text, warn, scale, &controls);
-                if out.clicked == Some(0) {
-                    self.footer.dismissed_untileable = Some(fingerprint.clone());
-                }
-            }
-            FooterKind::AngleNote => {
-                let Some(view) = self.angle_note_view() else {
-                    return;
-                };
-                let controls = [
-                    FooterControl::Suggested(view.labels[0].clone()),
-                    FooterControl::Row(view.labels[1].clone()),
-                    FooterControl::Row(WHY_LABEL.into()),
-                ];
-                let out = footer_message_row(ui, &view.text, warn, scale, &controls);
-                let pressed = match out.clicked {
-                    Some(0) => Some(0),
-                    Some(1) => Some(1),
-                    _ => None,
-                };
-                if out.clicked == Some(2) {
+                if why_clicked {
                     self.why_open = !self.why_open;
                     ui.ctx().request_repaint();
                 }
-                if self.why_open {
-                    self.show_why_popup(ui.ctx(), out.rects[2], Some(view.why_angle));
+                if dismiss_clicked {
+                    self.footer.dismissed_red = Some(fingerprint.to_owned());
                 }
-                if let Some(which) = pressed {
-                    self.press_angle_note(which);
+                if self.why_open {
+                    self.show_why(ui, view.why_angle);
                 }
             }
-            FooterKind::Export => {
-                let Some(view) = self.export_view() else {
+            FooterKind::Copy => {
+                let Some(view) = self.copy_notice_view(retargets) else {
                     return;
                 };
-                let ink = if view.is_error { error } else { plain };
-                let controls: Vec<FooterControl> = if self.export_message.is_some() {
-                    vec![FooterControl::Row(DISMISS_LABEL.into())]
-                } else {
-                    Vec::new()
-                };
-                let out = footer_message_row(ui, &view.text, ink, scale, &controls);
-                if self.export_message.is_some() && out.clicked == Some(0) {
-                    self.export_message = None;
+                if view.actions == CopyNoticeActions::None {
+                    return;
+                }
+                text(ui, &view.footer_text(), plain);
+                let mut dismiss_clicked = false;
+                let mut new_pattern = false;
+                let mut edit_copy = false;
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+                    if ui.button(NEW_PATTERN_LABEL).clicked() {
+                        new_pattern = true;
+                    }
+                    if view.actions == CopyNoticeActions::NewOrCopy
+                        && ui.button(EDIT_A_COPY_LABEL).clicked()
+                    {
+                        edit_copy = true;
+                    }
+                    if spatial_ui_kit::row_button::row_button(ui, DISMISS_LABEL).clicked() {
+                        dismiss_clicked = true;
+                    }
+                });
+                if dismiss_clicked {
+                    self.copy_notice = None;
+                } else if new_pattern {
+                    if let Some(catalog) = catalog {
+                        self.new_pattern_from_copy_notice(catalog);
+                    } else {
+                        self.reset_to_blank("New Pattern".into());
+                    }
+                } else if edit_copy {
+                    self.edit_copy_from_copy_notice();
                 }
             }
             FooterKind::PendingPat => {
-                let controls = [
-                    FooterControl::Checkbox(self.suppress_lossy_export_warning),
-                    FooterControl::Button(CONTINUE_LABEL.into()),
-                    FooterControl::Button(CANCEL_LABEL.into()),
-                ];
-                let out = footer_message_row(ui, PENDING_PAT_TEXT, warn, scale, &controls);
-                if let Some(checked) = out.checked {
-                    self.suppress_lossy_export_warning = checked;
-                }
-                if out.clicked == Some(1) {
+                text(ui, PENDING_PAT_TEXT, warn);
+                let mut continue_clicked = false;
+                let mut cancel_clicked = false;
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+                    let _ = dont_show_again_box(ui, &mut self.suppress_lossy_export_warning);
+                    if ui.button(CONTINUE_LABEL).clicked() {
+                        continue_clicked = true;
+                    }
+                    if ui.button(CANCEL_LABEL).clicked() {
+                        cancel_clicked = true;
+                    }
+                });
+                if continue_clicked {
                     self.pending_pat_export = false;
                     self.export_pat(ui.ctx(), host);
-                } else if out.clicked == Some(2) {
+                } else if cancel_clicked {
                     self.pending_pat_export = false;
                 }
             }
+            FooterKind::Error
+            | FooterKind::Note
+            | FooterKind::List
+            | FooterKind::Untileable
+            | FooterKind::Export => {}
         }
+    }
+
+    /// The left column's message space under the choices. It takes only the
+    /// room that is left and scrolls inside it, so it never moves the preview
+    /// or the choices.
+    fn column_message_area(
+        &mut self,
+        ui: &mut egui::Ui,
+        host: &dyn HatchHost,
+        catalog: Option<&dyn PatternCatalog>,
+        retargets: bool,
+        kind: FooterKind,
+        fingerprint: &str,
+    ) {
+        let remaining = ui.available_height().max(0.0);
+        if remaining <= 0.0 {
+            return;
+        }
+        let width = ui.available_width().max(0.0);
+        egui::ScrollArea::vertical()
+            .id_salt("hatch_editor_column_message")
+            .max_height(remaining)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.set_width(width);
+                self.show_column_message(ui, host, catalog, retargets, kind, fingerprint);
+            });
     }
 }
 
-/// One footer message row: the controls are laid out from the right first so
-/// their width is kept, and the text truncates into what is left. The full
-/// text is the hover hint.
-fn footer_message_row(
-    ui: &mut egui::Ui,
-    text: &str,
-    color: egui::Color32,
-    scale: f32,
-    controls: &[FooterControl],
-) -> FooterRowOutput {
-    use spatial_ui_kit::tooltips::ResponseTooltipExt;
-    let mut clicked = None;
-    let mut checked = None;
-    let mut rects = vec![egui::Rect::NOTHING; controls.len()];
-    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-        ui.spacing_mut().item_spacing.x = 8.0;
-        for (index, control) in controls.iter().enumerate().rev() {
-            let response = match control {
-                FooterControl::Suggested(label) => hatch_angles::suggested_button(ui, label),
-                FooterControl::Row(label) => spatial_ui_kit::row_button::row_button(ui, label),
-                FooterControl::Button(label) => ui.button(label.as_str()),
-                FooterControl::Checkbox(on) => {
-                    let mut value = *on;
-                    let response = dont_show_again_box(ui, &mut value);
-                    checked = Some(value);
-                    response
-                }
-            };
-            rects[index] = response.rect;
-            if !matches!(control, FooterControl::Checkbox(_)) && response.clicked() {
-                clicked = Some(index);
-            }
-        }
-        let response = ui.add(
-            egui::Label::new(egui::RichText::new(text).size(12.0 * scale).color(color))
-                .truncate()
-                .selectable(false),
-        );
-        let _ = response.hover_hint(text);
-    });
-    FooterRowOutput {
-        clicked,
-        checked,
-        rects,
-    }
+/// The width a footer label of `text` takes at the footer's text size.
+fn footer_text_width(ui: &egui::Ui, text: &str, scale: f32) -> f32 {
+    let font = egui::FontId::proportional(12.0 * scale);
+    ui.painter()
+        .layout_no_wrap(text.to_owned(), font, ui.visuals().text_color())
+        .size()
+        .x
 }
 
 /// The Don't-show-again box for the lossy PAT export warning.
@@ -3607,38 +3802,39 @@ fn render_viewport_impl(
     // the right, and the shared footer.
     let footer_messages = host.footer_messages();
     let retargets = req.retargets;
+    if footer_messages {
+        state.footer_messages = true;
+        state.sync_hatch_angles(&ctx, host);
+    }
+    let (footer_message, column_message) = if footer_messages {
+        let notice = super::list::current_notice(&ctx);
+        state.update_message_selection(retargets, notice.as_ref())
+    } else {
+        (None, None)
+    };
     let status = state.save_status();
     let status_text = status.text();
     let status_ink = status.color(ui.visuals());
     let state_rc = std::rc::Rc::new(std::cell::RefCell::new(state));
     let footer_state = state_rc.clone();
     let mut extra = move |ui: &mut egui::Ui| {
-        let scale = spatial_ui_kit::theme::current_text_scale(ui);
         // The draft's save status, in its state colour (the mock's "Not saved
         // yet" for a new pattern). Messages follow it when the host asks for
         // footer messages.
         if footer_messages {
             let mut state = footer_state.borrow_mut();
             let mut list_notice = super::list::current_notice(ui.ctx());
-            let selected = state.newest_footer_message(retargets, list_notice.as_ref());
-            let text = if selected.is_some() {
-                footer_short_status(status)
-            } else {
-                status_text
-            };
-            footer_status_label(ui, text, status_ink, scale);
-            if let Some((kind, fingerprint)) = selected {
-                state.show_footer_message(
-                    ui,
-                    host,
-                    catalog,
-                    retargets,
-                    &mut list_notice,
-                    kind,
-                    fingerprint,
-                );
-            }
+            state.show_footer_area(
+                ui,
+                retargets,
+                &mut list_notice,
+                &footer_message,
+                status,
+                status_text,
+                status_ink,
+            );
         } else {
+            let scale = spatial_ui_kit::theme::current_text_scale(ui);
             footer_status_label(ui, status_text, status_ink, scale);
         }
     };
@@ -3683,13 +3879,14 @@ fn render_viewport_impl(
             looking = true;
             body.name(ui, &entry.name);
             let surface = host.theme().surface;
+            let pane_border = pane_border_for(ui, host);
             let notice = if footer_messages {
                 None
             } else {
                 list_notice.as_ref()
             };
             let save = body.side(ui, |ui| {
-                drawing_patterns::large_view(ui, entry, surface, notice)
+                drawing_patterns::large_view(ui, entry, surface, notice, pane_border)
             });
             if save {
                 let name = entry.name.clone();
@@ -3703,7 +3900,14 @@ fn render_viewport_impl(
         }
         body.name(ui, &state.name);
         areas = body.side(ui, |ui| {
-            let areas = state.show(ui, host, units);
+            let areas = state.show_pane(
+                ui,
+                host,
+                units,
+                Some(catalog),
+                retargets,
+                column_message.as_ref(),
+            );
             // The notices float over the canvas's top edge, after the canvas
             // is laid out, so they never push the canvas or the preview down.
             // With footer messages they live in the footer instead.
@@ -4130,12 +4334,32 @@ fn geometry_tone(ui: &egui::Ui, surface: egui::Color32, strength: f32) -> egui::
     )
 }
 
+/// The pane border when the host asks for one: the color behind the pane for
+/// its rounded corners, and the list frame's own stroke at one point.
+fn pane_border_for(ui: &egui::Ui, host: &dyn HatchHost) -> Option<(egui::Color32, egui::Stroke)> {
+    host.pane_borders().then(|| {
+        let stroke = ui.visuals().widgets.noninteractive.bg_stroke;
+        (
+            ui.visuals().panel_fill,
+            egui::Stroke::new(1.0, stroke.color),
+        )
+    })
+}
+
 /// Rounds a pane's corners over whatever its canvas drew (canvases paint
 /// clipped to a plain rectangle, so lines would otherwise poke into the
-/// rounded corners). The pane has no outline of its own: the side's frame is
-/// the one frame around it.
-fn finish_pane(painter: &egui::Painter, rect: egui::Rect, background: egui::Color32) {
+/// rounded corners). Without a border the pane has no outline of its own:
+/// the side's frame is the one frame around it. With one, the corners show
+/// the color behind the pane and the rounded rectangle gets a one-point
+/// stroke inside.
+pub(super) fn finish_pane(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    background: egui::Color32,
+    border: Option<(egui::Color32, egui::Stroke)>,
+) {
     let radius = PANE_RADIUS as f32;
+    let corner_color = border.map_or(background, |(behind, _)| behind);
     let corners = [
         (rect.left_top(), egui::vec2(1.0, 1.0)),
         (rect.right_top(), egui::vec2(-1.0, 1.0)),
@@ -4148,18 +4372,21 @@ fn finish_pane(painter: &egui::Painter, rect: egui::Rect, background: egui::Colo
         // them is star-shaped from the corner, so a fan covers it exactly.
         let center = corner + inward * radius;
         let base = mesh.vertices.len() as u32;
-        mesh.colored_vertex(corner, background);
+        mesh.colored_vertex(corner, corner_color);
         const STEPS: u32 = 8;
         for step in 0..=STEPS {
             let t = step as f32 / STEPS as f32 * std::f32::consts::FRAC_PI_2;
             let point = center - egui::vec2(inward.x * t.cos(), inward.y * t.sin()) * radius;
-            mesh.colored_vertex(point, background);
+            mesh.colored_vertex(point, corner_color);
         }
         for step in 0..STEPS {
             mesh.add_triangle(base, base + 1 + step, base + 2 + step);
         }
     }
     painter.add(egui::Shape::mesh(mesh));
+    if let Some((_, stroke)) = border {
+        painter.rect_stroke(rect, radius, stroke, egui::StrokeKind::Inside);
+    }
 }
 
 /// The editable tile's border: a thick, glowing dashed outline with a square
@@ -4725,6 +4952,29 @@ mod existing_pattern_tests {
         }
     }
 
+    /// A host that asks for pane borders, with no footer messages.
+    struct BorderHost {
+        lines: Vec<LinePattern>,
+    }
+
+    impl HatchHost for BorderHost {
+        fn theme(&self) -> HatchTheme {
+            test_host(false).theme()
+        }
+        fn line_patterns(&self) -> &[LinePattern] {
+            &self.lines
+        }
+        fn pattern_unit(&self) -> PatternUnit {
+            PatternUnit::Millimeters
+        }
+        fn pat_description(&self) -> &str {
+            "test host"
+        }
+        fn pane_borders(&self) -> bool {
+            true
+        }
+    }
+
     /// A host whose canvas surface is light under a dark theme.
     struct LightSurfaceHost {
         lines: Vec<LinePattern>,
@@ -5186,7 +5436,7 @@ mod existing_pattern_tests {
     }
 
     #[test]
-    fn footer_messages_put_the_red_line_status_in_the_footer_only() {
+    fn footer_messages_put_the_red_line_status_in_the_left_column_only() {
         let ctx = egui::Context::default();
         ctx.set_pixels_per_point(1.0);
         let library = library_with_tile();
@@ -5215,24 +5465,32 @@ mod existing_pattern_tests {
         assert_eq!(found.len(), 1, "{rows:?}");
         let layout = drawn(&ctx);
         assert!(
-            layout.parts.footer.contains_rect(found[0].1),
-            "{:?}",
+            layout.parts.side.contains_rect(found[0].1),
+            "in the side: {:?}",
             found[0].1
         );
+        assert!(!layout.parts.footer.contains_rect(found[0].1));
         assert!(
             !found[0].1.intersects(layout.canvas),
             "not over the drawing"
+        );
+        assert!(
+            found[0].1.center().x < layout.canvas.left(),
+            "in the left column: {:?}",
+            found[0].1
         );
         let use_row: Vec<_> = rows
             .iter()
             .filter(|(text, _, _)| text.starts_with("Use "))
             .collect();
         assert_eq!(use_row.len(), 1, "{rows:?}");
-        assert!(layout.parts.footer.contains_rect(use_row[0].1));
+        assert!(layout.parts.side.contains_rect(use_row[0].1));
+        assert!(!layout.parts.footer.contains_rect(use_row[0].1));
+        assert!(use_row[0].1.top() >= found[0].1.bottom());
     }
 
     #[test]
-    fn footer_messages_put_the_angle_note_in_the_footer_only() {
+    fn footer_messages_put_the_angle_note_in_the_left_column_only() {
         let ctx = egui::Context::default();
         ctx.set_pixels_per_point(1.0);
         let library = library_with_tile();
@@ -5258,20 +5516,49 @@ mod existing_pattern_tests {
         assert_eq!(found.len(), 1, "{rows:?}");
         let layout = drawn(&ctx);
         assert!(
-            layout.parts.footer.contains_rect(found[0].1),
-            "{:?}",
+            layout.parts.side.contains_rect(found[0].1),
+            "in the side: {:?}",
             found[0].1
         );
+        assert!(!layout.parts.footer.contains_rect(found[0].1));
         assert!(
             !found[0].1.intersects(layout.canvas),
             "not over the drawing"
         );
-        let put_back: Vec<_> = rows
+        let hatch_angles = text_named(&rows, "Hatch Angles");
+        assert!(
+            found[0].1.top() >= hatch_angles.bottom(),
+            "below Hatch Angles: {:?} vs {:?}",
+            found[0].1,
+            hatch_angles
+        );
+        for label in ["OK", "Put It Back", "Why?"] {
+            let rect = text_named(&rows, label);
+            assert!(
+                layout.parts.side.contains_rect(rect),
+                "{label} in the side: {rect:?}"
+            );
+            assert!(!layout.parts.footer.contains_rect(rect), "{label} not in footer");
+            assert!(rect.top() >= found[0].1.bottom(), "{label} under the note");
+        }
+        edit_open_state(&ctx, |state| {
+            state.why_open = true;
+        });
+        let out = run_footer_frames(&ctx, &req, &library, &host, 1);
+        let rows = text_rows(&out);
+        let why = text_named(&rows, "Why?");
+        let explain = rows
             .iter()
-            .filter(|(text, _, _)| text == "Put It Back")
-            .collect();
-        assert_eq!(put_back.len(), 1, "{rows:?}");
-        assert!(layout.parts.footer.contains_rect(put_back[0].1));
+            .find(|(text, _, _)| text.contains("It works like roof pitch"))
+            .expect("the explanation is shown");
+        assert!(
+            explain.1.top() >= why.bottom(),
+            "the explanation sits under Why?: {:?} vs {:?}",
+            explain.1,
+            why
+        );
+        assert!(layout.parts.side.contains_rect(explain.1));
+        assert!(!layout.parts.footer.contains_rect(explain.1));
     }
 
     #[test]
@@ -5304,7 +5591,7 @@ mod existing_pattern_tests {
     }
 
     #[test]
-    fn a_long_footer_message_keeps_three_buttons_left_of_close_at_the_narrowest_window() {
+    fn a_long_copy_notice_keeps_its_buttons_in_the_left_column_at_the_narrowest_window() {
         let ctx = egui::Context::default();
         ctx.set_pixels_per_point(1.0);
         let library = TestCatalog {
@@ -5320,21 +5607,262 @@ mod existing_pattern_tests {
         let host = footer_host(false);
         let out = run_footer_frames_at(&ctx, &req, &library, &host, 3, egui::vec2(1060.0, 700.0));
         let rows = text_rows(&out);
-        let footer = drawn(&ctx).parts.footer;
-        let close = text_named(&rows, "Close");
+        let layout = drawn(&ctx);
         for label in ["New pattern", "Edit a copy", "Dismiss"] {
             let rect = text_named(&rows, label);
             assert!(
-                footer.contains_rect(rect),
-                "{label}: {rect:?} in {footer:?}"
+                layout.parts.side.contains_rect(rect),
+                "{label}: {rect:?} in {:?}",
+                layout.parts.side
             );
             assert!(
-                rect.right() <= close.left() + 0.5,
-                "{label} ends at {}; Close starts at {}",
-                rect.right(),
-                close.left()
+                !layout.parts.footer.contains_rect(rect),
+                "{label} is not in the footer: {rect:?}"
+            );
+            assert!(
+                rect.center().x < layout.canvas.left(),
+                "{label} is in the left column: {rect:?}"
             );
         }
+    }
+
+    #[test]
+    fn default_host_draws_no_pane_borders_and_keeps_the_surface_corners() {
+        let ctx = egui::Context::default();
+        ctx.set_pixels_per_point(1.0);
+        ctx.set_visuals(egui::Visuals::dark());
+        let library = library_with_tile();
+        let output = run_mock(
+            &ctx,
+            request_for(Some("Drawn Tile"), false),
+            &library,
+            3,
+            Vec::new(),
+        );
+        let layout = drawn(&ctx);
+        let surface = test_host(false).theme().surface;
+        let mut border_rects = 0;
+        let mut mesh_colors = Vec::new();
+        fn walk(
+            shape: &egui::Shape,
+            preview: egui::Rect,
+            canvas: egui::Rect,
+            border_rects: &mut usize,
+            mesh_colors: &mut Vec<egui::Color32>,
+        ) {
+            match shape {
+                egui::Shape::Rect(r) => {
+                    if (r.rect == preview || r.rect == canvas) && r.stroke.width > 0.0 {
+                        *border_rects += 1;
+                    }
+                }
+                egui::Shape::Mesh(mesh) => {
+                    let in_panes = !mesh.vertices.is_empty()
+                        && mesh.vertices.iter().all(|v| {
+                            preview.expand(0.5).contains(v.pos)
+                                || canvas.expand(0.5).contains(v.pos)
+                        });
+                    if in_panes {
+                        mesh_colors.extend(mesh.vertices.iter().map(|v| v.color));
+                    }
+                }
+                egui::Shape::Vec(v) => v.iter().for_each(|s| {
+                    walk(s, preview, canvas, border_rects, mesh_colors)
+                }),
+                _ => {}
+            }
+        }
+        for clipped in &output.shapes {
+            walk(
+                &clipped.shape,
+                layout.preview,
+                layout.canvas,
+                &mut border_rects,
+                &mut mesh_colors,
+            );
+        }
+        drop(output);
+        assert_eq!(border_rects, 0, "no pane border by default");
+        assert!(!mesh_colors.is_empty());
+        assert!(
+            mesh_colors.iter().all(|color| *color == surface),
+            "the default corners stay the pane surface: {mesh_colors:?}"
+        );
+    }
+
+    #[test]
+    fn pane_borders_stroke_both_panes_and_show_the_side_at_the_corners() {
+        let ctx = egui::Context::default();
+        ctx.set_pixels_per_point(1.0);
+        ctx.set_visuals(egui::Visuals::dark());
+        let library = library_with_tile();
+        let host = BorderHost {
+            lines: test_lines(),
+        };
+        let output = run_footer_frames(
+            &ctx,
+            &request_for(Some("Drawn Tile"), false),
+            &library,
+            &host,
+            3,
+        );
+        let layout = drawn(&ctx);
+        let visuals = egui::Visuals::dark();
+        let stroke = egui::Stroke::new(1.0, visuals.widgets.noninteractive.bg_stroke.color);
+        let behind = visuals.panel_fill;
+        let mut preview_border = false;
+        let mut canvas_border = false;
+        let mut mesh_colors = Vec::new();
+        fn walk(
+            shape: &egui::Shape,
+            preview: egui::Rect,
+            canvas: egui::Rect,
+            stroke: egui::Stroke,
+            preview_border: &mut bool,
+            canvas_border: &mut bool,
+            mesh_colors: &mut Vec<egui::Color32>,
+        ) {
+            match shape {
+                egui::Shape::Rect(r) => {
+                    let rounded = r.corner_radius == egui::CornerRadius::same(PANE_RADIUS);
+                    if r.stroke == stroke && rounded {
+                        if r.rect == preview {
+                            *preview_border = true;
+                        }
+                        if r.rect == canvas {
+                            *canvas_border = true;
+                        }
+                    }
+                }
+                egui::Shape::Mesh(mesh) => {
+                    let in_panes = !mesh.vertices.is_empty()
+                        && mesh.vertices.iter().all(|v| {
+                            preview.expand(0.5).contains(v.pos)
+                                || canvas.expand(0.5).contains(v.pos)
+                        });
+                    if in_panes {
+                        mesh_colors.extend(mesh.vertices.iter().map(|v| v.color));
+                    }
+                }
+                egui::Shape::Vec(v) => v.iter().for_each(|s| {
+                    walk(
+                        s,
+                        preview,
+                        canvas,
+                        stroke,
+                        preview_border,
+                        canvas_border,
+                        mesh_colors,
+                    )
+                }),
+                _ => {}
+            }
+        }
+        for clipped in &output.shapes {
+            walk(
+                &clipped.shape,
+                layout.preview,
+                layout.canvas,
+                stroke,
+                &mut preview_border,
+                &mut canvas_border,
+                &mut mesh_colors,
+            );
+        }
+        drop(output);
+        assert!(preview_border, "the preview pane has the border");
+        assert!(canvas_border, "the drawing pane has the border");
+        assert!(!mesh_colors.is_empty());
+        assert!(
+            mesh_colors.iter().all(|color| *color == behind),
+            "the corners show the color behind the pane: {mesh_colors:?}"
+        );
+    }
+
+    #[test]
+    fn footer_status_is_centered_between_the_zoom_words_and_close() {
+        let ctx = egui::Context::default();
+        ctx.set_pixels_per_point(1.0);
+        let library = library_with_tile();
+        let req = request_for(Some("Drawn Tile"), false);
+        let host = footer_host(false);
+        let out = run_footer_frames(&ctx, &req, &library, &host, 3);
+        let rows = text_rows(&out);
+        let status = text_named(&rows, "Saved");
+        let zoom = text_named(&rows, "100%  ·  Ctrl +/− or Ctrl+wheel");
+        let close = text_named(&rows, "Close");
+        let close_button_left = close.center().x - 60.0;
+        let room_center = (zoom.right() + close_button_left) / 2.0;
+        assert!(
+            (status.center().x - room_center).abs() <= 1.0,
+            "status at {:?} in room centered {room_center}",
+            status
+        );
+    }
+
+    #[test]
+    fn footer_plain_message_centers_with_status_sixteen_apart() {
+        let ctx = egui::Context::default();
+        ctx.set_pixels_per_point(1.0);
+        let library = library_with_tile();
+        let req = request_for(Some("Drawn Tile"), false);
+        let host = footer_host(false);
+        run_footer_frames(&ctx, &req, &library, &host, 3);
+        edit_open_state(&ctx, |state| {
+            state.error = Some("The pattern was refused.".into());
+        });
+        let out = run_footer_frames(&ctx, &req, &library, &host, 1);
+        let rows = text_rows(&out);
+        let status = text_named(&rows, "Saved");
+        let message = text_named(&rows, "The pattern was refused.");
+        let _dismiss = text_named(&rows, "Dismiss");
+        let layout = drawn(&ctx);
+        assert!(layout.parts.footer.contains_rect(message), "{message:?}");
+        assert!(
+            (message.left() - status.right() - 16.0).abs() <= 0.5,
+            "status {:?} and message {:?} are 16 apart",
+            status,
+            message
+        );
+    }
+
+    #[test]
+    fn a_footer_error_and_an_angle_note_show_together() {
+        let ctx = egui::Context::default();
+        ctx.set_pixels_per_point(1.0);
+        let library = library_with_tile();
+        let req = request_for(Some("Drawn Tile"), false);
+        let host = footer_host(true);
+        run_footer_frames(&ctx, &req, &library, &host, 3);
+        edit_open_state(&ctx, |state| {
+            state.tile = PatternTile::new_square(100.0);
+            state.clear_history();
+            state.assists.object_snap = false;
+            state.assists.angle_snap = false;
+            state.hatch_angles = Some(HatchAngles::AfterDrawing);
+            state.set_tool(PatternEditorTool::Line);
+            state.click_tile(Coordinate::new(10.0, 10.0));
+            state.click_tile(Coordinate::new(79.282_032_302_755, 50.0));
+            state.error = Some("The pattern was refused.".into());
+        });
+        let out = run_footer_frames(&ctx, &req, &library, &host, 2);
+        let rows = text_rows(&out);
+        let layout = drawn(&ctx);
+        let error = text_named(&rows, "The pattern was refused.");
+        assert!(
+            layout.parts.footer.contains_rect(error),
+            "the error is in the footer: {error:?}"
+        );
+        let note = rows
+            .iter()
+            .find(|(text, _, _)| text.contains("30° became 29.7°"))
+            .expect("the angle note is shown");
+        assert!(
+            layout.parts.side.contains_rect(note.1),
+            "the note is in the left column: {:?}",
+            note.1
+        );
+        assert!(!layout.parts.footer.contains_rect(note.1));
     }
 
     #[test]
@@ -5894,6 +6422,7 @@ mod existing_pattern_tests {
         let start = ctx.input(|input| input.time);
         let mut out = None;
         for frame in 0..frames {
+            drop(out.take());
             out = Some(spatial_ui_kit::layout_output(ctx.run_ui(
                 egui::RawInput {
                     time: Some(start + (frame as f64 + 1.0) / 60.0),
@@ -6588,6 +7117,7 @@ mod existing_pattern_tests {
         spatial_ui_kit::theme::apply_text_scale(&ctx, spatial_ui_kit::theme::TextScale::default());
         let mut out = None;
         for frame in 0..frames {
+            drop(out.take());
             let host = test_host(false);
             out = Some(spatial_ui_kit::layout_output(ctx.run_ui(
                 egui::RawInput {

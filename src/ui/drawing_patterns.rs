@@ -226,6 +226,7 @@ pub(super) fn large_view(
     entry: &FillPatternDefData,
     surface: egui::Color32,
     notice: Option<&Result<String, String>>,
+    pane_border: Option<(egui::Color32, egui::Stroke)>,
 ) -> bool {
     let scale = spatial_ui_kit::theme::current_text_scale(ui);
     let weak = ui.visuals().weak_text_color();
@@ -261,10 +262,16 @@ pub(super) fn large_view(
             egui::FontId::proportional(13.0 * scale),
             weak,
         );
+        if let Some(border) = pane_border {
+            super::editor::finish_pane(ui.painter(), rect, surface, Some(border));
+        }
         return false;
     }
     let ink = ui.visuals().text_color();
     paint(ui.painter(), rect.shrink(1.0), entry, ink, view, LARGE_SEGMENTS);
+    if let Some(border) = pane_border {
+        super::editor::finish_pane(ui.painter(), rect, surface, Some(border));
+    }
     ui.add_space(8.0 * scale);
     if entry.is_solid() {
         ui.label(egui::RichText::new("A solid fill has no lines to copy.").color(weak));
@@ -313,7 +320,9 @@ mod tests {
     use crate::ui::editor::{render_viewport, set_list_notice};
     use crate::ui::{HatchEditorRequest, HatchEvent, HatchHost, HatchTheme};
 
-    struct Host;
+    struct Host {
+        pane_borders: bool,
+    }
     impl HatchHost for Host {
         fn theme(&self) -> HatchTheme {
             HatchTheme::from_visuals(&egui::Visuals::dark())
@@ -326,6 +335,9 @@ mod tests {
         }
         fn pat_description(&self) -> &str {
             "test host"
+        }
+        fn pane_borders(&self) -> bool {
+            self.pane_borders
         }
     }
 
@@ -383,6 +395,8 @@ mod tests {
         ctx: egui::Context,
         catalog: Catalog,
         time: f64,
+        pane_borders: bool,
+        last_shapes: Vec<egui::Shape>,
     }
 
     impl Rig {
@@ -391,6 +405,8 @@ mod tests {
                 ctx: egui::Context::default(),
                 catalog,
                 time: 0.0,
+                pane_borders: false,
+                last_shapes: Vec::new(),
             };
             for _ in 0..4 {
                 rig.frame(vec![]);
@@ -402,6 +418,9 @@ mod tests {
         fn frame(&mut self, input: Vec<egui::Event>) -> (Vec<HatchEvent>, Vec<(String, egui::Rect)>) {
             self.time += 0.4;
             let mut events = Vec::new();
+            let host = Host {
+                pane_borders: self.pane_borders,
+            };
             let mut out = self.ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
@@ -421,13 +440,14 @@ mod tests {
                     events = render_viewport(
                         ui,
                         &request,
-                        &Host,
+                        &host,
                         &self.catalog,
                         TileUnitPreference::Centimeters,
                     );
                 },
             );
             out.textures_delta.clear();
+            self.last_shapes = out.shapes.iter().map(|s| s.shape.clone()).collect();
             fn texts(shape: &egui::Shape, all: &mut Vec<(String, egui::Rect)>) {
                 match shape {
                     egui::Shape::Text(t) => {
@@ -673,6 +693,60 @@ mod tests {
         rig.frame(vec![]);
         assert!(!rig.shows(NOTE));
         assert!(rig.shows("This drawing has no hatches."));
+    }
+
+    #[test]
+    fn pane_border_draws_on_the_large_view_when_the_host_asks() {
+        let mut rig = Rig::new(catalog());
+        rig.pane_borders = true;
+        rig.click("ANSI31", 0);
+        rig.frame(vec![]);
+        let visuals = egui::Visuals::dark();
+        let stroke = egui::Stroke::new(1.0, visuals.widgets.noninteractive.bg_stroke.color);
+        let behind = visuals.panel_fill;
+        let mut border = None;
+        let mut mesh_colors = Vec::new();
+        fn walk(
+            shape: &egui::Shape,
+            stroke: egui::Stroke,
+            border: &mut Option<egui::Rect>,
+            mesh_colors: &mut Vec<egui::Color32>,
+        ) {
+            match shape {
+                egui::Shape::Rect(r) => {
+                    if r.stroke == stroke
+                        && r.corner_radius
+                            == egui::CornerRadius::same(crate::ui::editor::PANE_RADIUS)
+                        && r.rect.width() > 300.0
+                        && r.rect.height() > 200.0
+                    {
+                        *border = Some(r.rect);
+                    }
+                }
+                egui::Shape::Mesh(mesh) => {
+                    mesh_colors.extend(
+                        mesh.vertices
+                            .iter()
+                            .filter(|v| v.pos.x > 280.0)
+                            .map(|v| v.color),
+                    );
+                }
+                egui::Shape::Vec(v) => {
+                    v.iter()
+                        .for_each(|s| walk(s, stroke, border, mesh_colors))
+                }
+                _ => {}
+            }
+        }
+        for shape in &rig.last_shapes {
+            walk(shape, stroke, &mut border, &mut mesh_colors);
+        }
+        assert!(border.is_some(), "the large view has the border");
+        assert!(!mesh_colors.is_empty());
+        assert!(
+            mesh_colors.iter().all(|color| *color == behind),
+            "the large view corners show the color behind it: {mesh_colors:?}"
+        );
     }
 
     #[test]

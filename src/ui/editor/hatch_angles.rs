@@ -610,55 +610,11 @@ impl PatternEditorState {
 
     /// The reason, while it is asked for. `angle` is the one line's new angle,
     /// where there is one to show.
-    fn show_why(&self, ui: &mut egui::Ui, angle: Option<f64>) {
+    pub(super) fn show_why(&self, ui: &mut egui::Ui, angle: Option<f64>) {
         if self.why_open {
             let size = (self.tile.width, self.tile.height);
             explain(ui, angle.and_then(|a| steps_at(a, size)), size);
         }
-    }
-
-    /// The reason in a small popup just above the footer's Why? button.
-    pub(super) fn show_why_popup(
-        &self,
-        ctx: &egui::Context,
-        anchor: egui::Rect,
-        angle: Option<f64>,
-    ) {
-        if !self.why_open {
-            return;
-        }
-        let id = egui::Id::unique("pattern_editor_footer_why");
-        let width = 280.0;
-        // Last frame's size; the first frame guesses.
-        let measured = ctx
-            .memory(|memory| memory.area_rect(id))
-            .map_or(egui::vec2(width, 120.0), |rect| rect.size());
-        let screen = ctx.content_rect();
-        let mut pos = egui::pos2(anchor.left(), anchor.top() - 6.0 - measured.y);
-        pos.x = pos.x.clamp(
-            screen.left(),
-            (screen.right() - measured.x).max(screen.left()),
-        );
-        pos.y = pos.y.clamp(
-            screen.top(),
-            (screen.bottom() - measured.y).max(screen.top()),
-        );
-        let size = (self.tile.width, self.tile.height);
-        egui::Area::new(id)
-            .order(spatial_ui_kit::layers::Layer::Floating.order())
-            .fixed_pos(pos)
-            .show(ctx, |ui| {
-                let visuals = ui.visuals().clone();
-                egui::Frame::new()
-                    .fill(visuals.window_fill)
-                    .stroke(visuals.window_stroke)
-                    .corner_radius(egui::CornerRadius::same(8))
-                    .inner_margin(egui::Margin::same(10))
-                    .show(ui, |ui| {
-                        ui.set_width(width);
-                        explain(ui, angle.and_then(|a| steps_at(a, size)), size);
-                    });
-            });
     }
 
     /// The angle of the one red line, and the one it can take. `None` for
