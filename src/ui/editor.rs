@@ -3277,12 +3277,15 @@ impl PatternEditorState {
             status_text
         };
         let status_width = footer_text_width(ui, status_shown, scale);
-        let mut room = ui.available_rect_before_wrap();
-        // The footer buttons follow this area after their 8-point gap; the
-        // room between the zoom words and Close runs to the button itself.
-        room.max.x += 8.0;
-        let available = room.width().max(0.0);
-        let status_draw_width = status_width.min(available);
+        let room = ui.available_rect_before_wrap();
+        let room_width = room.width().max(0.0);
+        // The footer places this clipped room one item-spacing before Close.
+        // The room between the zoom words and Close runs to the Close button,
+        // but every shape must stay inside the clipped room.
+        let distance_to_close = ui.spacing().item_spacing.x.max(0.0);
+        let target_center = room.left() + (room_width + distance_to_close) / 2.0;
+        let max_group = (room_width - distance_to_close).max(0.0);
+        let status_draw_width = status_width.min(max_group);
         let gap = 16.0;
         let control_gap = 8.0;
         let (message_draw_width, dismiss_width, total) = if let Some(line) = &line {
@@ -3297,14 +3300,15 @@ impl PatternEditorState {
             } else {
                 0.0
             };
-            let max_message = (available - status_draw_width - gap - controls).max(0.0);
+            let max_message =
+                (max_group - status_draw_width - gap - controls).max(0.0);
             let message_draw_width = message_width.min(max_message);
             let total = status_draw_width + gap + message_draw_width + controls;
             (message_draw_width, dismiss_width, total)
         } else {
             (0.0, 0.0, status_draw_width)
         };
-        let leading = ((available - total) / 2.0).max(0.0);
+        let start = target_center - total / 2.0;
         let mut dismiss_clicked = false;
         ui.allocate_ui_with_layout(
             room.size(),
@@ -3312,11 +3316,11 @@ impl PatternEditorState {
             |ui| {
                 let at = |x: f32, width: f32| {
                     egui::Rect::from_min_size(
-                        egui::pos2(room.left() + x, room.top()),
+                        egui::pos2(x, room.top()),
                         egui::vec2(width.max(0.0), room.height()),
                     )
                 };
-                let mut x = leading;
+                let mut x = start;
                 let status_rect = at(x, status_draw_width);
                 ui.scope_builder(
                     egui::UiBuilder::new()
@@ -5846,6 +5850,49 @@ mod existing_pattern_tests {
             status,
             message
         );
+    }
+
+    #[test]
+    fn a_long_footer_message_keeps_its_button_inside_the_footer_room() {
+        let ctx = egui::Context::default();
+        ctx.set_pixels_per_point(1.0);
+        let library = library_with_tile();
+        let req = request_for(Some("Drawn Tile"), false);
+        let host = footer_host(false);
+        run_footer_frames(&ctx, &req, &library, &host, 3);
+        let long = "This refusal is too long for the footer room and must be cut off before the Dismiss button. ".repeat(8);
+        edit_open_state(&ctx, |state| {
+            state.error = Some(long.clone());
+        });
+        let out = run_footer_frames(&ctx, &req, &library, &host, 1);
+        let rows = text_rows(&out);
+        let message = rows
+            .iter()
+            .find(|(text, _, _)| text.starts_with("This refusal is too long"))
+            .expect("the long refusal is shown");
+        let dismiss = text_named(&rows, "Dismiss");
+        let zoom = text_named(&rows, "100%  ·  Ctrl +/− or Ctrl+wheel");
+        let close = text_named(&rows, "Close");
+        let close_button_left = close.center().x - 60.0;
+        let gap_to_close = ctx.global_style().spacing.item_spacing.x;
+        let original_room_right = close_button_left - gap_to_close;
+        let original_room_width = original_room_right - zoom.right();
+        assert!(
+            message.1.width() <= original_room_width + 0.5
+                && message.1.right() <= original_room_right + 0.5,
+            "the long message is cut to the room: {:?}",
+            message.1
+        );
+        assert!(
+            dismiss.left() >= zoom.right() - 0.5,
+            "Dismiss starts inside the room: {dismiss:?} after {zoom:?}"
+        );
+        assert!(
+            dismiss.right() <= original_room_right + 0.5,
+            "Dismiss ends inside the footer room: {dismiss:?}, room ends {original_room_right}"
+        );
+        let footer = drawn(&ctx).parts.footer;
+        assert!(footer.contains_rect(dismiss), "{dismiss:?} in {footer:?}");
     }
 
     #[test]
