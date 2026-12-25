@@ -1053,6 +1053,34 @@ mod tests {
     }
 
     #[test]
+    fn a_short_line_never_turns_around() {
+        // A free point close to a fixed one, and joined to a far fixed one.
+        // The smallest move would often carry it past the near one.
+        let (far, near) = ((10.0, 12.0), (50.0, 50.0));
+        let mut fits = 0;
+        for step in 0..48 {
+            let (sin, cos) = (f64::from(step) * PI / 24.0 + 0.01).sin_cos();
+            let free = (near.0 + 0.3 * cos, near.1 + 0.3 * sin);
+            let mut tile = tile_of(100.0, 100.0, &[(far, free), (near, free)]);
+            for p in [far, near] {
+                tile.try_add(TileElement::Point {
+                    at: Coordinate::new(p.0, p.1),
+                })
+                .unwrap();
+            }
+            if let RepeatFit::Fitted { tile: new, .. } = fit_to_repeat(&tile) {
+                let (a, b) = ends(&new, 1);
+                assert!(
+                    (b.x() - a.x()) * cos + (b.y() - a.y()) * sin > 0.0,
+                    "{step}"
+                );
+                fits += 1;
+            }
+        }
+        assert!(fits > 24, "{fits}");
+    }
+
+    #[test]
     fn a_tile_shape_can_keep_an_angle_exact() {
         let deg = |d: f64| d.to_radians();
         let shapes = tile_shapes_for_angles(100.0, 100.0, &[deg(30.0)]);
