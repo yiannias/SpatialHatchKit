@@ -34,11 +34,14 @@
 //!   re-tiling check used to verify a conversion is correct (task item 5).
 //! - [`angle_snap`]: drawing-time nearest-exportable-direction snapping and
 //!   the resize revalidation query (2026-09-25 decision (b)).
+//! - [`angle_fit`]: the smallest move that makes every line repeat, and the
+//!   tile shapes that keep an angle exact.
 //!
 //! See `docs/design/2026-09-24_pattern-editor-and-libraries.md`'s
 //! "Implementation notes (core)" section for the API summary and open
 //! design questions this module leaves for a UI agent and for Chris.
 
+pub mod angle_fit;
 pub mod angle_snap;
 pub mod clip;
 pub mod convert;
@@ -52,6 +55,9 @@ pub mod svg_export;
 pub mod tile;
 pub mod trim_extend;
 
+pub use angle_fit::{
+    LineTurn, RepeatFit, TileShape, fit_to_repeat, repeat_steps, tile_shapes_for_angles,
+};
 pub use angle_snap::{
     exportable_directions, is_exportable_direction, snap_directions, snap_segment_end,
     soft_snap_segment_end, validate_exportable,
