@@ -8,7 +8,9 @@
 //! drawn line is one Undo away.
 
 use super::*;
-use crate::model::editor::{RepeatFit, fit_lines_to_repeat};
+use crate::model::editor::{RepeatFit, fit_lines_to_repeat, to_fill_pattern_def};
+use crate::model::fill::FillPatternDef;
+use crate::ui::thumbnail::segments_in_square;
 use spatial_ui_kit::row_button::{row_button, row_button_size};
 use spatial_ui_kit::sketch::{ButtonKind, SketchFrame, sketch_button};
 
@@ -47,6 +49,42 @@ pub fn hatch_angles_mode(ctx: &egui::Context) -> HatchAngles {
 pub fn set_hatch_angles_mode(ctx: &egui::Context, mode: HatchAngles) {
     ctx.data_mut(|data| data.insert_temp(mode_id(), mode));
 }
+
+/// The pattern a tile makes, as the line families a hatch is made of: the ones
+/// that repeat, and those of lines that cannot.
+#[derive(Clone, Debug)]
+pub(super) struct TrueRepeat {
+    tile: PatternTile,
+    tolerance_mm: f64,
+    good: FillPatternDef,
+    broken: FillPatternDef,
+}
+
+impl TrueRepeat {
+    fn new(tile: &PatternTile, tolerance_mm: f64) -> Self {
+        let red = validate_exportable(tile, tile.width, tile.height);
+        let part = |broken: bool| {
+            let mut part = PatternTile::new_rectangular(tile.width, tile.height);
+            for (index, element) in tile.elements().iter().enumerate() {
+                if red.contains(&index) == broken && part.try_add(element.clone()).is_ok() {
+                    part.set_style(part.elements().len() - 1, tile.style(index));
+                }
+            }
+            to_fill_pattern_def(&part, tolerance_mm)
+        };
+        Self {
+            good: part(false),
+            broken: part(true),
+            tile: tile.clone(),
+            tolerance_mm,
+        }
+    }
+}
+
+/// Segments one family may add to the preview.
+const PREVIEW_SEGMENTS_PER_FAMILY: usize = 4000;
+/// Length of a dot in the preview, in points.
+const PREVIEW_DOT: f32 = 1.5;
 
 /// What the note beside a line says.
 #[derive(Clone, Debug, PartialEq)]
@@ -374,6 +412,52 @@ impl PatternEditorState {
             set_hatch_angles_mode(ui.ctx(), chosen);
             self.hatch_angles = Some(chosen);
             self.assists.angle_snap = chosen == HatchAngles::WhileDrawing;
+        }
+    }
+
+    /// The preview, drawn from the hatch's own lines and not from copies of the
+    /// tile. A line that cannot repeat then shows as a hatch would really draw
+    /// it, missing from most of its places, in the error color.
+    ///
+    /// `cell` is where the tile itself sits on screen.
+    pub(super) fn draw_true_preview(
+        &mut self,
+        painter: &egui::Painter,
+        rect: egui::Rect,
+        cell: egui::Rect,
+        inks: [egui::Color32; 2],
+    ) {
+        let tolerance = self.chord_tolerance_mm;
+        let fresh = self
+            .true_repeat
+            .as_ref()
+            .is_some_and(|r| r.tile == *self.preview_tile() && r.tolerance_mm == tolerance);
+        if !fresh {
+            self.true_repeat = Some(TrueRepeat::new(self.preview_tile(), tolerance));
+        }
+        let Some(repeat) = &self.true_repeat else {
+            return;
+        };
+        let points_per_mm = f64::from(cell.width()) / repeat.tile.width;
+        let to_screen = |p: Coordinate| {
+            egui::pos2(
+                cell.left() + (p.x() * points_per_mm) as f32,
+                cell.bottom() - (p.y() * points_per_mm) as f32,
+            )
+        };
+        let corner = Coordinate::new(
+            f64::from(rect.left() - cell.left()) / points_per_mm,
+            f64::from(cell.bottom() - rect.bottom()) / points_per_mm,
+        );
+        let size = f64::from(rect.width().max(rect.height())) / points_per_mm;
+        let dot = f64::from(PREVIEW_DOT) / points_per_mm;
+        for (def, ink) in [&repeat.good, &repeat.broken].into_iter().zip(inks) {
+            let stroke = egui::Stroke::new(LINE_WIDTH, ink);
+            for (a, b) in
+                segments_in_square(def, corner, size, dot, PREVIEW_SEGMENTS_PER_FAMILY)
+            {
+                painter.line_segment([to_screen(a), to_screen(b)], stroke);
+            }
         }
     }
 
@@ -934,7 +1018,11 @@ mod tests {
             out.textures_delta.clear();
             let mut seen = (0, 0);
             for shape in &out.shapes {
-                if let egui::Shape::LineSegment { stroke, .. } = &shape.shape {
+                if let egui::Shape::LineSegment { stroke, points } = &shape.shape {
+                    // The canvas only: the preview is in the left column.
+                    if points[0].x < PREVIEW_COLUMN_WIDTH + 14.0 {
+                        continue;
+                    }
                     seen.0 += usize::from(stroke.color == red);
                     seen.1 += usize::from(stroke.width == LINE_WIDTH + 3.0);
                 }
@@ -1036,6 +1124,72 @@ mod tests {
         assert_eq!(texts.len(), 2);
         assert!((texts[0].width() - texts[1].width()).abs() < 1.0, "{texts:?}");
         assert!(rect.contains_rect(texts[0]));
+    }
+
+    /// The preview's segments at each of `spots`, in tiles across and up from
+    /// the drawn one: whether the middle of the only line shows there.
+    fn shown_at(state: &mut PatternEditorState, spots: &[(f64, f64)]) -> Vec<bool> {
+        let ctx = egui::Context::default();
+        // 40 points to a 100 mm tile, with the drawn one in the middle.
+        let rect = egui::Rect::from_min_size(egui::pos2(50.0, 30.0), egui::vec2(200.0, 180.0));
+        let cell = egui::Rect::from_center_size(rect.center(), egui::vec2(40.0, 40.0));
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let inks = [egui::Color32::WHITE, egui::Color32::RED];
+            state.draw_true_preview(ui.painter(), rect, cell, inks);
+        });
+        out.textures_delta.clear();
+        let (a, b) = state.tile.elements()[0].endpoints().unwrap();
+        spots
+            .iter()
+            .map(|(across, up)| {
+                let at = egui::pos2(
+                    cell.left() + (((a.x() + b.x()) / 200.0 + across) * 40.0) as f32,
+                    cell.bottom() - (((a.y() + b.y()) / 200.0 + up) * 40.0) as f32,
+                );
+                out.shapes.iter().any(|s| match &s.shape {
+                    egui::Shape::LineSegment { points: [p, q], .. } => {
+                        let along = *q - *p;
+                        let t = ((at - *p).dot(along) / along.length_sq()).clamp(0.0, 1.0);
+                        (*p + along * t).distance(at) < 0.1
+                    }
+                    _ => false,
+                })
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_preview_repeats_a_line_only_where_a_hatch_would() {
+        let spots = [(0.0, 0.0), (1.0, 0.0), (-2.0, 0.0), (0.0, 1.0), (1.0, -1.0)];
+        let mut state = state(Some(HatchAngles::AfterDrawing));
+        draw(&mut state, THIRTY.0, THIRTY.1);
+        assert_eq!(shown_at(&mut state, &spots), [true; 5], "it was adjusted");
+        state.undo();
+        assert_eq!(
+            shown_at(&mut state, &spots),
+            [true, true, true, false, false],
+            "as drawn it cannot repeat: one row of it, and no more"
+        );
+        state.redo();
+        assert_eq!(shown_at(&mut state, &spots), [true; 5]);
+    }
+
+    #[test]
+    fn the_window_marks_a_line_that_cannot_repeat_in_the_preview_too() {
+        let ctx = egui::Context::default();
+        let mut state = state(Some(HatchAngles::AfterDrawing));
+        draw(&mut state, THIRTY.0, THIRTY.1);
+        frame(&ctx, &mut state, true, vec![]);
+        let repeat = state.true_repeat.clone().unwrap();
+        assert_eq!((repeat.good.lines.len(), repeat.broken.lines.len()), (1, 0));
+        state.undo();
+        frame(&ctx, &mut state, true, vec![]);
+        let repeat = state.true_repeat.clone().unwrap();
+        assert_eq!((repeat.good.lines.len(), repeat.broken.lines.len()), (0, 1));
+        // Not used, and so not worked out, with the switch off.
+        state.true_repeat = None;
+        frame(&ctx, &mut state, false, vec![]);
+        assert!(state.true_repeat.is_none());
     }
 
     #[test]

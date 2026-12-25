@@ -116,19 +116,40 @@ fn family_segments(
 ) -> Vec<(Coordinate, Coordinate)> {
     let mut out = Vec::new();
     for line in &def.lines {
-        if out.len() >= MAX_THUMBNAIL_SEGMENTS {
-            break;
-        }
-        push_family(line, window_mm, dot_mm, &mut out);
+        push_family(line, window_mm, dot_mm, MAX_THUMBNAIL_SEGMENTS, &mut out);
     }
     out
 }
 
-/// Appends the segments of one family, stopping at [`MAX_THUMBNAIL_SEGMENTS`].
+/// The segments of every family in `def` inside the square of side `size_mm`
+/// whose lower left corner is `corner`, in the pattern's own millimetres. The
+/// same lines and dashes a hatch fill draws there. Each family gives at most
+/// `per_family` segments, so a dense one cannot crowd out the others.
+pub(crate) fn segments_in_square(
+    def: &FillPatternDef,
+    corner: Coordinate,
+    size_mm: f64,
+    dot_mm: f64,
+    per_family: usize,
+) -> Vec<(Coordinate, Coordinate)> {
+    let mut out = Vec::new();
+    for line in &def.lines {
+        // The window code works from a corner at zero.
+        let mut line = line.clone();
+        line.origin = Coordinate::new(line.origin.x() - corner.x(), line.origin.y() - corner.y());
+        let most = out.len() + per_family;
+        push_family(&line, size_mm, dot_mm, most, &mut out);
+    }
+    let back = |p: Coordinate| Coordinate::new(p.x() + corner.x(), p.y() + corner.y());
+    out.into_iter().map(|(a, b)| (back(a), back(b))).collect()
+}
+
+/// Appends the segments of one family, stopping when `out` holds `most`.
 fn push_family(
     line: &FillPatternLine,
     window: f64,
     dot_mm: f64,
+    most: usize,
     out: &mut Vec<(Coordinate, Coordinate)>,
 ) {
     let (sin, cos) = line.angle.sin_cos();
@@ -176,7 +197,7 @@ fn push_family(
     }
 
     for k in (lo_f as i64)..=(hi_f as i64) {
-        if out.len() >= MAX_THUMBNAIL_SEGMENTS {
+        if out.len() >= most {
             return;
         }
         let c = base + k as f64 * step;
@@ -193,7 +214,7 @@ fn push_family(
         if dashes.is_empty() {
             out.push((along(anchor, dir, t0), along(anchor, dir, t1)));
         } else {
-            push_dashes(anchor, dir, (t0, t1), dashes, dot_mm, out);
+            push_dashes(anchor, dir, (t0, t1), dashes, dot_mm, most, out);
         }
     }
 }
@@ -228,6 +249,7 @@ fn push_dashes(
     range: (f64, f64),
     dashes: &[f64],
     dot_mm: f64,
+    most: usize,
     out: &mut Vec<(Coordinate, Coordinate)>,
 ) {
     let (t0, t1) = range;
@@ -246,7 +268,7 @@ fn push_dashes(
                 if pos >= t0 && pos <= t1 {
                     let stop = (pos + dot_mm).min(t1);
                     if stop - pos > EPS_MM {
-                        if out.len() >= MAX_THUMBNAIL_SEGMENTS {
+                        if out.len() >= most {
                             return;
                         }
                         out.push((along(from, dir, pos), along(from, dir, stop)));
@@ -256,7 +278,7 @@ fn push_dashes(
                 let a = pos.max(t0);
                 let b = end.min(t1);
                 if b - a > EPS_MM {
-                    if out.len() >= MAX_THUMBNAIL_SEGMENTS {
+                    if out.len() >= most {
                         return;
                     }
                     out.push((along(from, dir, a), along(from, dir, b)));

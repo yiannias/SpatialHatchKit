@@ -471,6 +471,8 @@ pub struct PatternEditorState {
     held_lines: Vec<usize>,
     /// The tile the status line last worked out a turn for, and that turn.
     red_line_turn: Option<(PatternTile, Option<(f64, f64)>)>,
+    /// What the preview draws with Hatch Angles on, kept until the tile changes.
+    true_repeat: Option<hatch_angles::TrueRepeat>,
     gesture: PointerGesture,
     resize_origin: Option<PatternTile>,
     preview_snapshot: Option<PatternTile>,
@@ -596,6 +598,7 @@ impl PatternEditorState {
             angle_note: None,
             held_lines: Vec::new(),
             red_line_turn: None,
+            true_repeat: None,
             gesture: PointerGesture::None,
             resize_origin: None,
             preview_snapshot: None,
@@ -2522,14 +2525,19 @@ impl PatternEditorState {
             )
         };
         let color = geometry_tone(ui, surface, 0.6);
-        for row in -rows..=rows {
-            for col in -columns..=columns {
-                let cell = cell_at(col, row);
-                if !cell.intersects(rect) {
-                    continue;
-                }
-                for index in 0..tile.elements().len() {
-                    draw_styled_element(host, &painter, cell, tile, index, color);
+        if self.hatch_angles.is_some() {
+            let inks = [color, hatch_angles::error_ink(ui)];
+            self.draw_true_preview(&painter, rect, cell_at(0, 0), inks);
+        } else {
+            for row in -rows..=rows {
+                for col in -columns..=columns {
+                    let cell = cell_at(col, row);
+                    if !cell.intersects(rect) {
+                        continue;
+                    }
+                    for index in 0..tile.elements().len() {
+                        draw_styled_element(host, &painter, cell, tile, index, color);
+                    }
                 }
             }
         }
