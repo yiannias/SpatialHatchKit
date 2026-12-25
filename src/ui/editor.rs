@@ -9,7 +9,9 @@ use crate::model::editor::{
 };
 use crate::model::line_pattern::LinePattern;
 use crate::ui::drawing_patterns;
-use crate::ui::{ARC_MODE_ITEMS, HatchEditorRequest, HatchEvent, HatchHost, SelectionStyle};
+use crate::ui::{
+    ARC_MODE_ITEMS, CursorLook, HatchEditorRequest, HatchEvent, HatchHost, SelectionStyle,
+};
 use spatial_ui_kit::dropdown::{Dropdown, DropdownOption};
 use spatial_ui_kit::mini_ribbon::{
     MiniFlyoutItem, MiniRibbonGroup, MiniRibbonItem, MiniRibbonStyle,
@@ -80,6 +82,17 @@ pub enum PatternEditorTool {
 enum PointerGesture {
     None,
     Resize(ResizeEdge),
+}
+
+/// Which shapes the host's cursor look draws in the current tool state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CursorLookMode {
+    /// Crosshair lines with a box at the middle, the lines stopping at it.
+    CrosshairWithBox,
+    /// Crosshair lines that meet.
+    Crosshair,
+    /// The pick box alone.
+    PickBox,
 }
 
 /// The drawing assists the editor canvas offers, the same four the main
@@ -515,6 +528,12 @@ pub struct PatternEditorState {
     pending_crossing_since: Option<Instant>,
     resize_invalid_lines: Vec<usize>,
     hover_point: Option<Coordinate>,
+    /// Pick reach in tile millimetres from the host's cursor look, or `None`
+    /// for the three percent default.
+    cursor_pick_reach_mm: Option<f64>,
+    /// The floating mini-ribbon's covered area from the last frame, so the
+    /// custom cursor stays a normal arrow over it.
+    ribbon_rect: Option<egui::Rect>,
     error: Option<String>,
     /// An informational note about something that succeeded but did not do
     /// everything -- currently: the copy was saved but its layer could not be
@@ -768,6 +787,8 @@ impl PatternEditorState {
             pending_crossing_since: None,
             resize_invalid_lines: Vec::new(),
             hover_point: None,
+            cursor_pick_reach_mm: None,
+            ribbon_rect: None,
             error: None,
             note: None,
             copy_notice: None,
@@ -1178,7 +1199,12 @@ impl PatternEditorState {
 
     /// The four assist toggles, bottom-right of the canvas, laid out like the
     /// main drawing's status buttons.
-    fn assist_toolbar(&mut self, ctx: &egui::Context, host: &dyn HatchHost, canvas: egui::Rect) {
+    fn assist_toolbar(
+        &mut self,
+        ctx: &egui::Context,
+        host: &dyn HatchHost,
+        canvas: egui::Rect,
+    ) -> egui::Rect {
         // Three buttons where Hatch Angles has taken the fourth one's place.
         let width = if self.hatch_angles.is_some() {
             168.0
@@ -1207,7 +1233,9 @@ impl PatternEditorState {
                 a.object_snap ^= clicked[1];
                 a.ortho ^= clicked[2];
                 a.angle_snap ^= clicked[3];
-            });
+            })
+            .response
+            .rect
     }
 
     /// How far object snap reaches, in tile millimetres: a fixed few pixels,
@@ -1270,6 +1298,29 @@ impl PatternEditorState {
                 PatternEditorTool::Trim | PatternEditorTool::Extend
             )
             || (self.is_modify_tool() && self.selected.is_none())
+    }
+
+    /// Which shapes the host's cursor look draws in the current tool state.
+    fn cursor_look_mode(&self) -> Option<CursorLookMode> {
+        if self.wants_pickbox() {
+            Some(if self.tool == PatternEditorTool::Select {
+                CursorLookMode::CrosshairWithBox
+            } else {
+                CursorLookMode::PickBox
+            })
+        } else if self.is_drawing_tool()
+            || (matches!(
+                self.tool,
+                PatternEditorTool::Move
+                    | PatternEditorTool::Copy
+                    | PatternEditorTool::Rotate
+                    | PatternEditorTool::Mirror
+            ) && self.selected.is_some())
+        {
+            Some(CursorLookMode::Crosshair)
+        } else {
+            None
+        }
     }
 
     fn assist_point(&self, point: Coordinate) -> Coordinate {
@@ -1486,8 +1537,13 @@ impl PatternEditorState {
         }
     }
 
-    /// The element nearest `point` within the pick reach, if any.
+    /// The element nearest `point` within the pick reach, if any. The reach is
+    /// what the host's pick box touches when a cursor look is active, else
+    /// three percent of the tile.
     fn pick_element_at(&self, point: Coordinate) -> Option<usize> {
+        let reach = self
+            .cursor_pick_reach_mm
+            .unwrap_or_else(|| self.tile.width.max(self.tile.height) * 0.03);
         self.tile
             .elements()
             .iter()
@@ -1510,8 +1566,7 @@ impl PatternEditorState {
                         (point.x() - pair[0].x() - t * dx).hypot(point.y() - pair[0].y() - t * dy)
                     })
                     .fold(lone, f64::min);
-                (distance <= self.tile.width.max(self.tile.height) * 0.03)
-                    .then_some((index, distance))
+                (distance <= reach).then_some((index, distance))
             })
             .min_by(|a, b| a.1.total_cmp(&b.1))
             .map(|(index, _)| index)
@@ -2292,6 +2347,7 @@ impl PatternEditorState {
                             host.glyph(painter, ctx, rect, key, color)
                         },
                     );
+                    let ribbon_rect = ribbon.rect;
                     for action in ribbon.actions {
                         match action {
                             RibbonAction::Tool(tool) => self.set_tool(tool),
@@ -2301,6 +2357,7 @@ impl PatternEditorState {
                             }
                         }
                     }
+                    self.ribbon_rect = Some(ribbon_rect);
                 },
             );
         });
@@ -2391,6 +2448,9 @@ impl PatternEditorState {
             self.tile_pan,
         );
         self.mm_per_px = fit_base.width / (fit_rect.width() as f64).max(1.0);
+        let cursor_look = host.cursor_look();
+        self.cursor_pick_reach_mm =
+            cursor_look.map(|look| (look.pick_box.max(0.0) as f64 + 0.5) * self.mm_per_px);
         let tile_rect = self
             .resize_origin
             .as_ref()
@@ -2558,7 +2618,9 @@ impl PatternEditorState {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
             }
         }
-        if let Some(pos) = response.hover_pos().filter(|_| response.hovered()) {
+        if cursor_look.is_none()
+            && let Some(pos) = response.hover_pos().filter(|_| response.hovered())
+        {
             let over_edge = hit_resize_edge(fit_rect, pos).is_some();
             let over_grip = self.grip_at(tile_rect, pos).is_some() || self.grip_drag.is_some();
             if !over_edge && !over_grip && !self.is_resizing() {
@@ -2709,7 +2771,7 @@ impl PatternEditorState {
                 ix += 1;
             }
         }
-        self.assist_toolbar(ui.ctx(), host, rect);
+        let assist_rect = self.assist_toolbar(ui.ctx(), host, rect);
         self.show_angle_note(ui.ctx(), &painter, rect, tile_rect);
         for &placed in &self.pending_points {
             let at = model_to_screen(tile_rect, self.tile.width, self.tile.height, placed);
@@ -2738,6 +2800,19 @@ impl PatternEditorState {
                     egui::StrokeKind::Middle,
                 );
             }
+        }
+        if let Some(look) = cursor_look {
+            self.draw_cursor_look(
+                ui,
+                &painter,
+                rect,
+                response,
+                fit_rect,
+                tile_rect,
+                surface,
+                look,
+                assist_rect,
+            );
         }
         if response.hovered() {
             let scroll = ui.input(|input| input.smooth_scroll_delta.y);
@@ -2852,6 +2927,124 @@ impl PatternEditorState {
             if response.drag_stopped() {
                 self.finish_resize();
             }
+        }
+    }
+
+    /// Draws the host's AutoCAD-style cursor in the drawing area. Leaves the
+    /// normal arrow over floating bars and today's icons over grips and edges.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_cursor_look(
+        &self,
+        ui: &egui::Ui,
+        painter: &egui::Painter,
+        rect: egui::Rect,
+        response: &egui::Response,
+        fit_rect: egui::Rect,
+        tile_rect: egui::Rect,
+        surface: egui::Color32,
+        look: CursorLook,
+        assist_rect: egui::Rect,
+    ) {
+        let Some(pos) = response.hover_pos().filter(|_| response.hovered()) else {
+            return;
+        };
+        if !rect.contains(pos) {
+            return;
+        }
+        if self.grip_drag.is_some() || self.is_resizing() {
+            return;
+        }
+        let over_floating = assist_rect.contains(pos)
+            || self.ribbon_rect.is_some_and(|ribbon| ribbon.contains(pos))
+            || ui
+                .ctx()
+                .layer_id_at(pos)
+                .is_some_and(|layer| layer != ui.layer_id());
+        if over_floating {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Default);
+            return;
+        }
+        let over_edge = hit_resize_edge(fit_rect, pos).is_some();
+        let over_grip = self.grip_at(tile_rect, pos).is_some();
+        if over_edge || over_grip {
+            return;
+        }
+        let Some(mode) = self.cursor_look_mode() else {
+            return;
+        };
+        let x_color = cursor_look_color(ui, surface, look.x);
+        let y_color = cursor_look_color(ui, surface, look.y);
+        // On the snapped point when a snap holds the cursor, as the drawn
+        // line is.
+        let pos = match self.hover_point {
+            Some(hover) => {
+                let snapped = if self.tool == PatternEditorTool::Line
+                    && let Some(start) = self.pending_points.first().copied()
+                {
+                    self.line_start_and_end(start, hover, self.pending_start_free)
+                        .1
+                } else {
+                    self.assist_point(hover)
+                };
+                if (snapped.x() - hover.x()).abs() > 1e-9 || (snapped.y() - hover.y()).abs() > 1e-9
+                {
+                    model_to_screen(tile_rect, self.tile.width, self.tile.height, snapped)
+                } else {
+                    pos
+                }
+            }
+            None => pos,
+        };
+        let ppp = ui.ctx().pixels_per_point();
+        let snap_px = |value: f32| (value * ppp).round() / ppp;
+        let floor_px = |value: f32| (value * ppp).floor() / ppp;
+        let ceil_px = |value: f32| (value * ppp).ceil() / ppp;
+        let center = egui::pos2(snap_px(pos.x), snap_px(pos.y));
+        let size = (look.size_percent / 100.0).clamp(0.0, 1.0);
+        let half_w = rect.width() * size * 0.5;
+        let half_h = rect.height() * size * 0.5;
+        let box_side = (2.0 * look.pick_box.max(0.0) + 1.0).max(1.0);
+        let box_half = box_side * 0.5;
+        let stroke_x = egui::Stroke::new(1.0, x_color);
+        let stroke_y = egui::Stroke::new(1.0, y_color);
+        let cursor_painter = painter.with_clip_rect(rect);
+        let horizontal = |left: f32, right: f32, y: f32| {
+            let left = snap_px(left);
+            let right = snap_px(right);
+            if right > left {
+                cursor_painter.hline(left..=right, y, stroke_x);
+            }
+        };
+        let vertical = |x: f32, top: f32, bottom: f32| {
+            let top = snap_px(top);
+            let bottom = snap_px(bottom);
+            if bottom > top {
+                cursor_painter.vline(x, top..=bottom, stroke_y);
+            }
+        };
+        let box_rect = egui::Rect::from_center_size(center, egui::vec2(box_side, box_side));
+        let draw_box = || {
+            cursor_painter.rect_stroke(
+                box_rect,
+                0.0,
+                egui::Stroke::new(1.0, x_color),
+                egui::StrokeKind::Middle,
+            );
+        };
+        ui.ctx().set_cursor_icon(egui::CursorIcon::None);
+        match mode {
+            CursorLookMode::CrosshairWithBox => {
+                horizontal(center.x - half_w, floor_px(center.x - box_half), center.y);
+                horizontal(ceil_px(center.x + box_half), center.x + half_w, center.y);
+                vertical(center.x, center.y - half_h, floor_px(center.y - box_half));
+                vertical(center.x, ceil_px(center.y + box_half), center.y + half_h);
+                draw_box();
+            }
+            CursorLookMode::Crosshair => {
+                horizontal(center.x - half_w, center.x + half_w, center.y);
+                vertical(center.x, center.y - half_h, center.y + half_h);
+            }
+            CursorLookMode::PickBox => draw_box(),
         }
     }
 
@@ -3304,8 +3497,7 @@ impl PatternEditorState {
             } else {
                 0.0
             };
-            let max_message =
-                (max_group - status_draw_width - gap - controls).max(0.0);
+            let max_message = (max_group - status_draw_width - gap - controls).max(0.0);
             let message_draw_width = message_width.min(max_message);
             let total = status_draw_width + gap + message_draw_width + controls;
             (message_draw_width, dismiss_width, total)
@@ -4345,6 +4537,19 @@ fn geometry_tone(ui: &egui::Ui, surface: egui::Color32, strength: f32) -> egui::
     )
 }
 
+/// A cursor line color that can be seen on `surface`: when its brightness is
+/// within 48 of the surface's, use the drawing's full-strength geometry tone.
+fn cursor_look_color(ui: &egui::Ui, surface: egui::Color32, color: egui::Color32) -> egui::Color32 {
+    let brightness = |c: egui::Color32| -> i32 {
+        (i32::from(c.r()) * 299 + i32::from(c.g()) * 587 + i32::from(c.b()) * 114) / 1000
+    };
+    if (brightness(color) - brightness(surface)).abs() < 48 {
+        geometry_tone(ui, surface, 1.0)
+    } else {
+        color
+    }
+}
+
 /// The pane border when the host asks for one: the color behind the pane for
 /// its rounded corners, and the list frame's own stroke at one point.
 fn pane_border_for(ui: &egui::Ui, host: &dyn HatchHost) -> Option<(egui::Color32, egui::Stroke)> {
@@ -4926,6 +5131,42 @@ mod existing_pattern_tests {
         TestHost {
             lines: test_lines(),
             dwg,
+        }
+    }
+
+    /// A host that asks for the AutoCAD-style cursor look, with the chosen
+    /// look and canvas surface.
+    struct LookHost {
+        lines: Vec<LinePattern>,
+        look: Option<CursorLook>,
+        surface: egui::Color32,
+    }
+
+    impl HatchHost for LookHost {
+        fn theme(&self) -> HatchTheme {
+            let mut theme = test_host(false).theme();
+            theme.surface = self.surface;
+            theme
+        }
+        fn line_patterns(&self) -> &[LinePattern] {
+            &self.lines
+        }
+        fn pattern_unit(&self) -> PatternUnit {
+            PatternUnit::Millimeters
+        }
+        fn pat_description(&self) -> &str {
+            "test host"
+        }
+        fn cursor_look(&self) -> Option<CursorLook> {
+            self.look
+        }
+    }
+
+    fn look_host(look: Option<CursorLook>) -> LookHost {
+        LookHost {
+            lines: test_lines(),
+            look,
+            surface: test_host(false).theme().surface,
         }
     }
 
@@ -5549,7 +5790,10 @@ mod existing_pattern_tests {
                 layout.parts.side.contains_rect(rect),
                 "{label} in the side: {rect:?}"
             );
-            assert!(!layout.parts.footer.contains_rect(rect), "{label} not in footer");
+            assert!(
+                !layout.parts.footer.contains_rect(rect),
+                "{label} not in footer"
+            );
             assert!(rect.top() >= found[0].1.bottom(), "{label} under the note");
         }
         edit_open_state(&ctx, |state| {
@@ -5683,15 +5927,15 @@ mod existing_pattern_tests {
                         .iter()
                         .all(|corner| mesh.vertices.iter().any(|v| v.pos == *corner))
                     };
-                    let corner_mesh = mesh.vertices.len() == 40
-                        && (corners(preview) || corners(canvas));
+                    let corner_mesh =
+                        mesh.vertices.len() == 40 && (corners(preview) || corners(canvas));
                     if corner_mesh {
                         mesh_colors.extend(mesh.vertices.iter().map(|v| v.color));
                     }
                 }
-                egui::Shape::Vec(v) => v.iter().for_each(|s| {
-                    walk(s, preview, canvas, border_rects, mesh_colors)
-                }),
+                egui::Shape::Vec(v) => v
+                    .iter()
+                    .for_each(|s| walk(s, preview, canvas, border_rects, mesh_colors)),
                 _ => {}
             }
         }
@@ -5768,8 +6012,8 @@ mod existing_pattern_tests {
                         .iter()
                         .all(|corner| mesh.vertices.iter().any(|v| v.pos == *corner))
                     };
-                    let corner_mesh = mesh.vertices.len() == 40
-                        && (corners(preview) || corners(canvas));
+                    let corner_mesh =
+                        mesh.vertices.len() == 40 && (corners(preview) || corners(canvas));
                     if corner_mesh {
                         mesh_colors.extend(mesh.vertices.iter().map(|v| v.color));
                     }
@@ -7750,15 +7994,16 @@ mod existing_pattern_tests {
         }
     }
 
-    /// One tile-canvas frame on `canvas` with `events` and input `time`.
-    fn canvas_frame(
+    /// One tile-canvas frame on `canvas` with `events` and input `time`, for
+    /// the chosen host.
+    fn canvas_frame_with_host(
         ctx: &egui::Context,
         state: &mut PatternEditorState,
+        host: &dyn HatchHost,
         canvas: egui::Rect,
         time: f64,
         events: Vec<egui::Event>,
     ) -> egui::FullOutput {
-        let host = test_host(false);
         ctx.run_ui(
             egui::RawInput {
                 time: Some(time),
@@ -7771,30 +8016,38 @@ mod existing_pattern_tests {
             },
             |ui| {
                 let response = ui.allocate_rect(canvas, egui::Sense::click_and_drag());
-                state.tile_canvas(
-                    ui,
-                    &host,
-                    canvas,
-                    &response,
-                    TileUnitPreference::Centimeters,
-                );
+                state.tile_canvas(ui, host, canvas, &response, TileUnitPreference::Centimeters);
             },
         )
     }
 
-    /// Moves the pointer to `at` and clicks the primary button there, through
-    /// the tile canvas.
-    fn canvas_click(
+    /// One tile-canvas frame on `canvas` with `events` and input `time`.
+    fn canvas_frame(
         ctx: &egui::Context,
         state: &mut PatternEditorState,
+        canvas: egui::Rect,
+        time: f64,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        let host = test_host(false);
+        canvas_frame_with_host(ctx, state, &host, canvas, time, events)
+    }
+
+    /// Moves the pointer to `at` and clicks the primary button there, through
+    /// the tile canvas, for the chosen host.
+    fn canvas_click_with_host(
+        ctx: &egui::Context,
+        state: &mut PatternEditorState,
+        host: &dyn HatchHost,
         canvas: egui::Rect,
         at: egui::Pos2,
         time: &mut f64,
     ) {
         *time += 1.0 / 60.0;
-        canvas_frame(
+        canvas_frame_with_host(
             ctx,
             state,
+            host,
             canvas,
             *time,
             vec![egui::Event::PointerMoved(at)],
@@ -7802,9 +8055,10 @@ mod existing_pattern_tests {
         .drop_without_applying_deltas();
         for pressed in [true, false] {
             *time += 1.0 / 60.0;
-            canvas_frame(
+            canvas_frame_with_host(
                 ctx,
                 state,
+                host,
                 canvas,
                 *time,
                 vec![egui::Event::PointerButton {
@@ -7816,6 +8070,19 @@ mod existing_pattern_tests {
             )
             .drop_without_applying_deltas();
         }
+    }
+
+    /// Moves the pointer to `at` and clicks the primary button there, through
+    /// the tile canvas.
+    fn canvas_click(
+        ctx: &egui::Context,
+        state: &mut PatternEditorState,
+        canvas: egui::Rect,
+        at: egui::Pos2,
+        time: &mut f64,
+    ) {
+        let host = test_host(false);
+        canvas_click_with_host(ctx, state, &host, canvas, at, time);
     }
 
     /// The cursor the tile canvas asks for while the pointer is at `at`.
@@ -7840,6 +8107,84 @@ mod existing_pattern_tests {
             out.drop_without_applying_deltas();
         }
         icon
+    }
+
+    /// Runs two tile-canvas frames with the pointer at `at` for `host`, drops
+    /// the first output, and returns the second for shape checks. Input time
+    /// never goes back.
+    fn look_canvas_output(
+        ctx: &egui::Context,
+        state: &mut PatternEditorState,
+        host: &dyn HatchHost,
+        canvas: egui::Rect,
+        at: egui::Pos2,
+    ) -> egui::FullOutput {
+        let start = ctx.input(|input| input.time) + 1.0;
+        let mut last = None;
+        for frame in 0..2 {
+            let out = canvas_frame_with_host(
+                ctx,
+                state,
+                host,
+                canvas,
+                start + frame as f64 / 60.0,
+                vec![egui::Event::PointerMoved(at)],
+            );
+            if frame == 0 {
+                out.drop_without_applying_deltas();
+            } else {
+                last = Some(out);
+            }
+        }
+        last.expect("the second frame runs")
+    }
+
+    fn collect_shapes(shape: &egui::Shape, out: &mut Vec<egui::Shape>) {
+        match shape {
+            egui::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    collect_shapes(shape, out);
+                }
+            }
+            other => out.push(other.clone()),
+        }
+    }
+
+    /// The flat shapes of a frame output, with nested shape groups unpacked.
+    fn flat_shapes(out: &egui::FullOutput) -> Vec<egui::Shape> {
+        let mut shapes = Vec::new();
+        for clipped in &out.shapes {
+            collect_shapes(&clipped.shape, &mut shapes);
+        }
+        shapes
+    }
+
+    /// The custom cursor lines and boxes in a frame output, split by the
+    /// horizontal and vertical colors.
+    fn cursor_parts(
+        out: &egui::FullOutput,
+        x: egui::Color32,
+        y: egui::Color32,
+    ) -> (Vec<[egui::Pos2; 2]>, Vec<[egui::Pos2; 2]>, Vec<egui::Rect>) {
+        let mut x_lines = Vec::new();
+        let mut y_lines = Vec::new();
+        let mut boxes = Vec::new();
+        for shape in flat_shapes(out) {
+            match shape {
+                egui::Shape::LineSegment { points, stroke } if stroke.width == 1.0 => {
+                    if stroke.color == x && (points[0].y - points[1].y).abs() < 1e-4 {
+                        x_lines.push(points);
+                    } else if stroke.color == y && (points[0].x - points[1].x).abs() < 1e-4 {
+                        y_lines.push(points);
+                    }
+                }
+                egui::Shape::Rect(rect) if rect.stroke.width == 1.0 && rect.stroke.color == x => {
+                    boxes.push(rect.rect);
+                }
+                _ => {}
+            }
+        }
+        (x_lines, y_lines, boxes)
     }
 
     /// Undoes each recorded action in turn, checking the tile after each one
@@ -8615,6 +8960,457 @@ mod existing_pattern_tests {
             canvas_cursor(&ctx, &mut state, canvas, at),
             egui::CursorIcon::Crosshair
         );
+    }
+
+    #[test]
+    fn cursor_look_draws_each_table_state() {
+        let canvas = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 500.0));
+        let at = canvas.center();
+        let x = egui::Color32::from_rgb(0xE1, 0x22, 0x33);
+        let y = egui::Color32::from_rgb(0x22, 0xCC, 0x44);
+        let look = CursorLook {
+            size_percent: 50.0,
+            pick_box: 4.0,
+            x,
+            y,
+        };
+        let host = look_host(Some(look));
+
+        // Select, nothing going on: crosshair with a box at its middle, the
+        // lines stopping at the box.
+        let ctx = egui::Context::default();
+        ctx.set_pixels_per_point(1.0);
+        let mut state = plain_state();
+        state.set_tool(PatternEditorTool::Select);
+        let out = look_canvas_output(&ctx, &mut state, &host, canvas, at);
+        let icon = out.platform_output.cursor_icon;
+        let (x_lines, y_lines, boxes) = cursor_parts(&out, x, y);
+        out.drop_without_applying_deltas();
+        assert_eq!(icon, egui::CursorIcon::None);
+        assert_eq!(boxes.len(), 1);
+        assert_eq!(x_lines.len(), 2);
+        assert_eq!(y_lines.len(), 2);
+        let box_rect = boxes[0];
+        assert!((box_rect.center().x - at.x).abs() < 1.0);
+        assert!((box_rect.center().y - at.y).abs() < 1.0);
+        assert!((box_rect.width() - 9.0).abs() < 1e-4);
+        assert!((box_rect.height() - 9.0).abs() < 1e-4);
+        for line in &x_lines {
+            let left_of_box = line[0].x <= box_rect.left() && line[1].x <= box_rect.left();
+            let right_of_box = line[0].x >= box_rect.right() && line[1].x >= box_rect.right();
+            assert!(
+                left_of_box || right_of_box,
+                "horizontal line enters the box: {line:?}"
+            );
+            assert!((line[0].y - line[1].y).abs() < 1e-4);
+        }
+        for line in &y_lines {
+            let above_box = line[0].y <= box_rect.top() && line[1].y <= box_rect.top();
+            let below_box = line[0].y >= box_rect.bottom() && line[1].y >= box_rect.bottom();
+            assert!(
+                above_box || below_box,
+                "vertical line enters the box: {line:?}"
+            );
+            assert!((line[0].x - line[1].x).abs() < 1e-4);
+        }
+        let min_x = x_lines
+            .iter()
+            .flatten()
+            .map(|p| p.x)
+            .fold(f32::INFINITY, f32::min);
+        let max_x = x_lines
+            .iter()
+            .flatten()
+            .map(|p| p.x)
+            .fold(f32::NEG_INFINITY, f32::max);
+        let min_y = y_lines
+            .iter()
+            .flatten()
+            .map(|p| p.y)
+            .fold(f32::INFINITY, f32::min);
+        let max_y = y_lines
+            .iter()
+            .flatten()
+            .map(|p| p.y)
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!((max_x - min_x - canvas.width() * 0.5).abs() <= 1.0);
+        assert!((max_y - min_y - canvas.height() * 0.5).abs() <= 1.0);
+
+        // A tool asking for a point: crosshair only, the lines meeting.
+        for (tool, selected) in [
+            (PatternEditorTool::Line, None),
+            (PatternEditorTool::Arc, None),
+            (PatternEditorTool::Circle, None),
+            (PatternEditorTool::Spline, None),
+            (PatternEditorTool::Sketch, None),
+            (PatternEditorTool::Point, None),
+            (PatternEditorTool::Move, Some(0)),
+            (PatternEditorTool::Copy, Some(0)),
+            (PatternEditorTool::Rotate, Some(0)),
+            (PatternEditorTool::Mirror, Some(0)),
+        ] {
+            let ctx = egui::Context::default();
+            ctx.set_pixels_per_point(1.0);
+            let mut state = plain_state();
+            state.set_tool(tool);
+            state.selected = selected;
+            let out = look_canvas_output(&ctx, &mut state, &host, canvas, at);
+            let icon = out.platform_output.cursor_icon;
+            let (x_lines, y_lines, boxes) = cursor_parts(&out, x, y);
+            out.drop_without_applying_deltas();
+            assert_eq!(icon, egui::CursorIcon::None, "{tool:?} {selected:?}");
+            assert!(boxes.is_empty(), "{tool:?} {selected:?}");
+            assert_eq!(x_lines.len(), 1, "{tool:?} {selected:?}");
+            assert_eq!(y_lines.len(), 1, "{tool:?} {selected:?}");
+            let horizontal = x_lines[0];
+            let vertical = y_lines[0];
+            assert!((horizontal[0].y - horizontal[1].y).abs() < 1e-4);
+            assert!((vertical[0].x - vertical[1].x).abs() < 1e-4);
+            let h_min = horizontal[0].x.min(horizontal[1].x);
+            let h_max = horizontal[0].x.max(horizontal[1].x);
+            let v_min = vertical[0].y.min(vertical[1].y);
+            let v_max = vertical[0].y.max(vertical[1].y);
+            assert!(h_min <= at.x + 1.0 && h_max >= at.x - 1.0);
+            assert!(v_min <= at.y + 1.0 && v_max >= at.y - 1.0);
+            let h_length = (horizontal[0].x - horizontal[1].x).abs();
+            let v_length = (vertical[0].y - vertical[1].y).abs();
+            assert!((h_length - canvas.width() * 0.5).abs() <= 1.0);
+            assert!((v_length - canvas.height() * 0.5).abs() <= 1.0);
+        }
+
+        // A tool asking for an object: the box only.
+        for (tool, selected) in [
+            (PatternEditorTool::Trim, None),
+            (PatternEditorTool::Extend, None),
+            (PatternEditorTool::Trim, Some(0)),
+            (PatternEditorTool::Move, None),
+            (PatternEditorTool::Copy, None),
+            (PatternEditorTool::Rotate, None),
+            (PatternEditorTool::Mirror, None),
+        ] {
+            let ctx = egui::Context::default();
+            ctx.set_pixels_per_point(1.0);
+            let mut state = plain_state();
+            state.set_tool(tool);
+            state.selected = selected;
+            let out = look_canvas_output(&ctx, &mut state, &host, canvas, at);
+            let icon = out.platform_output.cursor_icon;
+            let (x_lines, y_lines, boxes) = cursor_parts(&out, x, y);
+            out.drop_without_applying_deltas();
+            assert_eq!(icon, egui::CursorIcon::None, "{tool:?} {selected:?}");
+            assert!(x_lines.is_empty(), "{tool:?} {selected:?}");
+            assert!(y_lines.is_empty(), "{tool:?} {selected:?}");
+            assert_eq!(boxes.len(), 1, "{tool:?} {selected:?}");
+            assert!((boxes[0].width() - 9.0).abs() < 1e-4);
+            assert!((boxes[0].height() - 9.0).abs() < 1e-4);
+        }
+
+        // Over a grip or a tile edge: today's icons and no custom shapes.
+        let ctx = egui::Context::default();
+        ctx.set_pixels_per_point(1.0);
+        let mut state = plain_state();
+        draw_line(&mut state, (20.0, 20.0), (40.0, 20.0));
+        state.set_tool(PatternEditorTool::Select);
+        let tile_rect = fitted_tile_rect(
+            canvas,
+            state.tile.width,
+            state.tile.height,
+            state.tile_zoom,
+            state.tile_pan,
+        );
+        let grip = model_to_screen(
+            tile_rect,
+            state.tile.width,
+            state.tile.height,
+            Coordinate::new(20.0, 20.0),
+        );
+        let out = look_canvas_output(&ctx, &mut state, &host, canvas, grip);
+        let icon = out.platform_output.cursor_icon;
+        let (x_lines, y_lines, boxes) = cursor_parts(&out, x, y);
+        out.drop_without_applying_deltas();
+        assert_eq!(icon, egui::CursorIcon::Grab);
+        assert!(x_lines.is_empty() && y_lines.is_empty() && boxes.is_empty());
+        let edge = egui::pos2(tile_rect.left(), tile_rect.center().y);
+        let out = look_canvas_output(&ctx, &mut state, &host, canvas, edge);
+        let icon = out.platform_output.cursor_icon;
+        let (x_lines, y_lines, boxes) = cursor_parts(&out, x, y);
+        out.drop_without_applying_deltas();
+        assert_eq!(icon, egui::CursorIcon::ResizeHorizontal);
+        assert!(x_lines.is_empty() && y_lines.is_empty() && boxes.is_empty());
+
+        // Over the snap buttons: the normal arrow and no custom shapes.
+        let ctx = egui::Context::default();
+        ctx.set_pixels_per_point(1.0);
+        let host = look_host(Some(look));
+        let mut state = plain_state();
+        state.set_tool(PatternEditorTool::Line);
+        let mut toolbar = egui::Rect::ZERO;
+        let start = ctx.input(|input| input.time) + 1.0;
+        for frame in 0..2 {
+            ctx.run_ui(
+                egui::RawInput {
+                    time: Some(start + frame as f64 / 60.0),
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1200.0, 800.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    toolbar = state.assist_toolbar(ui.ctx(), &host, canvas);
+                },
+            )
+            .drop_without_applying_deltas();
+        }
+        let out = look_canvas_output(&ctx, &mut state, &host, canvas, toolbar.center());
+        let icon = out.platform_output.cursor_icon;
+        let (x_lines, y_lines, boxes) = cursor_parts(&out, x, y);
+        out.drop_without_applying_deltas();
+        assert_eq!(icon, egui::CursorIcon::Default);
+        assert!(x_lines.is_empty() && y_lines.is_empty() && boxes.is_empty());
+
+        // Over the floating tool ribbon: the normal arrow too.
+        let ctx = egui::Context::default();
+        ctx.set_pixels_per_point(1.0);
+        let host = look_host(Some(look));
+        let mut state = plain_state();
+        state.set_tool(PatternEditorTool::Line);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0));
+        let start = ctx.input(|input| input.time) + 1.0;
+        for frame in 0..2 {
+            ctx.run_ui(
+                egui::RawInput {
+                    time: Some(start + frame as f64 / 60.0),
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| {
+                    state.show(ui, &host, TileUnitPreference::Centimeters);
+                },
+            )
+            .drop_without_applying_deltas();
+        }
+        let ribbon_center = state
+            .ribbon_rect
+            .expect("the ribbon reports its area")
+            .center();
+        let start = ctx.input(|input| input.time) + 1.0;
+        let mut last = None;
+        for frame in 0..2 {
+            let out = ctx.run_ui(
+                egui::RawInput {
+                    time: Some(start + frame as f64 / 60.0),
+                    screen_rect: Some(screen),
+                    events: vec![egui::Event::PointerMoved(ribbon_center)],
+                    ..Default::default()
+                },
+                |ui| {
+                    state.show(ui, &host, TileUnitPreference::Centimeters);
+                },
+            );
+            if frame == 0 {
+                out.drop_without_applying_deltas();
+            } else {
+                last = Some(out);
+            }
+        }
+        let out = last.expect("the second frame runs");
+        let icon = out.platform_output.cursor_icon;
+        let (x_lines, y_lines, boxes) = cursor_parts(&out, x, y);
+        out.drop_without_applying_deltas();
+        assert_eq!(icon, egui::CursorIcon::Default);
+        assert!(x_lines.is_empty() && y_lines.is_empty() && boxes.is_empty());
+    }
+
+    #[test]
+    fn cursor_look_pick_reach_is_what_its_box_touches() {
+        let ctx = egui::Context::default();
+        ctx.set_pixels_per_point(1.0);
+        let canvas = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 500.0));
+        let x = egui::Color32::from_rgb(0xE1, 0x22, 0x33);
+        let y = egui::Color32::from_rgb(0x22, 0xCC, 0x44);
+        let big_look = CursorLook {
+            size_percent: 100.0,
+            pick_box: 30.0,
+            x,
+            y,
+        };
+        let small_look = CursorLook {
+            pick_box: 1.0,
+            ..big_look
+        };
+        let big = look_host(Some(big_look));
+        let small = look_host(Some(small_look));
+        let no_look = look_host(None);
+        let mut state = plain_state();
+        state
+            .tile
+            .try_add(TileElement::Line {
+                p0: Coordinate::new(20.0, 50.0),
+                p1: Coordinate::new(30.0, 50.0),
+            })
+            .unwrap();
+        state.set_tool(PatternEditorTool::Select);
+        let tile_rect = fitted_tile_rect(
+            canvas,
+            state.tile.width,
+            state.tile.height,
+            state.tile_zoom,
+            state.tile_pan,
+        );
+        let mut time = 0.0;
+        let far = model_to_screen(
+            tile_rect,
+            state.tile.width,
+            state.tile.height,
+            Coordinate::new(25.0, 55.0),
+        );
+        canvas_click_with_host(&ctx, &mut state, &no_look, canvas, far, &mut time);
+        assert_eq!(
+            state.selected, None,
+            "without a look three percent does not reach five millimetres"
+        );
+        canvas_click_with_host(&ctx, &mut state, &big, canvas, far, &mut time);
+        assert_eq!(state.selected, Some(0), "the thirty pixel box reaches it");
+        state.selected = None;
+        let near = model_to_screen(
+            tile_rect,
+            state.tile.width,
+            state.tile.height,
+            Coordinate::new(25.0, 51.0),
+        );
+        canvas_click_with_host(&ctx, &mut state, &small, canvas, near, &mut time);
+        assert_eq!(
+            state.selected, None,
+            "the one pixel box does not reach one millimetre"
+        );
+        canvas_click_with_host(&ctx, &mut state, &no_look, canvas, near, &mut time);
+        assert_eq!(
+            state.selected,
+            Some(0),
+            "without a look three percent reaches it"
+        );
+    }
+
+    #[test]
+    fn cursor_look_color_falls_back_to_geometry_tone_when_hard_to_see() {
+        let ctx = egui::Context::default();
+        ctx.set_pixels_per_point(1.0);
+        let canvas = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 500.0));
+        let at = canvas.center();
+        let surface = egui::Color32::from_gray(30);
+        let x = egui::Color32::from_gray(77);
+        let y = egui::Color32::from_gray(78);
+        let look = CursorLook {
+            size_percent: 50.0,
+            pick_box: 4.0,
+            x,
+            y,
+        };
+        let host = LookHost {
+            lines: test_lines(),
+            look: Some(look),
+            surface,
+        };
+        let tone = {
+            let ctx = egui::Context::default();
+            let mut tone = egui::Color32::PLACEHOLDER;
+            ctx.run_ui(egui::RawInput::default(), |ui| {
+                tone = geometry_tone(ui, surface, 1.0);
+            })
+            .drop_without_applying_deltas();
+            tone
+        };
+        let mut state = plain_state();
+        state.set_tool(PatternEditorTool::Select);
+        let out = look_canvas_output(&ctx, &mut state, &host, canvas, at);
+        let icon = out.platform_output.cursor_icon;
+        let mut tone_lines = 0;
+        let mut kept_lines = 0;
+        let mut tone_boxes = 0;
+        for shape in flat_shapes(&out) {
+            match shape {
+                egui::Shape::LineSegment { stroke, .. }
+                    if stroke.width == 1.0 && stroke.color == tone =>
+                {
+                    tone_lines += 1;
+                }
+                egui::Shape::LineSegment { stroke, .. }
+                    if stroke.width == 1.0 && stroke.color == y =>
+                {
+                    kept_lines += 1;
+                }
+                egui::Shape::Rect(rect)
+                    if rect.stroke.width == 1.0 && rect.stroke.color == tone =>
+                {
+                    tone_boxes += 1;
+                }
+                _ => {}
+            }
+        }
+        let (wrong_x, _, _) = cursor_parts(&out, x, x);
+        out.drop_without_applying_deltas();
+        assert_eq!(icon, egui::CursorIcon::None);
+        assert_eq!(
+            tone_lines, 2,
+            "both horizontal halves use the fallback tone"
+        );
+        assert_eq!(kept_lines, 2, "both vertical halves keep their visible color");
+        assert_eq!(tone_boxes, 1, "the box uses the horizontal color's tone");
+        assert!(wrong_x.is_empty(), "the hard-to-see x color is not used");
+    }
+
+    #[test]
+    fn without_a_cursor_look_cursor_and_shapes_stay_as_today() {
+        let ctx = egui::Context::default();
+        ctx.set_pixels_per_point(1.0);
+        let canvas = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 500.0));
+        let at = canvas.center();
+        let host = look_host(None);
+        let x = egui::Color32::from_rgb(0xE1, 0x22, 0x33);
+        let y = egui::Color32::from_rgb(0x22, 0xCC, 0x44);
+        let mut state = plain_state();
+        state.set_tool(PatternEditorTool::Select);
+        let out = look_canvas_output(&ctx, &mut state, &host, canvas, at);
+        let icon = out.platform_output.cursor_icon;
+        let old_boxes: Vec<egui::Rect> = flat_shapes(&out)
+            .into_iter()
+            .filter_map(|shape| match shape {
+                egui::Shape::Rect(rect)
+                    if rect.stroke.width == 1.0
+                        && (rect.rect.width() - 9.0).abs() < 1e-4
+                        && (rect.rect.height() - 9.0).abs() < 1e-4 =>
+                {
+                    Some(rect.rect)
+                }
+                _ => None,
+            })
+            .collect();
+        let (x_lines, y_lines, boxes) = cursor_parts(&out, x, y);
+        out.drop_without_applying_deltas();
+        assert_eq!(icon, egui::CursorIcon::None);
+        assert_eq!(old_boxes.len(), 1, "the built-in pick box still draws");
+        assert!((old_boxes[0].center() - at).length() < 1e-4);
+        assert!(x_lines.is_empty() && y_lines.is_empty() && boxes.is_empty());
+
+        let mut state = plain_state();
+        state.set_tool(PatternEditorTool::Line);
+        let out = look_canvas_output(&ctx, &mut state, &host, canvas, at);
+        let icon = out.platform_output.cursor_icon;
+        let has_pickbox = flat_shapes(&out).iter().any(|shape| {
+            matches!(
+                shape,
+                egui::Shape::Rect(rect)
+                    if rect.stroke.width == 1.0
+                        && (rect.rect.width() - 9.0).abs() < 1e-4
+                        && (rect.rect.height() - 9.0).abs() < 1e-4
+            )
+        });
+        let (x_lines, y_lines, boxes) = cursor_parts(&out, x, y);
+        out.drop_without_applying_deltas();
+        assert_eq!(icon, egui::CursorIcon::Crosshair);
+        assert!(!has_pickbox, "a drawing tool has no pick box");
+        assert!(x_lines.is_empty() && y_lines.is_empty() && boxes.is_empty());
     }
 
     #[test]
