@@ -45,6 +45,7 @@ pub mod angle_fit;
 pub mod angle_snap;
 pub mod clip;
 pub mod convert;
+mod curve_step;
 pub mod from_def;
 pub mod modify;
 pub mod pat_export;

@@ -33,9 +33,12 @@
 //! add for that -- an appended, `#[serde(default)]` `Option<PatternTile>`
 //! next to `FillPatternDefData`, never touching `FillPatternDef` itself.
 
+use super::curve_step::{bezier_points, sampling_error, step_curve};
 use super::tile::{PatternTile, TileElement};
 use crate::model::Coordinate;
 use crate::model::fill::{FillPatternDef, FillPatternLine};
+use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::f64::consts::PI;
 
 /// One straight chord, the unit both arc segmentation and line-family
@@ -164,7 +167,7 @@ fn point_on_circle(center: Coordinate, radius: f64, angle: f64) -> Coordinate {
 
 /// Squared-distance-minimizing point-to-segment distance -- the primitive
 /// `max_deviation_from_polyline` samples against.
-fn distance_to_segment(p: Coordinate, a: Coordinate, b: Coordinate) -> f64 {
+pub(super) fn distance_to_segment(p: Coordinate, a: Coordinate, b: Coordinate) -> f64 {
     let abx = b.x() - a.x();
     let aby = b.y() - a.y();
     let len_sq = abx * abx + aby * aby;
@@ -211,7 +214,7 @@ fn circular_diff_mod_pi(a: f64, b: f64) -> f64 {
     d.min(PI - d)
 }
 
-fn chord_direction_exportable(p0: Coordinate, p1: Coordinate, width: f64, height: f64) -> bool {
+pub(super) fn chord_direction_exportable(p0: Coordinate, p1: Coordinate, width: f64, height: f64) -> bool {
     let d = (p1.x() - p0.x(), p1.y() - p0.y());
     let len = d.0.hypot(d.1);
     if len < 1e-9 {
@@ -243,7 +246,7 @@ const BRIDGE_CANDIDATE_LIMIT: usize = 40;
 
 /// Two lines, `p0 + s*d0` and `p1 + t*d1`, intersected -- `None` if
 /// parallel (no bridge possible through that direction pair).
-fn line_intersection(
+pub(super) fn line_intersection(
     p0: Coordinate,
     d0: (f64, f64),
     p1: Coordinate,
@@ -431,46 +434,119 @@ fn stepped_arc_chords(
     )
 }
 
-/// Every element in the tile, reduced to straight chords -- lines pass
-/// through unchanged, arcs are stepped per `chord_tolerance_mm` and the
-/// tile's own commensurate directions (`stepped_arc_chords`).
-fn tile_to_chords(tile: &PatternTile, chord_tolerance_mm: f64) -> Vec<Chord> {
-    let mut chords = Vec::new();
-    for element in tile.elements() {
-        match element {
-            TileElement::Spline { .. } | TileElement::Sketch { .. } => {
-                chords.extend(
-                    element
-                        .stroke_points(chord_tolerance_mm)
-                        .windows(2)
-                        .filter(|pair| pair[0] != pair[1])
-                        .map(|pair| Chord {
-                            p0: pair[0],
-                            p1: pair[1],
-                        }),
-                );
-            }
-            // Points are not chords; `to_fill_pattern_def` emits them as
-            // zero-length-dash families.
-            TileElement::Point { .. } => {}
-            TileElement::Line { p0, p1 } => chords.push(Chord { p0: *p0, p1: *p1 }),
-            TileElement::Arc {
-                center,
-                radius,
-                start_angle,
-                end_angle,
-            } => chords.extend(stepped_arc_chords(
-                *center,
-                *radius,
-                *start_angle,
-                *end_angle,
-                tile.width,
-                tile.height,
-                chord_tolerance_mm,
-            )),
+/// One element reduced to straight chords: a line passes through unchanged,
+/// an arc is stepped by `stepped_arc_chords`, and a spline or sketch by
+/// `curve_step`. Every curve chord runs in a direction that repeats on the
+/// tile.
+fn element_chords(
+    element: &TileElement,
+    width: f64,
+    height: f64,
+    chord_tolerance_mm: f64,
+) -> Vec<Chord> {
+    let joined = |joints: Vec<Coordinate>| {
+        joints
+            .windows(2)
+            .filter(|pair| pair[0] != pair[1])
+            .map(|pair| Chord {
+                p0: pair[0],
+                p1: pair[1],
+            })
+            .collect()
+    };
+    match element {
+        TileElement::Spline { .. } | TileElement::Sketch { .. } => {
+            joined(curve_joints(element, width, height, chord_tolerance_mm))
         }
+        // Points are not chords; `to_fill_pattern_def` emits them as
+        // zero-length-dash families.
+        TileElement::Point { .. } => Vec::new(),
+        TileElement::Line { p0, p1 } => vec![Chord { p0: *p0, p1: *p1 }],
+        TileElement::Arc {
+            center,
+            radius,
+            start_angle,
+            end_angle,
+        } => stepped_arc_chords(
+            *center,
+            *radius,
+            *start_angle,
+            *end_angle,
+            width,
+            height,
+            chord_tolerance_mm,
+        ),
     }
-    chords
+}
+
+/// How many stepped curves are remembered.
+const REMEMBERED_CURVES: usize = 64;
+
+type SteppedCurve = (TileElement, [u64; 3], Vec<Coordinate>);
+
+thread_local! {
+    static STEPPED: RefCell<VecDeque<SteppedCurve>> = const { RefCell::new(VecDeque::new()) };
+}
+
+/// The joints of a spline or sketch stepped by `curve_step`. The editor asks
+/// again for the same curve on every check and redraw, so the last answers are
+/// kept.
+fn curve_joints(element: &TileElement, width: f64, height: f64, tolerance: f64) -> Vec<Coordinate> {
+    let tolerance = tolerance.max(0.001);
+    let key = [width.to_bits(), height.to_bits(), tolerance.to_bits()];
+    let known = STEPPED.with_borrow(|known| {
+        known
+            .iter()
+            .find(|k| k.1 == key && k.0 == *element)
+            .map(|k| k.2.clone())
+    });
+    if let Some(joints) = known {
+        return joints;
+    }
+    let joints = match element {
+        TileElement::Spline { control } => {
+            let sampling = sampling_error(tolerance);
+            let points = bezier_points(control, sampling);
+            step_curve(&points, sampling, width, height, tolerance)
+        }
+        TileElement::Sketch { points } => step_curve(points, 0.0, width, height, tolerance),
+        _ => Vec::new(),
+    };
+    STEPPED.with_borrow_mut(|known| {
+        known.truncate(REMEMBERED_CURVES - 1);
+        known.push_front((element.clone(), key, joints.clone()));
+    });
+    joints
+}
+
+/// Whether every piece of a curve (arc, spline, or sketch) repeats on a
+/// `width` x `height` tile, so that none of them would be written with the
+/// "never again" gap. The safety net behind `angle_snap::validate_exportable`.
+pub(super) fn curve_repeats(element: &TileElement, width: f64, height: f64) -> bool {
+    element_chords(element, width, height, DEFAULT_CHORD_TOLERANCE_MM)
+        .iter()
+        .all(|chord| chord_repeats(chord, width, height))
+}
+
+fn chord_repeats(chord: &Chord, width: f64, height: f64) -> bool {
+    let (dx, dy) = (chord.p1.x() - chord.p0.x(), chord.p1.y() - chord.p0.y());
+    let length = dx.hypot(dy);
+    length < 1e-9
+        || commensurate_lattice_vector(
+            (dx / length, dy / length),
+            width,
+            height,
+            EXPORTABLE_MAX_K,
+        )
+        .is_some()
+}
+
+/// Every element in the tile, reduced to straight chords.
+fn tile_to_chords(tile: &PatternTile, chord_tolerance_mm: f64) -> Vec<Chord> {
+    tile.elements()
+        .iter()
+        .flat_map(|element| element_chords(element, tile.width, tile.height, chord_tolerance_mm))
+        .collect()
 }
 
 /// Searches small integer combinations `(r, s)` for a tile-lattice
