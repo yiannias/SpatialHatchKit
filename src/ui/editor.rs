@@ -215,8 +215,8 @@ fn line_mid_grip_move(
 ) -> (f64, f64) {
     let eps = crate::model::editor::BOUNDARY_EPSILON_MM;
     let at = |v: f64, edge: f64| (v - edge).abs() <= eps;
-    let spans_x = (at(p0.x(), 0.0) && at(p1.x(), tile_width))
-        || (at(p0.x(), tile_width) && at(p1.x(), 0.0));
+    let spans_x =
+        (at(p0.x(), 0.0) && at(p1.x(), tile_width)) || (at(p0.x(), tile_width) && at(p1.x(), 0.0));
     let spans_y = (at(p0.y(), 0.0) && at(p1.y(), tile_height))
         || (at(p0.y(), tile_height) && at(p1.y(), 0.0));
     match (spans_x, spans_y) {
@@ -527,6 +527,10 @@ pub struct PatternEditorState {
     /// Why this session is not editing the named pattern in place; the editor
     /// shows it until the first successful Apply.
     copy_notice: Option<CopyNotice>,
+    /// Whether the host asked for messages in the window's footer.
+    footer_messages: bool,
+    /// Recency of the footer's message sources, kept between frames.
+    footer: FooterState,
     /// Points at the top of the tile canvas kept clear for the floating
     /// mini-ribbon: the tile is fitted below it so the ribbon never covers
     /// the tile, while the canvas (and its faint repeats) still runs
@@ -555,6 +559,130 @@ enum CopyNotice {
     /// nothing to edit. Distinct from `Blank`, which means "we tried to rebuild
     /// a tile and failed"; here there was never a tile to rebuild.
     Solid { original: String },
+}
+
+/// Buttons and text for the copy notice, so the card and the footer share one
+/// source.
+const NEW_PATTERN_LABEL: &str = "New pattern";
+const EDIT_A_COPY_LABEL: &str = "Edit a copy";
+/// The lossy PAT export warning, shared by the left column and the footer.
+const PENDING_PAT_TEXT: &str = "PAT export converts native curves and line styles to line families and may approximate tile repetition.";
+const PENDING_PAT_DONT_SHOW: &str = "Don't show this warning again";
+const CONTINUE_LABEL: &str = "Continue";
+const CANCEL_LABEL: &str = "Cancel";
+const WHY_LABEL: &str = "Why?";
+const DISMISS_LABEL: &str = "Dismiss";
+
+/// Which buttons a copy notice offers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CopyNoticeActions {
+    None,
+    NewPattern,
+    NewOrCopy,
+}
+
+/// The wording and buttons of a copy notice, shared by its card and the
+/// footer.
+#[derive(Clone, Debug, PartialEq)]
+struct CopyNoticeView {
+    headline: Option<String>,
+    text: String,
+    actions: CopyNoticeActions,
+}
+
+impl CopyNoticeView {
+    fn footer_text(&self) -> String {
+        match &self.headline {
+            Some(headline) => format!("{headline} {}", self.text),
+            None => self.text.clone(),
+        }
+    }
+
+    fn fingerprint(&self) -> String {
+        format!("{:?}|{:?}|{}", self.actions, self.headline, self.text)
+    }
+}
+
+/// One footer message source's current fingerprint and arrival number.
+#[derive(Clone, Debug, Default)]
+struct FooterSlot {
+    fingerprint: Option<String>,
+    seq: u64,
+}
+
+impl FooterSlot {
+    fn touch(&mut self, fingerprint: Option<String>, next_seq: &mut u64) {
+        match fingerprint {
+            Some(fp) if self.fingerprint.as_deref() == Some(fp.as_str()) => {}
+            Some(fp) => {
+                *next_seq += 1;
+                self.seq = *next_seq;
+                self.fingerprint = Some(fp);
+            }
+            None => {
+                self.fingerprint = None;
+                self.seq = 0;
+            }
+        }
+    }
+
+    fn active(&self) -> Option<(&str, u64)> {
+        self.fingerprint.as_deref().map(|fp| (fp, self.seq))
+    }
+}
+
+/// The kinds of message that can show in the footer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FooterKind {
+    Error,
+    Note,
+    Copy,
+    List,
+    RedLine,
+    Untileable,
+    AngleNote,
+    Export,
+    PendingPat,
+}
+
+/// Recency of each message source for the footer's one-at-a-time line.
+#[derive(Clone, Debug, Default)]
+struct FooterState {
+    next_seq: u64,
+    error: FooterSlot,
+    note: FooterSlot,
+    copy: FooterSlot,
+    list: FooterSlot,
+    red_line: FooterSlot,
+    untileable: FooterSlot,
+    angle: FooterSlot,
+    export: FooterSlot,
+    pending_pat: FooterSlot,
+    dismissed_red: Option<String>,
+    dismissed_untileable: Option<String>,
+}
+
+/// The export status line as data, shared by the left column and the footer.
+#[derive(Clone, Debug, PartialEq)]
+struct ExportView {
+    text: String,
+    is_error: bool,
+}
+
+/// A control in a footer message row, in visual order after the text.
+#[derive(Clone, Debug)]
+enum FooterControl {
+    Suggested(String),
+    Row(String),
+    Button(String),
+    Checkbox(bool),
+}
+
+/// What one footer message row reported back.
+struct FooterRowOutput {
+    clicked: Option<usize>,
+    checked: Option<bool>,
+    rects: Vec<egui::Rect>,
 }
 
 /// Plain-words sentence for the dashed families an import drew solid, or
@@ -645,6 +773,8 @@ impl PatternEditorState {
             error: None,
             note: None,
             copy_notice: None,
+            footer_messages: false,
+            footer: FooterState::default(),
             tile_fit_top_inset: 0.0,
         }
     }
@@ -772,6 +902,62 @@ impl PatternEditorState {
         settled && self.history.can_redo()
     }
 
+    /// The copy notice's wording and buttons, or `None` when there is none.
+    fn copy_notice_view(&self, retargets: bool) -> Option<CopyNoticeView> {
+        if self.document_name.is_some() {
+            return None;
+        }
+        let notice = self.copy_notice.clone()?;
+        Some(match notice {
+            CopyNotice::Copied { original, notes } => CopyNoticeView {
+                headline: solid_dash_text(&notes),
+                // The second sentence is the one that was wrong. Apply now
+                // retargets the layer this editor was opened from, so there is
+                // nothing left to do by hand; and when there is no such layer
+                // -- opened from a menu -- the old instruction is still true,
+                // so it is kept for that case rather than dropped.
+                text: if retargets {
+                    format!(
+                        "'{original}' is a built-in pattern without a drawn tile, so you are editing a copy. The original is not changed. Apply saves the copy as a new pattern and points this layer at it."
+                    )
+                } else {
+                    format!(
+                        "'{original}' is a built-in pattern without a drawn tile, so you are editing a copy. The original is not changed. Apply saves the copy as a new pattern; then choose it in the layer's Pattern list."
+                    )
+                },
+                actions: CopyNoticeActions::None,
+            },
+            CopyNotice::Blank { original, reason } => CopyNoticeView {
+                headline: None,
+                text: format!(
+                    "'{original}' cannot be turned into a drawn tile because {reason}. The original is not changed; draw a new pattern below."
+                ),
+                actions: CopyNoticeActions::NewPattern,
+            },
+            CopyNotice::Solid { original } => CopyNoticeView {
+                headline: None,
+                text: format!(
+                    "'{original}' is a solid fill. Solid has no tile to edit, because it has no lines. The original is not changed. Draw a new pattern below, or start an editable copy to hatch out."
+                ),
+                actions: CopyNoticeActions::NewOrCopy,
+            },
+        })
+    }
+
+    /// Starts a blank draft from the copy notice's "New pattern" button.
+    fn new_pattern_from_copy_notice(&mut self, catalog: &dyn PatternCatalog) {
+        let new_name = catalog.unique_name("New Pattern");
+        self.reset_to_blank(new_name);
+    }
+
+    /// Gives the copy a blank tile from the copy notice's "Edit a copy"
+    /// button. Already a fresh, unmutated copy name; just give it a tile to
+    /// draw into.
+    fn edit_copy_from_copy_notice(&mut self) {
+        let name = self.name.clone();
+        self.reset_to_blank(name);
+    }
+
     /// Why this session is not editing the named pattern in place (a copy of a
     /// tile-less or solid one, or one that is gone), with the buttons that
     /// start over. Shown inside the side until the first successful Apply.
@@ -781,59 +967,62 @@ impl PatternEditorState {
         catalog: &dyn PatternCatalog,
         retargets: bool,
     ) {
-        if self.document_name.is_some() {
-            return;
-        }
-        let Some(notice) = self.copy_notice.clone() else {
+        let Some(view) = self.copy_notice_view(retargets) else {
             return;
         };
-        let new_name = catalog.unique_name("New Pattern");
-        match &notice {
-            CopyNotice::Copied { original, notes } => {
-                if let Some(text) = solid_dash_text(notes) {
-                    ui.label(text);
-                }
-                // The second sentence is the one that was wrong. Apply now
-                // retargets the layer this editor was opened from, so there is
-                // nothing left to do by hand; and when there is no such layer
-                // -- opened from a menu -- the old instruction is still true,
-                // so it is kept for that case rather than dropped.
-                ui.label(if retargets {
-                    format!(
-                        "'{original}' is a built-in pattern without a drawn tile, so you are editing a copy. The original is not changed. Apply saves the copy as a new pattern and points this layer at it."
-                    )
-                } else {
-                    format!(
-                        "'{original}' is a built-in pattern without a drawn tile, so you are editing a copy. The original is not changed. Apply saves the copy as a new pattern; then choose it in the layer's Pattern list."
-                    )
-                });
-            }
-            CopyNotice::Blank { original, reason } => {
-                ui.label(format!(
-                    "'{original}' cannot be turned into a drawn tile because {reason}. The original is not changed; draw a new pattern below."
-                ));
-                if ui.button("New pattern").clicked() {
-                    self.reset_to_blank(new_name);
+        if let Some(headline) = &view.headline {
+            ui.label(headline);
+        }
+        ui.label(&view.text);
+        match view.actions {
+            CopyNoticeActions::None => {}
+            CopyNoticeActions::NewPattern => {
+                if ui.button(NEW_PATTERN_LABEL).clicked() {
+                    self.new_pattern_from_copy_notice(catalog);
                 }
             }
-            CopyNotice::Solid { original } => {
-                ui.label(format!(
-                    "'{original}' is a solid fill. Solid has no tile to edit, because it has no lines. The original is not changed. Draw a new pattern below, or start an editable copy to hatch out."
-                ));
+            CopyNoticeActions::NewOrCopy => {
                 ui.horizontal(|ui| {
-                    if ui.button("New pattern").clicked() {
-                        self.reset_to_blank(new_name);
+                    if ui.button(NEW_PATTERN_LABEL).clicked() {
+                        self.new_pattern_from_copy_notice(catalog);
                     }
-                    if ui.button("Edit a copy").clicked() {
-                        // Already a fresh, unmutated copy name; just give it a
-                        // tile to draw into.
-                        let name = self.name.clone();
-                        self.reset_to_blank(name);
+                    if ui.button(EDIT_A_COPY_LABEL).clicked() {
+                        self.edit_copy_from_copy_notice();
                     }
                 });
             }
         }
         ui.add_space(6.0);
+    }
+
+    /// The export progress line, or `None` when no export is running.
+    fn export_progress_view(&self) -> Option<ExportView> {
+        self.export_in_progress.then(|| ExportView {
+            text: format!("Writing {} file…", self.export_kind),
+            is_error: false,
+        })
+    }
+
+    /// The finished export's result line, or `None` when there is none.
+    fn export_result_view(&self) -> Option<ExportView> {
+        match &self.export_message {
+            Some(Ok(path)) => Some(ExportView {
+                text: format!("{} exported to {path}", self.export_kind),
+                is_error: false,
+            }),
+            Some(Err(error)) => Some(ExportView {
+                text: error.clone(),
+                is_error: true,
+            }),
+            None => None,
+        }
+    }
+
+    /// The one export line the footer shows: the running export first, else
+    /// the last result.
+    fn export_view(&self) -> Option<ExportView> {
+        self.export_progress_view()
+            .or_else(|| self.export_result_view())
     }
 
     /// Whether the draft differs from what was last applied (or loaded). The
@@ -1707,11 +1896,10 @@ impl PatternEditorState {
         }
     }
 
-    /// The mini-ribbon's two capsules, per Chris's 2026-10-12 sketch:
-    /// CREATE (line, arc, circle, spline, sketch, point) and MODIFY (move, copy,
-    /// rotate, mirror, extend, trim). Select, which the sketch has no button
-    /// for, leads MODIFY: every modify tool starts by selecting geometry, so
-    /// that is where a designer reaches for it.
+    /// The mini-ribbon's capsules: SELECT (select), then CREATE (line, arc,
+    /// circle, spline, sketch, point) and MODIFY (move, copy, rotate, mirror,
+    /// extend, trim). Select leads the drawing tools so the pod is for every
+    /// host without a switch.
     fn ribbon_groups(&self) -> Vec<MiniRibbonGroup<RibbonAction>> {
         use PatternEditorTool as T;
         let item = |id, glyph, label, tooltip, tool| MiniRibbonItem {
@@ -1741,6 +1929,16 @@ impl PatternEditorState {
             })
             .collect();
         vec![
+            MiniRibbonGroup {
+                label: "Select",
+                items: vec![item(
+                    "hatch_editor.select",
+                    "select",
+                    "Select",
+                    "",
+                    T::Select,
+                )],
+            },
             MiniRibbonGroup {
                 label: "Create",
                 items: vec![
@@ -1895,6 +2093,7 @@ impl PatternEditorState {
         units: TileUnitPreference,
     ) -> (egui::Rect, egui::Rect) {
         self.free_line_start_moves = host.free_line_start_moves();
+        self.footer_messages = host.footer_messages();
         self.sync_hatch_angles(ui.ctx(), host);
         let weak = ui.visuals().weak_text_color();
         let surface = host.theme().surface;
@@ -2041,8 +2240,13 @@ impl PatternEditorState {
     }
 
     /// The editor's own status lines under the preview settings: an error, an
-    /// Apply note, untileable lines, and the lossy-export prompt.
+    /// Apply note, untileable lines, and the lossy-export prompt. When the host
+    /// asks for footer messages, these all move to the footer and nothing is
+    /// drawn here.
     fn status_lines(&mut self, ui: &mut egui::Ui, host: &dyn HatchHost) {
+        if self.footer_messages {
+            return;
+        }
         if let Some(error) = &self.error {
             ui.colored_label(ui.visuals().error_fg_color, error);
         }
@@ -2063,32 +2267,26 @@ impl PatternEditorState {
         }
         if self.pending_pat_export {
             ui.separator();
-            ui.label("PAT export converts native curves and line styles to line families and may approximate tile repetition.");
-            ui.checkbox(
-                &mut self.suppress_lossy_export_warning,
-                "Don't show this warning again",
-            );
+            ui.label(PENDING_PAT_TEXT);
+            let _ = dont_show_again_box(ui, &mut self.suppress_lossy_export_warning);
             ui.horizontal(|ui| {
-                if ui.button("Continue").clicked() {
+                if ui.button(CONTINUE_LABEL).clicked() {
                     self.pending_pat_export = false;
                     self.export_pat(ui.ctx(), host);
                 }
-                if ui.button("Cancel").clicked() {
+                if ui.button(CANCEL_LABEL).clicked() {
                     self.pending_pat_export = false;
                 }
             });
         }
-        if self.export_in_progress {
-            ui.weak(format!("Writing {} file…", self.export_kind));
+        if let Some(view) = self.export_progress_view() {
+            ui.weak(view.text);
         }
-        if let Some(message) = &self.export_message {
-            match message {
-                Ok(path) => {
-                    ui.weak(format!("{} exported to {path}", self.export_kind));
-                }
-                Err(error) => {
-                    ui.colored_label(ui.visuals().error_fg_color, error);
-                }
+        if let Some(view) = self.export_result_view() {
+            if view.is_error {
+                ui.colored_label(ui.visuals().error_fg_color, view.text);
+            } else {
+                ui.weak(view.text);
             }
         }
     }
@@ -2192,7 +2390,8 @@ impl PatternEditorState {
                 if self.hatch_angles.is_some() && self.resize_invalid_lines.contains(&index) {
                     let highlight = selection_style(ui.ctx()).highlight_color;
                     for (a, b) in host.stroke_segments(&self.tile, index, 0.05) {
-                        let at = |p| model_to_screen(tile_rect, self.tile.width, self.tile.height, p);
+                        let at =
+                            |p| model_to_screen(tile_rect, self.tile.width, self.tile.height, p);
                         painter.line_segment(
                             [at(a), at(b)],
                             egui::Stroke::new(LINE_WIDTH + 3.0, rgb_to_color32(highlight, 1.0)),
@@ -2746,6 +2945,354 @@ impl PatternEditorState {
             repaint_ctx.request_repaint();
         });
     }
+
+    /// Updates the recency of every active message source and returns the
+    /// newest one still showing, with its fingerprint.
+    fn newest_footer_message(
+        &mut self,
+        retargets: bool,
+        list_notice: Option<&Result<String, String>>,
+    ) -> Option<(FooterKind, String)> {
+        let error_fp = self.error.clone();
+        let note_fp = self.note.clone();
+        let copy_fp = self
+            .copy_notice_view(retargets)
+            .map(|view| view.fingerprint());
+        let list_fp = list_notice.map(|notice| match notice {
+            Ok(text) => format!("ok:{text}"),
+            Err(text) => format!("err:{text}"),
+        });
+        let angle_fp = self.angle_note_view().map(|view| {
+            format!(
+                "{}|{}|{}|{}",
+                view.text, view.labels[0], view.labels[1], view.proposal
+            )
+        });
+        let red_fp = if self.hatch_angles.is_some() {
+            self.red_line_view().map(|view| {
+                format!(
+                    "{}|{:?}|{:?}|{:?}",
+                    view.text, view.turn, view.action, self.resize_invalid_lines
+                )
+            })
+        } else {
+            None
+        };
+        let untileable_fp = if self.hatch_angles.is_none() && !self.resize_invalid_lines.is_empty()
+        {
+            Some(untileable_lines_message(self.resize_invalid_lines.len()))
+        } else {
+            None
+        };
+        let export_fp = self
+            .export_view()
+            .map(|view| format!("{}|{}", view.is_error, view.text));
+        let pending_fp = self
+            .pending_pat_export
+            .then(|| PENDING_PAT_TEXT.to_string());
+        let footer = &mut self.footer;
+        let mut next = footer.next_seq;
+        footer.error.touch(error_fp, &mut next);
+        footer.note.touch(note_fp, &mut next);
+        footer.copy.touch(copy_fp, &mut next);
+        footer.list.touch(list_fp, &mut next);
+        footer.red_line.touch(red_fp, &mut next);
+        footer.untileable.touch(untileable_fp, &mut next);
+        footer.angle.touch(angle_fp, &mut next);
+        footer.export.touch(export_fp, &mut next);
+        footer.pending_pat.touch(pending_fp, &mut next);
+        footer.next_seq = next;
+        let red_now = footer.red_line.fingerprint.clone();
+        if footer.dismissed_red.as_deref() != red_now.as_deref() {
+            footer.dismissed_red = None;
+        }
+        let untileable_now = footer.untileable.fingerprint.clone();
+        if footer.dismissed_untileable.as_deref() != untileable_now.as_deref() {
+            footer.dismissed_untileable = None;
+        }
+        let red_suppressed = footer.dismissed_red.is_some()
+            && footer.dismissed_red.as_deref() == footer.red_line.fingerprint.as_deref();
+        let untileable_suppressed = footer.dismissed_untileable.is_some()
+            && footer.dismissed_untileable.as_deref() == footer.untileable.fingerprint.as_deref();
+        let mut best: Option<(FooterKind, String, u64)> = None;
+        let mut consider = |kind: FooterKind, slot: &FooterSlot, suppressed: bool| {
+            if suppressed {
+                return;
+            }
+            if let Some((fp, seq)) = slot.active()
+                && best.as_ref().is_none_or(|(_, _, top)| seq > *top)
+            {
+                best = Some((kind, fp.to_owned(), seq));
+            }
+        };
+        consider(FooterKind::Error, &footer.error, false);
+        consider(FooterKind::Note, &footer.note, false);
+        consider(FooterKind::Copy, &footer.copy, false);
+        consider(FooterKind::List, &footer.list, false);
+        consider(FooterKind::RedLine, &footer.red_line, red_suppressed);
+        consider(
+            FooterKind::Untileable,
+            &footer.untileable,
+            untileable_suppressed,
+        );
+        consider(FooterKind::AngleNote, &footer.angle, false);
+        consider(FooterKind::Export, &footer.export, false);
+        consider(FooterKind::PendingPat, &footer.pending_pat, false);
+        best.map(|(kind, fingerprint, _)| (kind, fingerprint))
+    }
+
+    /// Shows the one newest message in the footer, between the save status and
+    /// Close. Buttons are reserved first and the text truncates into what is
+    /// left.
+    fn show_footer_message(
+        &mut self,
+        ui: &mut egui::Ui,
+        host: &dyn HatchHost,
+        catalog: &dyn PatternCatalog,
+        retargets: bool,
+        list_notice: &mut Option<Result<String, String>>,
+        kind: FooterKind,
+        fingerprint: String,
+    ) {
+        let scale = spatial_ui_kit::theme::current_text_scale(ui);
+        let plain = ui.visuals().text_color();
+        let warn = ui.visuals().warn_fg_color;
+        let error = hatch_angles::error_ink(ui);
+        match kind {
+            FooterKind::Error => {
+                let text = self.error.clone().unwrap_or_default();
+                let controls = [FooterControl::Row(DISMISS_LABEL.into())];
+                let out = footer_message_row(ui, &text, error, scale, &controls);
+                if out.clicked == Some(0) {
+                    self.error = None;
+                }
+            }
+            FooterKind::Note => {
+                let text = self.note.clone().unwrap_or_default();
+                let controls = [FooterControl::Row(DISMISS_LABEL.into())];
+                let out = footer_message_row(ui, &text, warn, scale, &controls);
+                if out.clicked == Some(0) {
+                    self.note = None;
+                }
+            }
+            FooterKind::Copy => {
+                let Some(view) = self.copy_notice_view(retargets) else {
+                    return;
+                };
+                let controls = match view.actions {
+                    CopyNoticeActions::None => {
+                        vec![FooterControl::Row(DISMISS_LABEL.into())]
+                    }
+                    CopyNoticeActions::NewPattern => vec![
+                        FooterControl::Button(NEW_PATTERN_LABEL.into()),
+                        FooterControl::Row(DISMISS_LABEL.into()),
+                    ],
+                    CopyNoticeActions::NewOrCopy => vec![
+                        FooterControl::Button(NEW_PATTERN_LABEL.into()),
+                        FooterControl::Button(EDIT_A_COPY_LABEL.into()),
+                        FooterControl::Row(DISMISS_LABEL.into()),
+                    ],
+                };
+                let text = view.footer_text();
+                let out = footer_message_row(ui, &text, plain, scale, &controls);
+                let dismiss = controls.len() - 1;
+                if out.clicked == Some(dismiss) {
+                    self.copy_notice = None;
+                } else if out.clicked == Some(0)
+                    && matches!(
+                        view.actions,
+                        CopyNoticeActions::NewPattern | CopyNoticeActions::NewOrCopy
+                    )
+                {
+                    self.new_pattern_from_copy_notice(catalog);
+                } else if out.clicked == Some(1) && view.actions == CopyNoticeActions::NewOrCopy {
+                    self.edit_copy_from_copy_notice();
+                }
+            }
+            FooterKind::List => {
+                let Some(notice) = list_notice.clone() else {
+                    return;
+                };
+                let ink = match &notice {
+                    Ok(_) => plain,
+                    Err(_) => error,
+                };
+                let text = match notice {
+                    Ok(text) | Err(text) => text,
+                };
+                let controls = [FooterControl::Row(DISMISS_LABEL.into())];
+                let out = footer_message_row(ui, &text, ink, scale, &controls);
+                if out.clicked == Some(0) {
+                    *list_notice = None;
+                    super::list::clear_notice(ui.ctx());
+                }
+            }
+            FooterKind::RedLine => {
+                let Some(view) = self.red_line_view() else {
+                    return;
+                };
+                let mut controls = Vec::new();
+                if let Some(label) = &view.action {
+                    controls.push(FooterControl::Suggested(label.clone()));
+                }
+                let why_index = controls.len();
+                controls.push(FooterControl::Row(WHY_LABEL.into()));
+                let dismiss_index = controls.len();
+                controls.push(FooterControl::Row(DISMISS_LABEL.into()));
+                let out = footer_message_row(ui, &view.text, plain, scale, &controls);
+                if out.clicked == Some(0) && view.action.is_some() {
+                    self.apply_red_line_action(view.turn);
+                } else if out.clicked == Some(why_index) {
+                    self.why_open = !self.why_open;
+                    ui.ctx().request_repaint();
+                } else if out.clicked == Some(dismiss_index) {
+                    self.footer.dismissed_red = Some(fingerprint.clone());
+                }
+                if self.why_open {
+                    self.show_why_popup(ui.ctx(), out.rects[why_index], view.why_angle);
+                }
+            }
+            FooterKind::Untileable => {
+                let count = self.resize_invalid_lines.len();
+                if count == 0 {
+                    return;
+                }
+                let text = untileable_lines_message(count);
+                let controls = [FooterControl::Row(DISMISS_LABEL.into())];
+                let out = footer_message_row(ui, &text, warn, scale, &controls);
+                if out.clicked == Some(0) {
+                    self.footer.dismissed_untileable = Some(fingerprint.clone());
+                }
+            }
+            FooterKind::AngleNote => {
+                let Some(view) = self.angle_note_view() else {
+                    return;
+                };
+                let controls = [
+                    FooterControl::Suggested(view.labels[0].clone()),
+                    FooterControl::Row(view.labels[1].clone()),
+                    FooterControl::Row(WHY_LABEL.into()),
+                ];
+                let out = footer_message_row(ui, &view.text, warn, scale, &controls);
+                let pressed = match out.clicked {
+                    Some(0) => Some(0),
+                    Some(1) => Some(1),
+                    _ => None,
+                };
+                if out.clicked == Some(2) {
+                    self.why_open = !self.why_open;
+                    ui.ctx().request_repaint();
+                }
+                if self.why_open {
+                    self.show_why_popup(ui.ctx(), out.rects[2], Some(view.why_angle));
+                }
+                if let Some(which) = pressed {
+                    self.press_angle_note(which);
+                }
+            }
+            FooterKind::Export => {
+                let Some(view) = self.export_view() else {
+                    return;
+                };
+                let ink = if view.is_error { error } else { plain };
+                let controls: Vec<FooterControl> = if self.export_message.is_some() {
+                    vec![FooterControl::Row(DISMISS_LABEL.into())]
+                } else {
+                    Vec::new()
+                };
+                let out = footer_message_row(ui, &view.text, ink, scale, &controls);
+                if self.export_message.is_some() && out.clicked == Some(0) {
+                    self.export_message = None;
+                }
+            }
+            FooterKind::PendingPat => {
+                let controls = [
+                    FooterControl::Checkbox(self.suppress_lossy_export_warning),
+                    FooterControl::Button(CONTINUE_LABEL.into()),
+                    FooterControl::Button(CANCEL_LABEL.into()),
+                ];
+                let out = footer_message_row(ui, PENDING_PAT_TEXT, warn, scale, &controls);
+                if let Some(checked) = out.checked {
+                    self.suppress_lossy_export_warning = checked;
+                }
+                if out.clicked == Some(1) {
+                    self.pending_pat_export = false;
+                    self.export_pat(ui.ctx(), host);
+                } else if out.clicked == Some(2) {
+                    self.pending_pat_export = false;
+                }
+            }
+        }
+    }
+}
+
+/// One footer message row: the controls are laid out from the right first so
+/// their width is kept, and the text truncates into what is left. The full
+/// text is the hover hint.
+fn footer_message_row(
+    ui: &mut egui::Ui,
+    text: &str,
+    color: egui::Color32,
+    scale: f32,
+    controls: &[FooterControl],
+) -> FooterRowOutput {
+    use spatial_ui_kit::tooltips::ResponseTooltipExt;
+    let mut clicked = None;
+    let mut checked = None;
+    let mut rects = vec![egui::Rect::NOTHING; controls.len()];
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        for (index, control) in controls.iter().enumerate().rev() {
+            let response = match control {
+                FooterControl::Suggested(label) => hatch_angles::suggested_button(ui, label),
+                FooterControl::Row(label) => spatial_ui_kit::row_button::row_button(ui, label),
+                FooterControl::Button(label) => ui.button(label.as_str()),
+                FooterControl::Checkbox(on) => {
+                    let mut value = *on;
+                    let response = dont_show_again_box(ui, &mut value);
+                    checked = Some(value);
+                    response
+                }
+            };
+            rects[index] = response.rect;
+            if !matches!(control, FooterControl::Checkbox(_)) && response.clicked() {
+                clicked = Some(index);
+            }
+        }
+        let response = ui.add(
+            egui::Label::new(egui::RichText::new(text).size(12.0 * scale).color(color))
+                .truncate()
+                .selectable(false),
+        );
+        let _ = response.hover_hint(text);
+    });
+    FooterRowOutput {
+        clicked,
+        checked,
+        rects,
+    }
+}
+
+/// The Don't-show-again box for the lossy PAT export warning.
+fn dont_show_again_box(ui: &mut egui::Ui, suppress: &mut bool) -> egui::Response {
+    ui.checkbox(suppress, PENDING_PAT_DONT_SHOW)
+}
+
+/// The draft's save status in the footer.
+fn footer_status_label(ui: &mut egui::Ui, text: &str, ink: egui::Color32, scale: f32) {
+    ui.add(egui::Label::new(egui::RichText::new(text).size(12.0 * scale).color(ink)).truncate());
+}
+
+/// The short save status used while a footer message shows, so the message and
+/// its buttons have room.
+fn footer_short_status(status: SaveStatus) -> &'static str {
+    if status == SaveStatus::Saved {
+        "Saved"
+    } else if status == SaveStatus::Saving {
+        "Saving"
+    } else {
+        "Unsaved changes"
+    }
 }
 
 /// Whether the draft is safely in the drawing, for the footer's status text.
@@ -2947,23 +3494,43 @@ fn render_viewport_impl(
     // The window is the shared manager window (One Look, Chris 2026-12-12):
     // the framed pattern list at the left, the name and the editor's side at
     // the right, and the shared footer.
+    let footer_messages = host.footer_messages();
+    let retargets = req.retargets;
     let status = state.save_status();
     let status_text = status.text();
     let status_ink = status.color(ui.visuals());
-    let mut extra = |ui: &mut egui::Ui| {
+    let state_rc = std::rc::Rc::new(std::cell::RefCell::new(state));
+    let footer_state = state_rc.clone();
+    let mut extra = move |ui: &mut egui::Ui| {
         let scale = spatial_ui_kit::theme::current_text_scale(ui);
         // The draft's save status, in its state colour (the mock's "Not saved
-        // yet" for a new pattern). The list's own notices go in the side.
-        ui.add(
-            egui::Label::new(
-                egui::RichText::new(status_text)
-                    .size(12.0 * scale)
-                    .color(status_ink),
-            )
-            .truncate(),
-        );
+        // yet" for a new pattern). Messages follow it when the host asks for
+        // footer messages.
+        if footer_messages {
+            let mut state = footer_state.borrow_mut();
+            let mut list_notice = super::list::current_notice(ui.ctx());
+            let selected = state.newest_footer_message(retargets, list_notice.as_ref());
+            let text = if selected.is_some() {
+                footer_short_status(status)
+            } else {
+                status_text
+            };
+            footer_status_label(ui, text, status_ink, scale);
+            if let Some((kind, fingerprint)) = selected {
+                state.show_footer_message(
+                    ui,
+                    host,
+                    catalog,
+                    retargets,
+                    &mut list_notice,
+                    kind,
+                    fingerprint,
+                );
+            }
+        } else {
+            footer_status_label(ui, status_text, status_ink, scale);
+        }
     };
-    let mut list_notice = None;
     let mut areas = (egui::Rect::ZERO, egui::Rect::ZERO);
     let mut looking = false;
     let output = spatial_ui_kit::manager_window::ManagerWindow::new(
@@ -2981,7 +3548,9 @@ fn render_viewport_impl(
     })
     .footer_extra(&mut extra)
     .show(ui, |ui, body| {
-        list_notice = super::list::show(
+        let mut state_guard = state_rc.borrow_mut();
+        let state = &mut *state_guard;
+        let list_notice = super::list::show(
             ui,
             body,
             host,
@@ -2990,7 +3559,7 @@ fn render_viewport_impl(
                 selected: selected_row.as_deref(),
                 draft: draft_row.as_deref(),
             },
-            &mut state,
+            state,
             &mut events,
         );
         // One of the drawing's patterns, to look at. The editor and its draft
@@ -3003,8 +3572,13 @@ fn render_viewport_impl(
             looking = true;
             body.name(ui, &entry.name);
             let surface = host.theme().surface;
+            let notice = if footer_messages {
+                None
+            } else {
+                list_notice.as_ref()
+            };
             let save = body.side(ui, |ui| {
-                drawing_patterns::large_view(ui, entry, surface, list_notice.as_ref())
+                drawing_patterns::large_view(ui, entry, surface, notice)
             });
             if save {
                 let name = entry.name.clone();
@@ -3021,14 +3595,10 @@ fn render_viewport_impl(
             let areas = state.show(ui, host, units);
             // The notices float over the canvas's top edge, after the canvas
             // is laid out, so they never push the canvas or the preview down.
-            notices_over_canvas(
-                ui,
-                &mut state,
-                catalog,
-                req.retargets,
-                list_notice.as_ref(),
-                areas.1,
-            );
+            // With footer messages they live in the footer instead.
+            if !footer_messages {
+                notices_over_canvas(ui, state, catalog, retargets, list_notice.as_ref(), areas.1);
+            }
             areas
         });
         #[cfg(test)]
@@ -3048,6 +3618,10 @@ fn render_viewport_impl(
             unsaved: state.is_dirty(),
         }
     });
+    drop(extra);
+    let mut state = std::rc::Rc::try_unwrap(state_rc)
+        .unwrap_or_else(|_| panic!("the editor state is not shared after the window draws"))
+        .into_inner();
     if output.primary
         && !looking
         && let Some(event) = state.try_begin_apply()
@@ -3402,7 +3976,19 @@ fn geometry_color(ui: &egui::Ui, surface: egui::Color32) -> egui::Color32 {
 /// two short segments of one curve overlap at a joint, which beads every
 /// polyline into what reads as a dotted line type.
 fn geometry_tone(ui: &egui::Ui, surface: egui::Color32, strength: f32) -> egui::Color32 {
-    let (bg, fg) = (surface, ui.visuals().strong_text_color());
+    // A light surface needs a dark far end even under a dark theme, or the
+    // lines vanish into the pane. A dark surface keeps the theme's strong
+    // text color exactly as before.
+    let brightness = (u32::from(surface.r()) * 299
+        + u32::from(surface.g()) * 587
+        + u32::from(surface.b()) * 114)
+        / 1000;
+    let fg = if brightness >= 128 {
+        egui::Color32::BLACK
+    } else {
+        ui.visuals().strong_text_color()
+    };
+    let (bg, fg) = (surface, fg);
     let mix = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * strength).round() as u8;
     egui::Color32::from_rgb(
         mix(bg.r(), fg.r()),
@@ -3972,6 +4558,40 @@ mod existing_pattern_tests {
         }
     }
 
+    /// A host that asks for footer messages, with Hatch Angles as chosen.
+    struct FooterTestHost {
+        lines: Vec<LinePattern>,
+        angles: bool,
+    }
+
+    impl HatchHost for FooterTestHost {
+        fn theme(&self) -> HatchTheme {
+            test_host(false).theme()
+        }
+        fn line_patterns(&self) -> &[LinePattern] {
+            &self.lines
+        }
+        fn pattern_unit(&self) -> PatternUnit {
+            PatternUnit::Millimeters
+        }
+        fn pat_description(&self) -> &str {
+            "test host"
+        }
+        fn hatch_angles(&self) -> bool {
+            self.angles
+        }
+        fn footer_messages(&self) -> bool {
+            true
+        }
+    }
+
+    fn footer_host(angles: bool) -> FooterTestHost {
+        FooterTestHost {
+            lines: test_lines(),
+            angles,
+        }
+    }
+
     #[test]
     fn three_point_arc_runs_through_the_middle_click_either_way_round() {
         let (a, b, c) = (
@@ -4141,14 +4761,28 @@ mod existing_pattern_tests {
         // A line has two end grips and a middle one.
         assert_eq!(element_grips(&line).len(), 3);
         assert_eq!(
-            apply_grip(&line, GripKind::End, c(60.0, 20.0), c(80.0, 50.0), 100.0, 100.0),
+            apply_grip(
+                &line,
+                GripKind::End,
+                c(60.0, 20.0),
+                c(80.0, 50.0),
+                100.0,
+                100.0
+            ),
             Some(TileElement::Line {
                 p0: c(20.0, 20.0),
                 p1: c(80.0, 50.0)
             })
         );
         assert_eq!(
-            apply_grip(&line, GripKind::Mid, c(40.0, 20.0), c(40.0, 30.0), 100.0, 100.0),
+            apply_grip(
+                &line,
+                GripKind::Mid,
+                c(40.0, 20.0),
+                c(40.0, 30.0),
+                100.0,
+                100.0
+            ),
             Some(TileElement::Line {
                 p0: c(20.0, 30.0),
                 p1: c(60.0, 30.0)
@@ -4225,7 +4859,10 @@ mod existing_pattern_tests {
         else {
             panic!("a line moves to a line");
         };
-        assert!(on(p0.x(), 0.0) && on(p1.x(), w), "ends stay on left and right");
+        assert!(
+            on(p0.x(), 0.0) && on(p1.x(), w),
+            "ends stay on left and right"
+        );
         assert_eq!((p0.y(), p1.y()), (45.0, 45.0));
 
         // Bottom edge to top edge, dragged diagonally: only sideways moves.
@@ -4238,7 +4875,10 @@ mod existing_pattern_tests {
         else {
             panic!("a line moves to a line");
         };
-        assert!(on(p0.y(), 0.0) && on(p1.y(), h), "ends stay on bottom and top");
+        assert!(
+            on(p0.y(), 0.0) && on(p1.y(), h),
+            "ends stay on bottom and top"
+        );
         assert_eq!((p0.x(), p1.x()), (45.0, 45.0));
 
         // A slanted edge-to-edge line keeps both ends on their edges.
@@ -4317,6 +4957,259 @@ mod existing_pattern_tests {
         assert_eq!(state.selected, None);
         state.delete_selected();
         assert_eq!(state.tile.elements().len(), 1);
+    }
+
+    #[test]
+    fn the_ribbon_has_a_select_item_that_arms_select() {
+        let mut state = PatternEditorState::default();
+        state.set_tool(PatternEditorTool::Line);
+        let groups = state.ribbon_groups();
+        let items: Vec<&MiniRibbonItem<RibbonAction>> =
+            groups.iter().flat_map(|group| group.items.iter()).collect();
+        let select_at = items
+            .iter()
+            .position(|item| item.id == "hatch_editor.select")
+            .expect("Select item");
+        let line_at = items
+            .iter()
+            .position(|item| item.id == "hatch_editor.line")
+            .expect("Line item");
+        assert!(select_at < line_at, "Select sits left of the drawing tools");
+        let select = items[select_at];
+        assert_eq!(select.glyph, "select");
+        assert_eq!(select.label, "Select");
+        assert_eq!(select.action, RibbonAction::Tool(PatternEditorTool::Select));
+        assert!(!select.selected);
+        if let RibbonAction::Tool(tool) = select.action {
+            state.set_tool(tool);
+        }
+        assert_eq!(state.tool, PatternEditorTool::Select);
+        let groups = state.ribbon_groups();
+        let select = groups
+            .iter()
+            .flat_map(|group| group.items.iter())
+            .find(|item| item.id == "hatch_editor.select")
+            .expect("Select item");
+        assert!(select.selected, "Select shows as the armed tool");
+    }
+
+    #[test]
+    fn footer_messages_put_an_error_in_the_footer_only() {
+        let ctx = egui::Context::default();
+        ctx.set_pixels_per_point(1.0);
+        let library = library_with_tile();
+        let req = request_for(Some("Drawn Tile"), false);
+        let host = footer_host(false);
+        run_footer_frames(&ctx, &req, &library, &host, 3);
+        edit_open_state(&ctx, |state| {
+            state.error = Some("The pattern was refused.".into());
+        });
+        let out = run_footer_frames(&ctx, &req, &library, &host, 2);
+        let rows = text_rows(&out);
+        let found: Vec<_> = rows
+            .iter()
+            .filter(|(text, _, _)| text.contains("The pattern was refused."))
+            .collect();
+        assert_eq!(found.len(), 1, "{rows:?}");
+        let layout = drawn(&ctx);
+        assert!(
+            layout.parts.footer.contains_rect(found[0].1),
+            "{:?}",
+            found[0].1
+        );
+        assert!(
+            !found[0].1.intersects(layout.canvas),
+            "not over the drawing"
+        );
+        assert!(
+            !found[0].1.intersects(layout.preview),
+            "not under the settings"
+        );
+    }
+
+    #[test]
+    fn footer_messages_put_the_red_line_status_in_the_footer_only() {
+        let ctx = egui::Context::default();
+        ctx.set_pixels_per_point(1.0);
+        let library = library_with_tile();
+        let req = request_for(Some("Drawn Tile"), false);
+        let host = footer_host(true);
+        run_footer_frames(&ctx, &req, &library, &host, 3);
+        edit_open_state(&ctx, |state| {
+            state.tile = PatternTile::new_square(100.0);
+            state
+                .tile
+                .try_add(TileElement::Line {
+                    p0: Coordinate::new(10.0, 10.0),
+                    p1: Coordinate::new(79.282_032_302_755, 50.0),
+                })
+                .unwrap();
+            state.clear_history();
+            state.drop_angle_note();
+            state.refresh_untileable_lines();
+        });
+        let out = run_footer_frames(&ctx, &req, &library, &host, 2);
+        let rows = text_rows(&out);
+        let found: Vec<_> = rows
+            .iter()
+            .filter(|(text, _, _)| text.contains("cannot repeat in a hatch"))
+            .collect();
+        assert_eq!(found.len(), 1, "{rows:?}");
+        let layout = drawn(&ctx);
+        assert!(
+            layout.parts.footer.contains_rect(found[0].1),
+            "{:?}",
+            found[0].1
+        );
+        assert!(
+            !found[0].1.intersects(layout.canvas),
+            "not over the drawing"
+        );
+        let use_row: Vec<_> = rows
+            .iter()
+            .filter(|(text, _, _)| text.starts_with("Use "))
+            .collect();
+        assert_eq!(use_row.len(), 1, "{rows:?}");
+        assert!(layout.parts.footer.contains_rect(use_row[0].1));
+    }
+
+    #[test]
+    fn footer_messages_put_the_angle_note_in_the_footer_only() {
+        let ctx = egui::Context::default();
+        ctx.set_pixels_per_point(1.0);
+        let library = library_with_tile();
+        let req = request_for(Some("Drawn Tile"), false);
+        let host = footer_host(true);
+        run_footer_frames(&ctx, &req, &library, &host, 3);
+        edit_open_state(&ctx, |state| {
+            state.tile = PatternTile::new_square(100.0);
+            state.clear_history();
+            state.assists.object_snap = false;
+            state.assists.angle_snap = false;
+            state.hatch_angles = Some(HatchAngles::AfterDrawing);
+            state.set_tool(PatternEditorTool::Line);
+            state.click_tile(Coordinate::new(10.0, 10.0));
+            state.click_tile(Coordinate::new(79.282_032_302_755, 50.0));
+        });
+        let out = run_footer_frames(&ctx, &req, &library, &host, 2);
+        let rows = text_rows(&out);
+        let found: Vec<_> = rows
+            .iter()
+            .filter(|(text, _, _)| text.contains("30° became 29.7°"))
+            .collect();
+        assert_eq!(found.len(), 1, "{rows:?}");
+        let layout = drawn(&ctx);
+        assert!(
+            layout.parts.footer.contains_rect(found[0].1),
+            "{:?}",
+            found[0].1
+        );
+        assert!(
+            !found[0].1.intersects(layout.canvas),
+            "not over the drawing"
+        );
+        let put_back: Vec<_> = rows
+            .iter()
+            .filter(|(text, _, _)| text == "Put It Back")
+            .collect();
+        assert_eq!(put_back.len(), 1, "{rows:?}");
+        assert!(layout.parts.footer.contains_rect(put_back[0].1));
+    }
+
+    #[test]
+    fn footer_messages_show_one_newest_first_and_the_next_when_it_clears() {
+        let ctx = egui::Context::default();
+        ctx.set_pixels_per_point(1.0);
+        let library = library_with_tile();
+        let req = request_for(Some("Drawn Tile"), false);
+        let host = footer_host(false);
+        run_footer_frames(&ctx, &req, &library, &host, 3);
+        edit_open_state(&ctx, |state| {
+            state.error = Some("The older refusal.".into());
+        });
+        let out = run_footer_frames(&ctx, &req, &library, &host, 1);
+        assert!(visible_text(&out).contains("The older refusal."));
+        edit_open_state(&ctx, |state| {
+            state.note = Some("The newer note.".into());
+        });
+        let out = run_footer_frames(&ctx, &req, &library, &host, 1);
+        let text = visible_text(&out);
+        assert!(text.contains("The newer note."), "{text}");
+        assert!(!text.contains("The older refusal."), "only newest: {text}");
+        edit_open_state(&ctx, |state| {
+            state.note = None;
+        });
+        let out = run_footer_frames(&ctx, &req, &library, &host, 1);
+        let text = visible_text(&out);
+        assert!(text.contains("The older refusal."), "{text}");
+        assert!(!text.contains("The newer note."), "{text}");
+    }
+
+    #[test]
+    fn a_long_footer_message_keeps_three_buttons_left_of_close_at_the_narrowest_window() {
+        let ctx = egui::Context::default();
+        ctx.set_pixels_per_point(1.0);
+        let library = TestCatalog {
+            patterns: vec![FillPatternDefData {
+                name: "Solid Fill".into(),
+                def: FillPatternDef { lines: Vec::new() },
+                source_tile: None,
+                solid: true,
+                meta: Default::default(),
+            }],
+        };
+        let req = request_for(Some("Solid Fill"), false);
+        let host = footer_host(false);
+        let out = run_footer_frames_at(&ctx, &req, &library, &host, 3, egui::vec2(1060.0, 700.0));
+        let rows = text_rows(&out);
+        let footer = drawn(&ctx).parts.footer;
+        let close = text_named(&rows, "Close");
+        for label in ["New pattern", "Edit a copy", "Dismiss"] {
+            let rect = text_named(&rows, label);
+            assert!(
+                footer.contains_rect(rect),
+                "{label}: {rect:?} in {footer:?}"
+            );
+            assert!(
+                rect.right() <= close.left() + 0.5,
+                "{label} ends at {}; Close starts at {}",
+                rect.right(),
+                close.left()
+            );
+        }
+    }
+
+    #[test]
+    fn geometry_tone_keeps_a_dark_surface_and_goes_dark_on_white() {
+        let ctx = egui::Context::default();
+        ctx.set_visuals(egui::Visuals::dark());
+        let surface = egui::Color32::from_gray(30);
+        let mut before = egui::Color32::PLACEHOLDER;
+        let mut dark = egui::Color32::PLACEHOLDER;
+        let mut light = egui::Color32::PLACEHOLDER;
+        let mut preview_light = egui::Color32::PLACEHOLDER;
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            let fg = ui.visuals().strong_text_color();
+            let mix = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * 0.85).round() as u8;
+            before = egui::Color32::from_rgb(
+                mix(surface.r(), fg.r()),
+                mix(surface.g(), fg.g()),
+                mix(surface.b(), fg.b()),
+            );
+            dark = geometry_tone(ui, surface, 0.85);
+            light = geometry_tone(ui, egui::Color32::WHITE, 0.85);
+            preview_light = geometry_tone(ui, egui::Color32::WHITE, 0.6);
+        })
+        .drop_without_applying_deltas();
+        assert_eq!(dark, before);
+        assert!(
+            light.r() < 80 && light.g() < 80 && light.b() < 80,
+            "{light:?}"
+        );
+        assert!(
+            preview_light.r() < 128 && preview_light.g() < 128 && preview_light.b() < 128,
+            "{preview_light:?}"
+        );
     }
 
     #[test]
@@ -4817,6 +5710,52 @@ mod existing_pattern_tests {
                 TileUnitPreference::Centimeters,
             );
         }))
+    }
+
+    fn run_footer_frames(
+        ctx: &egui::Context,
+        request: &HatchEditorRequest,
+        library: &TestCatalog,
+        host: &dyn HatchHost,
+        frames: usize,
+    ) -> egui::FullOutput {
+        run_footer_frames_at(ctx, request, library, host, frames, MOCK_SCREEN)
+    }
+
+    fn run_footer_frames_at(
+        ctx: &egui::Context,
+        request: &HatchEditorRequest,
+        library: &TestCatalog,
+        host: &dyn HatchHost,
+        frames: usize,
+        screen_size: egui::Vec2,
+    ) -> egui::FullOutput {
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, screen_size);
+        spatial_ui_kit::theme::apply_text_scale(ctx, spatial_ui_kit::theme::TextScale::default());
+        let mut out = None;
+        for frame in 0..frames {
+            out = Some(spatial_ui_kit::layout_output(ctx.run_ui(
+                egui::RawInput {
+                    time: Some(frame as f64 / 60.0),
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| {
+                    render_viewport(ui, request, host, library, TileUnitPreference::Centimeters);
+                },
+            )));
+        }
+        out.expect("at least one frame")
+    }
+
+    fn edit_open_state(ctx: &egui::Context, edit: impl FnOnce(&mut PatternEditorState)) {
+        ctx.data_mut(|data| {
+            let id = egui::Id::unique(SESSION_ID);
+            if let Some((key, mut state)) = data.get_temp::<(String, PatternEditorState)>(id) {
+                edit(&mut state);
+                data.insert_temp(id, (key, state));
+            }
+        });
     }
 
     /// SDB TASK-488 step 6: the pattern list's List / Thumbnails choice is the
@@ -5473,7 +6412,11 @@ mod existing_pattern_tests {
                 egui::RawInput {
                     time: Some(frame as f64 / 60.0),
                     screen_rect: Some(screen),
-                    events: if frame == 0 { events.clone() } else { Vec::new() },
+                    events: if frame == 0 {
+                        events.clone()
+                    } else {
+                        Vec::new()
+                    },
                     ..Default::default()
                 },
                 |ui| {
@@ -5561,7 +6504,8 @@ mod existing_pattern_tests {
             side
         );
         assert!(
-            drawn.canvas.top() >= side.top() + 13.5 && drawn.canvas.bottom() <= side.bottom() - 13.5,
+            drawn.canvas.top() >= side.top() + 13.5
+                && drawn.canvas.bottom() <= side.bottom() - 13.5,
             "the canvas sits 14 inside the side: {:?} in {:?}",
             drawn.canvas,
             side

@@ -218,10 +218,7 @@ fn explain(ui: &mut egui::Ui, steps: Option<(i32, i32)>, tile: (f64, f64)) {
 fn pitch_picture(ui: &mut egui::Ui, over: i32, up: i32, tile: (f64, f64)) {
     // A level or upright line still gets a tile to stand in.
     let (columns, rows) = (over.abs().max(1), up.max(1));
-    let (wide, high) = (
-        f64::from(columns) * tile.0,
-        f64::from(rows) * tile.1,
-    );
+    let (wide, high) = (f64::from(columns) * tile.0, f64::from(rows) * tile.1);
     let scale = (f64::from(PITCH_SIZE.x) / wide).min(f64::from(PITCH_SIZE.y) / high);
     let size = egui::vec2((wide * scale) as f32, (high * scale) as f32);
     let font = egui::TextStyle::Body.resolve(ui.style());
@@ -271,7 +268,7 @@ fn pitch_picture(ui: &mut egui::Ui, over: i32, up: i32, tile: (f64, f64)) {
 }
 
 /// The suggested answer: the blue of the window's own Apply, at row height.
-fn suggested_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
+pub(super) fn suggested_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
     let (rect, _) = ui.allocate_exact_size(row_button_size(ui, label), egui::Sense::hover());
     // The kit letters this button at 20 sketch units. Scaled, so that they come
     // out at the size of the row button beside it.
@@ -296,6 +293,32 @@ fn red_line_text(count: usize, held: bool, turn: Option<(f64, f64)>) -> String {
         (n, false) => format!("{n} lines have angles that cannot repeat in a hatch."),
         (n, true) => format!("{n} lines have angles that cannot repeat in a hatch, and they cannot turn without breaking a joint. Move their ends, or draw them again."),
     }
+}
+
+/// The label of the red-line status's main button.
+fn red_line_action_label(turn: Option<(f64, f64)>) -> String {
+    match turn {
+        Some((old, new)) => format!("Use {}", angle_pair(old, new).1),
+        None => "Adjust Them".into(),
+    }
+}
+
+/// What the footer shows for the red-line status, with Hatch Angles on.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct RedLineView {
+    pub(super) text: String,
+    pub(super) turn: Option<(f64, f64)>,
+    pub(super) action: Option<String>,
+    pub(super) why_angle: Option<f64>,
+}
+
+/// What the footer shows for the angle note.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct AngleNoteView {
+    pub(super) text: String,
+    pub(super) labels: [String; 2],
+    pub(super) proposal: bool,
+    pub(super) why_angle: f64,
 }
 
 impl PatternEditorState {
@@ -398,8 +421,93 @@ impl PatternEditorState {
     /// Called when something else changed the tile this frame, such as a line
     /// type. "Put It Back" would undo that instead, so its note goes.
     pub(super) fn close_note_of_made_move(&mut self) {
-        if self.angle_note.as_ref().is_some_and(|n| n.proposal.is_none()) {
+        if self
+            .angle_note
+            .as_ref()
+            .is_some_and(|n| n.proposal.is_none())
+        {
             self.angle_note = None;
+        }
+    }
+
+    /// The red-line status as data for the footer, `None` when there is no
+    /// message to show.
+    pub(super) fn red_line_view(&mut self) -> Option<RedLineView> {
+        let count = self.resize_invalid_lines.len();
+        let proposed = self
+            .angle_note
+            .as_ref()
+            .is_some_and(|note| note.proposal.is_some());
+        // A proposal says all this beside the line. Once is enough.
+        if count == 0 || proposed || self.is_resizing() {
+            return None;
+        }
+        let turn = self.turn_of_the_only_red_line();
+        let held = turn.is_none()
+            && (count == 1
+                || self
+                    .resize_invalid_lines
+                    .iter()
+                    .all(|line| self.held_lines.contains(line)));
+        let text = red_line_text(count, held, turn);
+        let action = (!held).then(|| red_line_action_label(turn));
+        let why_angle = self
+            .angle_note
+            .as_ref()
+            .map(|note| note.new_angle)
+            .or(turn.map(|(_, new)| new));
+        Some(RedLineView {
+            text,
+            turn,
+            action,
+            why_angle,
+        })
+    }
+
+    /// The red-line status's main button: adjust the red lines, and take the
+    /// proposed move when the button named the angle.
+    pub(super) fn apply_red_line_action(&mut self, turn: Option<(f64, f64)>) {
+        self.record_step();
+        self.adjust_lines(self.resize_invalid_lines.clone());
+        if turn.is_some() {
+            // The button named the angle, so its click is the yes.
+            self.make_proposed_move();
+        }
+    }
+
+    /// The angle note as data for the footer, `None` when there is no note.
+    pub(super) fn angle_note_view(&mut self) -> Option<AngleNoteView> {
+        let note = self.angle_note.clone()?;
+        let has_line = self
+            .tile
+            .elements()
+            .get(note.index)
+            .and_then(TileElement::endpoints)
+            .is_some();
+        if !has_line {
+            self.angle_note = None;
+            return None;
+        }
+        Some(AngleNoteView {
+            text: note.text(),
+            labels: note.labels(),
+            proposal: note.proposal.is_some(),
+            why_angle: note.new_angle,
+        })
+    }
+
+    /// A press of the angle note's `which` button from the footer. OK on a
+    /// note whose move was already made closes the note.
+    pub(super) fn press_angle_note(&mut self, which: usize) {
+        if which == 0
+            && self
+                .angle_note
+                .as_ref()
+                .is_some_and(|note| note.proposal.is_none())
+        {
+            self.drop_angle_note();
+        } else {
+            self.answer_angle_note(Some(which));
         }
     }
 
@@ -425,37 +533,28 @@ impl PatternEditorState {
                     .iter()
                     .all(|line| self.held_lines.contains(line)));
         ui.label(
-            egui::RichText::new(red_line_text(count, held, turn))
-                .color(ui.visuals().text_color()),
+            egui::RichText::new(red_line_text(count, held, turn)).color(ui.visuals().text_color()),
         );
         ui.add_space(4.0);
         if held {
-            self.why_open ^= row_button(ui, "Why?").clicked();
+            self.why_open ^= row_button(ui, WHY_LABEL).clicked();
             if self.angle_note.is_none() {
                 self.show_why(ui, None);
             }
             return;
         }
-        let label = match turn {
-            Some((old, new)) => format!("Use {}", angle_pair(old, new).1),
-            None => "Adjust Them".into(),
-        };
+        let label = red_line_action_label(turn);
         let mut adjust = false;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             adjust = suggested_button(ui, &label).clicked();
-            self.why_open ^= row_button(ui, "Why?").clicked();
+            self.why_open ^= row_button(ui, WHY_LABEL).clicked();
         });
         if self.angle_note.is_none() {
             self.show_why(ui, turn.map(|(_, new)| new));
         }
         if adjust {
-            self.record_step();
-            self.adjust_lines(self.resize_invalid_lines.clone());
-            if turn.is_some() {
-                // The button named the angle, so its click is the yes.
-                self.make_proposed_move();
-            }
+            self.apply_red_line_action(turn);
         }
     }
 
@@ -468,6 +567,50 @@ impl PatternEditorState {
         }
     }
 
+    /// The reason in a small popup just above the footer's Why? button.
+    pub(super) fn show_why_popup(
+        &self,
+        ctx: &egui::Context,
+        anchor: egui::Rect,
+        angle: Option<f64>,
+    ) {
+        if !self.why_open {
+            return;
+        }
+        let id = egui::Id::unique("pattern_editor_footer_why");
+        let width = 280.0;
+        // Last frame's size; the first frame guesses.
+        let measured = ctx
+            .memory(|memory| memory.area_rect(id))
+            .map_or(egui::vec2(width, 120.0), |rect| rect.size());
+        let screen = ctx.content_rect();
+        let mut pos = egui::pos2(anchor.left(), anchor.top() - 6.0 - measured.y);
+        pos.x = pos.x.clamp(
+            screen.left(),
+            (screen.right() - measured.x).max(screen.left()),
+        );
+        pos.y = pos.y.clamp(
+            screen.top(),
+            (screen.bottom() - measured.y).max(screen.top()),
+        );
+        let size = (self.tile.width, self.tile.height);
+        egui::Area::new(id)
+            .order(spatial_ui_kit::layers::Layer::Floating.order())
+            .fixed_pos(pos)
+            .show(ctx, |ui| {
+                let visuals = ui.visuals().clone();
+                egui::Frame::new()
+                    .fill(visuals.window_fill)
+                    .stroke(visuals.window_stroke)
+                    .corner_radius(egui::CornerRadius::same(8))
+                    .inner_margin(egui::Margin::same(10))
+                    .show(ui, |ui| {
+                        ui.set_width(width);
+                        explain(ui, angle.and_then(|a| steps_at(a, size)), size);
+                    });
+            });
+    }
+
     /// The angle of the one red line, and the one it can take. `None` for
     /// several lines, or for one that cannot turn. Worked out once for each
     /// tile, since the status line asks on every frame.
@@ -475,7 +618,11 @@ impl PatternEditorState {
         let [line] = self.resize_invalid_lines[..] else {
             return None;
         };
-        if self.red_line_turn.as_ref().is_none_or(|(t, _)| *t != self.tile) {
+        if self
+            .red_line_turn
+            .as_ref()
+            .is_none_or(|(t, _)| *t != self.tile)
+        {
             let turn = match fit_lines_to_repeat(&self.tile, &[line]) {
                 RepeatFit::Fitted { turns, .. } => turns
                     .iter()
@@ -564,9 +711,7 @@ impl PatternEditorState {
         let dot = f64::from(PREVIEW_DOT) / points_per_mm;
         for (def, ink) in [&repeat.good, &repeat.broken].into_iter().zip(inks) {
             let stroke = egui::Stroke::new(LINE_WIDTH, ink);
-            for (a, b) in
-                segments_in_square(def, corner, size, dot, PREVIEW_SEGMENTS_PER_FAMILY)
-            {
+            for (a, b) in segments_in_square(def, corner, size, dot, PREVIEW_SEGMENTS_PER_FAMILY) {
                 painter.line_segment([to_screen(a), to_screen(b)], stroke);
             }
         }
@@ -603,6 +748,9 @@ impl PatternEditorState {
         canvas: egui::Rect,
         tile_rect: egui::Rect,
     ) {
+        if self.footer_messages {
+            return;
+        }
         let Some(note) = self.angle_note.clone() else {
             return;
         };
@@ -665,7 +813,7 @@ impl PatternEditorState {
                             if row_button(ui, &labels[1]).clicked() {
                                 pressed = Some(1);
                             }
-                            if row_button(ui, "Why?").clicked() {
+                            if row_button(ui, WHY_LABEL).clicked() {
                                 self.why_open = !self.why_open;
                                 ui.ctx().request_repaint();
                             }
@@ -946,10 +1094,7 @@ mod tests {
         assert_eq!(state.angle_note, None);
         let ctx = egui::Context::default();
         let shown = frame(&ctx, &mut state, true, vec![]);
-        assert!(
-            shown.contains("cannot turn without"),
-            "{shown}"
-        );
+        assert!(shown.contains("cannot turn without"), "{shown}");
         assert!(!shown.contains("Adjust") && !shown.contains("Use "));
         // It still says so later, when no adjustment has just been tried.
         state.click_tile(Coordinate::new(40.0, 90.0));
@@ -1263,7 +1408,10 @@ mod tests {
             })
             .collect();
         assert_eq!(texts.len(), 2);
-        assert!((texts[0].width() - texts[1].width()).abs() < 1.0, "{texts:?}");
+        assert!(
+            (texts[0].width() - texts[1].width()).abs() < 1.0,
+            "{texts:?}"
+        );
         assert!(rect.contains_rect(texts[0]));
     }
 
@@ -1376,9 +1524,10 @@ mod tests {
             out.shapes
                 .iter()
                 .find_map(|s| match &s.shape {
-                    egui::Shape::LineSegment { points: [a, b], stroke } if stroke.color == ink => {
-                        Some(*b - *a)
-                    }
+                    egui::Shape::LineSegment {
+                        points: [a, b],
+                        stroke,
+                    } if stroke.color == ink => Some(*b - *a),
                     _ => None,
                 })
                 .unwrap()
@@ -1445,10 +1594,14 @@ mod tests {
         ] {
             let line = [egui::pos2(a.0, a.1), egui::pos2(b.0, b.1)];
             let card = note_place(line, tall, bounds);
-            assert!(bounds.contains_rect(card) && !crosses(card, line), "{card:?}");
+            assert!(
+                bounds.contains_rect(card) && !crosses(card, line),
+                "{card:?}"
+            );
         }
         // Too small for the note: still no panic.
-        note_place([bounds.min, bounds.max],
+        note_place(
+            [bounds.min, bounds.max],
             size,
             egui::Rect::from_min_size(bounds.min, egui::vec2(50.0, 20.0)),
         );

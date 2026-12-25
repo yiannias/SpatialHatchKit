@@ -148,6 +148,18 @@ pub fn set_notice(ctx: &egui::Context, result: Result<String, String>) {
     store(ctx, state);
 }
 
+/// Clears the list's notice, when the footer message showing it is dismissed.
+pub(super) fn clear_notice(ctx: &egui::Context) {
+    let mut state = load(ctx);
+    state.notice = None;
+    store(ctx, state);
+}
+
+/// The list's current notice, for a host that shows messages in the footer.
+pub(super) fn current_notice(ctx: &egui::Context) -> Option<Result<String, String>> {
+    load(ctx).notice
+}
+
 // ---------------------------------------------------------------------------
 // Drawing
 // ---------------------------------------------------------------------------
@@ -476,9 +488,14 @@ pub(super) fn show(
                     "A saved pattern keeps its name. Copy it to make one under a new name.".into(),
                 ));
             }
-            ListEvent::Duplicate(name) => {
-                request(&mut st, SwitchTarget::Copy(name), dirty, session, now, events)
-            }
+            ListEvent::Duplicate(name) => request(
+                &mut st,
+                SwitchTarget::Copy(name),
+                dirty,
+                session,
+                now,
+                events,
+            ),
             ListEvent::Delete(name) => begin_delete(&mut st, &name),
             ListEvent::RenameRefused(..)
             | ListEvent::ViewModeChanged(_)
@@ -953,7 +970,13 @@ mod tests {
                 ..Default::default()
             };
             let mut frame = ctx.run_ui(input, |ui| {
-                prompts(ui.ctx(), &mut st, &mut editor, &mut events, &NamedQuestionHost);
+                prompts(
+                    ui.ctx(),
+                    &mut st,
+                    &mut editor,
+                    &mut events,
+                    &NamedQuestionHost,
+                );
             });
             text = painted_text(&frame.shapes);
             frame.textures_delta.clear();

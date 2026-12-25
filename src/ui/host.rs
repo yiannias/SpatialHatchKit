@@ -286,6 +286,13 @@ pub trait HatchHost {
         false
     }
 
+    /// Whether editor and list messages show in the window's footer instead of
+    /// over the drawing and under the settings at the left. The default is no,
+    /// so nothing changes for a host that does not ask.
+    fn footer_messages(&self) -> bool {
+        false
+    }
+
     /// Draws the grid snap, object snap, and ortho toggles, for an editor whose
     /// fourth one is the Hatch Angles choice. Same rules as
     /// [`Self::drawing_assist_caps`]. The default draws plain labels.
@@ -520,10 +527,17 @@ mod tests {
 
         let ctx = Context::default();
         let painter = Painter::new(ctx.clone(), egui::LayerId::background(), Rect::EVERYTHING);
-        assert!(!host.glyph(&painter, &ctx, Rect::EVERYTHING, "no.such.key", Color32::WHITE));
+        assert!(!host.glyph(
+            &painter,
+            &ctx,
+            Rect::EVERYTHING,
+            "no.such.key",
+            Color32::WHITE
+        ));
         assert!(!host.paint_thumbnail(&painter, Rect::EVERYTHING, &entry()));
         assert_eq!(host.delete_blocker("Test"), None);
         assert!(!host.can_export_dwg());
+        assert!(!host.footer_messages());
         assert!(!host.can_import_dwg());
         let error = host
             .import_dwg(std::path::Path::new("sample.dwg"))
