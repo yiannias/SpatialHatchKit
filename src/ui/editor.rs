@@ -477,6 +477,10 @@ fn seeded_drawing_assists(ctx: &egui::Context) -> DrawingAssists {
 pub struct PatternEditorState {
     session_id: u64,
     saved: Option<(String, PatternTile, f64)>,
+    /// The name, tile and chord tolerance sent with the Apply in flight, so
+    /// going back to the last saved version while it waits still counts as
+    /// unsaved.
+    submitted: Option<(String, PatternTile, f64)>,
     document_name: Option<String>,
     selected: Vec<usize>,
     /// The element newly drawn and highlighted by `add_one`, while that
@@ -784,6 +788,7 @@ impl PatternEditorState {
         Self {
             session_id: NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed),
             saved: None,
+            submitted: None,
             document_name: None,
             selected: Vec::new(),
             selection_highlight: None,
@@ -1107,9 +1112,11 @@ impl PatternEditorState {
     /// Whether the draft differs from what was last applied (or loaded). The
     /// pattern list asks before it throws such a draft away.
     pub fn is_dirty(&self) -> bool {
-        self.saved.as_ref().is_none_or(|(name, tile, tolerance)| {
+        let differs = |(name, tile, tolerance): &(String, PatternTile, f64)| {
             *name != self.name || *tile != self.tile || *tolerance != self.chord_tolerance_mm
-        })
+        };
+        self.saved.as_ref().is_none_or(differs)
+            || (self.apply_in_flight && self.submitted.as_ref().is_some_and(differs))
     }
 
     /// True while an Apply request is still running.
@@ -1135,6 +1142,11 @@ impl PatternEditorState {
     /// The Apply event for the current draft; marks it in flight.
     pub(super) fn begin_apply(&mut self) -> crate::ui::HatchEvent {
         self.apply_in_flight = true;
+        self.submitted = Some((
+            self.name.clone(),
+            self.tile.clone(),
+            self.chord_tolerance_mm,
+        ));
         self.apply_event()
     }
 
@@ -7973,6 +7985,45 @@ mod existing_pattern_tests {
         assert_eq!(tile, &changed);
     }
 
+    /// Going back to the saved version while an Apply is in flight is still
+    /// unsaved: closing asks first instead of discarding the incoming save.
+    #[test]
+    fn going_back_to_the_saved_version_during_an_apply_is_still_dirty() {
+        let ctx = egui::Context::default();
+        let library = library_with_tile();
+        let mut time = 0.0;
+        let req = request_for(Some("Drawn Tile"), false);
+        settle_list(&ctx, &req, &library, &mut time, 3);
+        let saved_tile = state(&ctx).tile.clone();
+        make_dirty(&ctx);
+        let (out, _) = frame_with(&ctx, &req, &library, &mut time, Vec::new());
+        let apply = text_center(&out, "Apply");
+        out.drop_without_applying_deltas();
+        let asked = click_at(&ctx, &req, &library, &mut time, apply);
+        assert!(
+            asked
+                .iter()
+                .any(|event| matches!(event, HatchEvent::Apply { .. })),
+            "Apply was sent: {asked:?}"
+        );
+        assert!(state(&ctx).apply_in_flight());
+        // The person undoes or Resets to the saved tile before the answer.
+        edit_open_state(&ctx, |draft| draft.tile = saved_tile);
+        let draft = state(&ctx);
+        assert_eq!(
+            draft.tile,
+            *library.patterns[0].source_tile.as_ref().unwrap()
+        );
+        assert!(
+            draft.is_dirty(),
+            "the submitted tile differs from the draft, so it is still unsaved"
+        );
+        assert!(
+            !request_close(&ctx),
+            "the incoming save would be lost: ask first"
+        );
+    }
+
     #[test]
     fn closing_with_unsaved_changes_asks_and_a_clean_editor_closes() {
         let ctx = egui::Context::default();
@@ -8565,6 +8616,58 @@ mod existing_pattern_tests {
             );
             press_key(&ctx, &req, &library, &mut time, egui::Key::Escape);
         }
+    }
+
+    /// A draft cannot be renamed while its Apply waits for an answer: the edit
+    /// box stays open with the reason, and the name sent is kept.
+    #[test]
+    fn a_rename_is_refused_while_an_apply_is_in_flight() {
+        let ctx = egui::Context::default();
+        let library = library_with_tile();
+        let mut time = 0.0;
+        let req = request_for(None, false);
+        settle_list(&ctx, &req, &library, &mut time, 3);
+        edit_open_state(&ctx, |draft| draft.tile = PatternTile::new_square(25.0));
+        let original = state(&ctx).name;
+        let (out, _) = frame_with(&ctx, &req, &library, &mut time, Vec::new());
+        let apply = text_center(&out, "Apply");
+        out.drop_without_applying_deltas();
+        let asked = click_at(&ctx, &req, &library, &mut time, apply);
+        assert!(
+            asked
+                .iter()
+                .any(|event| matches!(event, HatchEvent::Apply { .. })),
+            "Apply was sent: {asked:?}"
+        );
+        assert!(state(&ctx).apply_in_flight());
+        spatial_ui_kit::style_list::start_rename(
+            &ctx,
+            crate::ui::list::RENAME_KEY,
+            &original,
+        );
+        settle_list(&ctx, &req, &library, &mut time, 3);
+        frame_with(
+            &ctx,
+            &req,
+            &library,
+            &mut time,
+            vec![egui::Event::Text("Zebra".into())],
+        )
+        .0
+        .drop_without_applying_deltas();
+        press_key(&ctx, &req, &library, &mut time, egui::Key::Enter);
+        assert_eq!(state(&ctx).name, original, "the rename must be refused");
+        assert!(spatial_ui_kit::style_list::rename_is_open(
+            &ctx,
+            crate::ui::list::RENAME_KEY
+        ));
+        let (out, _) = frame_with(&ctx, &req, &library, &mut time, Vec::new());
+        assert!(
+            visible_text(&out).contains("Still saving. Try again in a moment."),
+            "{}",
+            visible_text(&out)
+        );
+        out.drop_without_applying_deltas();
     }
 
     /// Copy opens a draft of the pattern and starts renaming its row at once.

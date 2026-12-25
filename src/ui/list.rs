@@ -338,9 +338,13 @@ pub(super) fn show(
 
     let draft = input.draft;
     let allowed = |name: &str| Some(name) != draft;
+    let apply_in_flight = editor.apply_in_flight();
     // The same rule as the style managers: not empty, and not another pattern's
     // name (case-insensitively; the draft itself may change case).
     let validate = |original: &str, new: &str| {
+        if apply_in_flight {
+            return Err("Still saving. Try again in a moment.".to_owned());
+        }
         if new.trim().is_empty() {
             return Err("A name cannot be empty".to_owned());
         }
