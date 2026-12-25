@@ -522,7 +522,11 @@ mod tests {
             assert_eq!(rig.click(button, 0), vec![], "{button}");
         }
         assert!(rig.shows(NOTE));
-        assert!(!rig.shows(".pat file…") && !rig.shows("AutoCAD pattern (.pat)…"));
+        assert!(!rig.shows(".pat  AutoCAD hatch pattern"), "no export menu");
+        // It is there for a pattern in the editor.
+        rig.click("Mine", 0);
+        rig.click("Export to…", 0);
+        assert!(rig.shows(".pat  AutoCAD hatch pattern"));
     }
 
     #[test]
@@ -562,6 +566,7 @@ mod tests {
         // The row of the pattern being edited brings its draft back.
         assert_eq!(rig.click("Mine", 0), vec![]);
         assert!(!rig.shows(NOTE) && rig.shows(unsaved));
+        assert!(!rig.shows("Discard"), "nothing to ask");
     }
 
     #[test]
