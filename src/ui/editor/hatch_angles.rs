@@ -187,8 +187,9 @@ pub(super) fn cannot_repeat_mark(
 /// Why a line had to turn, in one sentence (Chris, December 24, 2026: roof
 /// pitch is what makes it clear).
 const WHY: &str = "It works like roof pitch: a hatch can hold a slant only if it goes a whole number of tiles over and a whole number up. We use up to 12.";
-/// The most room the roof pitch picture takes, in points.
-const PITCH_SIZE: egui::Vec2 = egui::vec2(150.0, 84.0);
+/// The most room the roof pitch picture takes, in points. The left column is
+/// short, and the note would cover the line it is about.
+const PITCH_SIZE: egui::Vec2 = egui::vec2(120.0, 48.0);
 
 /// How a line at `angle` crosses whole tiles.
 fn steps_at(angle: f64, tile: (f64, f64)) -> Option<(i32, i32)> {
@@ -204,10 +205,10 @@ fn tiles_over(over: i32) -> String {
 /// The explanation: a picture of the slant across whole tiles, where there is
 /// one line to show, and the sentence.
 fn explain(ui: &mut egui::Ui, steps: Option<(i32, i32)>, tile: (f64, f64)) {
-    ui.add_space(6.0);
+    ui.add_space(4.0);
     if let Some((over, up)) = steps {
         pitch_picture(ui, over, up, tile);
-        ui.add_space(4.0);
+        ui.add_space(2.0);
     }
     ui.label(WHY);
 }
@@ -226,7 +227,7 @@ fn pitch_picture(ui: &mut egui::Ui, over: i32, up: i32, tile: (f64, f64)) {
     let font = egui::TextStyle::Body.resolve(ui.style());
     let line = font.size + 4.0;
     let (rect, _) = ui.allocate_exact_size(
-        egui::vec2(ui.available_width(), size.y + line),
+        egui::vec2(ui.available_width(), size.y.max(2.0 * line)),
         egui::Sense::hover(),
     );
     let grid = egui::Rect::from_min_size(rect.min, size);
@@ -254,20 +255,19 @@ fn pitch_picture(ui: &mut egui::Ui, over: i32, up: i32, tile: (f64, f64)) {
     let ink = ui.visuals().strong_text_color();
     painter.line_segment([start, end], egui::Stroke::new(2.0, ink));
     let words = ui.visuals().text_color();
-    painter.text(
-        grid.left_bottom() + egui::vec2(0.0, 3.0),
-        egui::Align2::LEFT_TOP,
-        tiles_over(over),
-        font.clone(),
-        words,
-    );
-    painter.text(
-        grid.right_center() + egui::vec2(8.0, 0.0),
-        egui::Align2::LEFT_CENTER,
-        format!("{up} up"),
-        font,
-        words,
-    );
+    // Beside the picture, which leaves the sentence room below it.
+    for (row, count) in [tiles_over(over), format!("{up} up")]
+        .into_iter()
+        .enumerate()
+    {
+        painter.text(
+            grid.right_top() + egui::vec2(10.0, row as f32 * line),
+            egui::Align2::LEFT_TOP,
+            count,
+            font.clone(),
+            words,
+        );
+    }
 }
 
 /// The suggested answer: the blue of the window's own Apply, at row height.
@@ -405,6 +405,9 @@ impl PatternEditorState {
 
     /// The status line about red lines, and the button that adjusts them.
     pub(super) fn red_line_status(&mut self, ui: &mut egui::Ui) {
+        if let Some(angle) = self.angle_note.as_ref().map(|note| note.new_angle) {
+            self.show_why(ui, Some(angle));
+        }
         let count = self.resize_invalid_lines.len();
         let proposed = self
             .angle_note
@@ -427,7 +430,10 @@ impl PatternEditorState {
         );
         ui.add_space(4.0);
         if held {
-            self.why_button(ui);
+            self.why_open ^= row_button(ui, "Why?").clicked();
+            if self.angle_note.is_none() {
+                self.show_why(ui, None);
+            }
             return;
         }
         let label = match turn {
@@ -440,9 +446,8 @@ impl PatternEditorState {
             adjust = suggested_button(ui, &label).clicked();
             self.why_open ^= row_button(ui, "Why?").clicked();
         });
-        if self.why_open {
-            let size = (self.tile.width, self.tile.height);
-            explain(ui, turn.and_then(|(_, new)| steps_at(new, size)), size);
+        if self.angle_note.is_none() {
+            self.show_why(ui, turn.map(|(_, new)| new));
         }
         if adjust {
             self.record_step();
@@ -454,11 +459,12 @@ impl PatternEditorState {
         }
     }
 
-    /// The explanation's own button, where there is nothing to adjust.
-    fn why_button(&mut self, ui: &mut egui::Ui) {
-        self.why_open ^= row_button(ui, "Why?").clicked();
+    /// The reason, while it is asked for. `angle` is the one line's new angle,
+    /// where there is one to show.
+    fn show_why(&self, ui: &mut egui::Ui, angle: Option<f64>) {
         if self.why_open {
-            explain(ui, None, (self.tile.width, self.tile.height));
+            let size = (self.tile.width, self.tile.height);
+            explain(ui, angle.and_then(|a| steps_at(a, size)), size);
         }
     }
 
@@ -610,7 +616,7 @@ impl PatternEditorState {
             return;
         };
         let at = |p| model_to_screen(tile_rect, self.tile.width, self.tile.height, p);
-        let line = egui::Rect::from_two_pos(at(p0), at(p1));
+        let line = [at(p0), at(p1)];
         let id = egui::Id::unique("pattern_editor_angle_note");
         // Last frame's size; the first frame guesses.
         let size = ctx
@@ -622,7 +628,7 @@ impl PatternEditorState {
         );
         let card = note_place(line, size, bounds);
         let ink = ctx.global_style().visuals.warn_fg_color;
-        let toward = line.center();
+        let toward = line[0].lerp(line[1], 0.5);
         let edge = card.clamp(toward);
         if !card.contains(toward) {
             // Up to the "!" mark, where the line has one.
@@ -664,10 +670,6 @@ impl PatternEditorState {
                                 ui.ctx().request_repaint();
                             }
                         });
-                        if self.why_open {
-                            let size = (self.tile.width, self.tile.height);
-                            explain(ui, steps_at(note.new_angle, size), size);
-                        }
                     });
             });
         self.answer_angle_note(pressed);
@@ -692,15 +694,41 @@ impl PatternEditorState {
     }
 }
 
-/// Where the note goes: above its line, else below, else beside it, always
-/// inside `bounds`.
-fn note_place(line: egui::Rect, size: egui::Vec2, bounds: egui::Rect) -> egui::Rect {
-    let center = line.center();
+/// Whether the segment comes within `card`.
+fn crosses(card: egui::Rect, [a, b]: [egui::Pos2; 2]) -> bool {
+    // The part of the segment between each pair of sides, narrowed twice.
+    let (mut from, mut to) = (0.0_f32, 1.0_f32);
+    for (start, step, low, high) in [
+        (a.x, b.x - a.x, card.left(), card.right()),
+        (a.y, b.y - a.y, card.top(), card.bottom()),
+    ] {
+        if step.abs() < 1e-6 {
+            if start < low || start > high {
+                return false;
+            }
+        } else {
+            let (p, q) = ((low - start) / step, (high - start) / step);
+            from = from.max(p.min(q));
+            to = to.min(p.max(q));
+        }
+    }
+    from <= to
+}
+
+/// Where the note goes: above its line, else below, else beside it, else in
+/// the first corner the line leaves free. Always inside `bounds`.
+fn note_place(line: [egui::Pos2; 2], size: egui::Vec2, bounds: egui::Rect) -> egui::Rect {
+    let around = egui::Rect::from_two_pos(line[0], line[1]);
+    let center = around.center();
     let spots = [
-        egui::pos2(center.x - size.x / 2.0, line.top() - NOTE_GAP - size.y),
-        egui::pos2(center.x - size.x / 2.0, line.bottom() + NOTE_GAP),
-        egui::pos2(line.right() + NOTE_GAP, center.y - size.y / 2.0),
-        egui::pos2(line.left() - NOTE_GAP - size.x, center.y - size.y / 2.0),
+        egui::pos2(center.x - size.x / 2.0, around.top() - NOTE_GAP - size.y),
+        egui::pos2(center.x - size.x / 2.0, around.bottom() + NOTE_GAP),
+        egui::pos2(around.right() + NOTE_GAP, center.y - size.y / 2.0),
+        egui::pos2(around.left() - NOTE_GAP - size.x, center.y - size.y / 2.0),
+        bounds.right_bottom(),
+        bounds.left_top(),
+        bounds.right_top(),
+        bounds.left_bottom(),
     ];
     let inside = |min: egui::Pos2| {
         let most = (bounds.max - size).max(bounds.min);
@@ -709,7 +737,7 @@ fn note_place(line: egui::Rect, size: egui::Vec2, bounds: egui::Rect) -> egui::R
     spots
         .into_iter()
         .map(inside)
-        .find(|card| !card.intersects(line.expand(2.0)))
+        .find(|card| !crosses(card.expand(2.0), line))
         .unwrap_or_else(|| inside(spots[2]))
 }
 
@@ -1374,6 +1402,19 @@ mod tests {
     }
 
     #[test]
+    fn a_segment_crosses_a_card_only_where_they_meet() {
+        let card = egui::Rect::from_min_max(egui::pos2(10.0, 10.0), egui::pos2(20.0, 20.0));
+        let seg = |a: f32, b: f32, c: f32, d: f32| [egui::pos2(a, b), egui::pos2(c, d)];
+        assert!(crosses(card, seg(0.0, 0.0, 30.0, 30.0)));
+        assert!(crosses(card, seg(12.0, 12.0, 14.0, 13.0)), "all inside");
+        assert!(crosses(card, seg(15.0, 0.0, 15.0, 30.0)), "upright");
+        assert!(!crosses(card, seg(0.0, 15.0, 5.0, 15.0)), "stops short");
+        assert!(!crosses(card, seg(25.0, 0.0, 25.0, 30.0)));
+        // The box around it covers the card's corner, and it passes by.
+        assert!(!crosses(card, seg(0.0, 18.0, 18.0, 0.0)));
+    }
+
+    #[test]
     fn the_note_keeps_clear_of_its_line_and_inside_the_canvas() {
         let bounds = egui::Rect::from_min_size(egui::pos2(100.0, 100.0), egui::vec2(600.0, 500.0));
         let size = egui::vec2(236.0, 96.0);
@@ -1383,14 +1424,24 @@ mod tests {
             ((350.0, 110.0), (360.0, 590.0)),
             ((690.0, 110.0), (680.0, 590.0)),
         ] {
-            let line = egui::Rect::from_two_pos(egui::pos2(a.0, a.1), egui::pos2(b.0, b.1));
+            let line = [egui::pos2(a.0, a.1), egui::pos2(b.0, b.1)];
             let card = note_place(line, size, bounds);
             assert!(bounds.contains_rect(card), "{card:?}");
-            assert!(!card.intersects(line), "{card:?} on {line:?}");
+            assert!(!crosses(card, line), "{card:?} on {line:?}");
+        }
+        // A long slant leaves a corner free for a tall note, whichever way it
+        // leans.
+        let tall = egui::vec2(236.0, 230.0);
+        for (a, b) in [
+            ((150.0, 450.0), (560.0, 220.0)),
+            ((150.0, 220.0), (560.0, 450.0)),
+        ] {
+            let line = [egui::pos2(a.0, a.1), egui::pos2(b.0, b.1)];
+            let card = note_place(line, tall, bounds);
+            assert!(bounds.contains_rect(card) && !crosses(card, line), "{card:?}");
         }
         // Too small for the note: still no panic.
-        note_place(
-            bounds,
+        note_place([bounds.min, bounds.max],
             size,
             egui::Rect::from_min_size(bounds.min, egui::vec2(50.0, 20.0)),
         );
