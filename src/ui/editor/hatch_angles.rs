@@ -1350,6 +1350,13 @@ mod tests {
         state.undo();
         let shown = frame(&ctx, &mut state, true, vec![]);
         assert!(shown.contains("7 tiles over") && shown.contains("Use 29.7°"));
+        // A note for one line, and a message about another: one reason.
+        let mut two = state.clone();
+        draw(&mut two, (20.0, 60.0), (70.0, 88.9));
+        assert!(two.angle_note.is_some() && !two.resize_invalid_lines.is_empty());
+        frame(&ctx, &mut two, true, vec![]);
+        let shown = frame(&ctx, &mut two, true, vec![]);
+        assert_eq!(shown.matches("roof pitch").count(), 1, "{shown}");
         // Two lines have no single picture, but the same sentence.
         draw(&mut state, THIRTY.1, (31.0, 83.0));
         let shown = frame(&ctx, &mut state, true, vec![]);
