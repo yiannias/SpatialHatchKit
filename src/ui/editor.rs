@@ -471,6 +471,8 @@ pub struct PatternEditorState {
     held_lines: Vec<usize>,
     /// The tile the status line last worked out a turn for, and that turn.
     red_line_turn: Option<(PatternTile, Option<(f64, f64)>)>,
+    /// Whether the reason for a turn is shown, here and beside the next line.
+    why_open: bool,
     /// What the preview draws with Hatch Angles on, kept until the tile changes.
     true_repeat: Option<hatch_angles::TrueRepeat>,
     gesture: PointerGesture,
@@ -598,6 +600,7 @@ impl PatternEditorState {
             angle_note: None,
             held_lines: Vec::new(),
             red_line_turn: None,
+            why_open: false,
             true_repeat: None,
             gesture: PointerGesture::None,
             resize_origin: None,

@@ -8,7 +8,7 @@
 //! drawn line is one Undo away.
 
 use super::*;
-use crate::model::editor::{RepeatFit, fit_lines_to_repeat, to_fill_pattern_def};
+use crate::model::editor::{RepeatFit, fit_lines_to_repeat, repeat_steps, to_fill_pattern_def};
 use crate::model::fill::FillPatternDef;
 use crate::ui::thumbnail::segments_in_square;
 use spatial_ui_kit::row_button::{row_button, row_button_size};
@@ -184,6 +184,92 @@ pub(super) fn cannot_repeat_mark(
     );
 }
 
+/// Why a line had to turn, in one sentence (Chris, December 24, 2026: roof
+/// pitch is what makes it clear).
+const WHY: &str = "It works like roof pitch: a hatch can hold a slant only if it goes a whole number of tiles over and a whole number up. We use up to 12.";
+/// The most room the roof pitch picture takes, in points.
+const PITCH_SIZE: egui::Vec2 = egui::vec2(150.0, 84.0);
+
+/// How a line at `angle` crosses whole tiles.
+fn steps_at(angle: f64, tile: (f64, f64)) -> Option<(i32, i32)> {
+    repeat_steps((angle.cos(), angle.sin()), tile.0, tile.1)
+}
+
+/// "7 tiles over", "1 tile over".
+fn tiles_over(over: i32) -> String {
+    let over = over.abs();
+    format!("{over} tile{} over", if over == 1 { "" } else { "s" })
+}
+
+/// The explanation: a picture of the slant across whole tiles, where there is
+/// one line to show, and the sentence.
+fn explain(ui: &mut egui::Ui, steps: Option<(i32, i32)>, tile: (f64, f64)) {
+    ui.add_space(6.0);
+    if let Some((over, up)) = steps {
+        pitch_picture(ui, over, up, tile);
+        ui.add_space(4.0);
+    }
+    ui.label(WHY);
+}
+
+/// The tiles a line crosses before it is back at the same spot of one, with
+/// the line from corner to corner, and the two counts.
+fn pitch_picture(ui: &mut egui::Ui, over: i32, up: i32, tile: (f64, f64)) {
+    // A level or upright line still gets a tile to stand in.
+    let (columns, rows) = (over.abs().max(1), up.max(1));
+    let (wide, high) = (
+        f64::from(columns) * tile.0,
+        f64::from(rows) * tile.1,
+    );
+    let scale = (f64::from(PITCH_SIZE.x) / wide).min(f64::from(PITCH_SIZE.y) / high);
+    let size = egui::vec2((wide * scale) as f32, (high * scale) as f32);
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let line = font.size + 4.0;
+    let (rect, _) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), size.y + line),
+        egui::Sense::hover(),
+    );
+    let grid = egui::Rect::from_min_size(rect.min, size);
+    let faint = egui::Stroke::new(1.0, ui.visuals().widgets.noninteractive.bg_stroke.color);
+    let painter = ui.painter();
+    for c in 0..=columns {
+        let x = grid.left() + size.x * c as f32 / columns as f32;
+        painter.vline(x, grid.y_range(), faint);
+    }
+    for row in 0..=rows {
+        let y = grid.top() + size.y * row as f32 / rows as f32;
+        painter.hline(grid.x_range(), y, faint);
+    }
+    // A line that leans left starts at the right.
+    let (start, side) = if over < 0 {
+        (grid.right_bottom(), -1.0)
+    } else {
+        (grid.left_bottom(), 1.0)
+    };
+    let corner = start + egui::vec2(if over == 0 { 0.0 } else { side * size.x }, 0.0);
+    let end = corner - egui::vec2(0.0, if up == 0 { 0.0 } else { size.y });
+    let leg = egui::Stroke::new(2.0, TILE_BOUNDARY_COLOR);
+    painter.line_segment([start, corner], leg);
+    painter.line_segment([corner, end], leg);
+    let ink = ui.visuals().strong_text_color();
+    painter.line_segment([start, end], egui::Stroke::new(2.0, ink));
+    let words = ui.visuals().text_color();
+    painter.text(
+        grid.left_bottom() + egui::vec2(0.0, 3.0),
+        egui::Align2::LEFT_TOP,
+        tiles_over(over),
+        font.clone(),
+        words,
+    );
+    painter.text(
+        grid.right_center() + egui::vec2(8.0, 0.0),
+        egui::Align2::LEFT_CENTER,
+        format!("{up} up"),
+        font,
+        words,
+    );
+}
+
 /// The suggested answer: the blue of the window's own Apply, at row height.
 fn suggested_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
     let (rect, _) = ui.allocate_exact_size(row_button_size(ui, label), egui::Sense::hover());
@@ -339,21 +425,40 @@ impl PatternEditorState {
             egui::RichText::new(red_line_text(count, held, turn))
                 .color(ui.visuals().text_color()),
         );
+        ui.add_space(4.0);
         if held {
+            self.why_button(ui);
             return;
         }
-        ui.add_space(4.0);
         let label = match turn {
             Some((old, new)) => format!("Use {}", angle_pair(old, new).1),
             None => "Adjust Them".into(),
         };
-        if suggested_button(ui, &label).clicked() {
+        let mut adjust = false;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            adjust = suggested_button(ui, &label).clicked();
+            self.why_open ^= row_button(ui, "Why?").clicked();
+        });
+        if self.why_open {
+            let size = (self.tile.width, self.tile.height);
+            explain(ui, turn.and_then(|(_, new)| steps_at(new, size)), size);
+        }
+        if adjust {
             self.record_step();
             self.adjust_lines(self.resize_invalid_lines.clone());
             if turn.is_some() {
                 // The button named the angle, so its click is the yes.
                 self.make_proposed_move();
             }
+        }
+    }
+
+    /// The explanation's own button, where there is nothing to adjust.
+    fn why_button(&mut self, ui: &mut egui::Ui) {
+        self.why_open ^= row_button(ui, "Why?").clicked();
+        if self.why_open {
+            explain(ui, None, (self.tile.width, self.tile.height));
         }
     }
 
@@ -554,7 +659,15 @@ impl PatternEditorState {
                             if row_button(ui, &labels[1]).clicked() {
                                 pressed = Some(1);
                             }
+                            if row_button(ui, "Why?").clicked() {
+                                self.why_open = !self.why_open;
+                                ui.ctx().request_repaint();
+                            }
                         });
+                        if self.why_open {
+                            let size = (self.tile.width, self.tile.height);
+                            explain(ui, steps_at(note.new_angle, size), size);
+                        }
                     });
             });
         self.answer_angle_note(pressed);
@@ -1190,6 +1303,61 @@ mod tests {
         state.true_repeat = None;
         frame(&ctx, &mut state, false, vec![]);
         assert!(state.true_repeat.is_none());
+    }
+
+    #[test]
+    fn why_opens_the_roof_pitch_and_stays_open_for_the_next_line() {
+        let ctx = egui::Context::default();
+        let mut state = state(Some(HatchAngles::AfterDrawing));
+        draw(&mut state, THIRTY.0, THIRTY.1);
+        frame(&ctx, &mut state, true, vec![]);
+        let shown = frame(&ctx, &mut state, true, vec![]);
+        assert!(shown.contains("Why?") && !shown.contains("roof pitch"));
+        state.why_open = true;
+        let shown = frame(&ctx, &mut state, true, vec![]);
+        for word in ["roof pitch", "7 tiles over", "4 up"] {
+            assert_eq!(shown.matches(word).count(), 1, "{word} in {shown}");
+        }
+        // Beside the message, for the line as it was drawn.
+        state.undo();
+        let shown = frame(&ctx, &mut state, true, vec![]);
+        assert!(shown.contains("7 tiles over") && shown.contains("Use 29.7°"));
+        // Two lines have no single picture, but the same sentence.
+        draw(&mut state, THIRTY.1, (31.0, 83.0));
+        let shown = frame(&ctx, &mut state, true, vec![]);
+        assert!(shown.contains("roof pitch") && !shown.contains("over\n"));
+    }
+
+    #[test]
+    fn the_roof_pitch_picture_leans_as_the_line_does() {
+        let ends_of = |over: i32, up: i32| {
+            let ctx = egui::Context::default();
+            let mut ink = egui::Color32::PLACEHOLDER;
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                ink = ui.visuals().strong_text_color();
+                pitch_picture(ui, over, up, (100.0, 50.0));
+            });
+            out.textures_delta.clear();
+            out.shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::LineSegment { points: [a, b], stroke } if stroke.color == ink => {
+                        Some(*b - *a)
+                    }
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let right = ends_of(3, 2);
+        assert!(right.x > 0.0 && right.y < 0.0, "up, on screen, is less");
+        // To scale: three tiles of 100 over, two of 50 up.
+        assert!((right.x / -right.y - 3.0).abs() < 1e-3);
+        let left = ends_of(-3, 2);
+        assert!((left.x + right.x).abs() < 1e-3 && (left.y - right.y).abs() < 1e-3);
+        assert_eq!(ends_of(1, 0).y, 0.0);
+        assert_eq!(ends_of(0, 1).x, 0.0);
+        assert_eq!(tiles_over(-1), "1 tile over");
+        assert_eq!(tiles_over(-7), "7 tiles over");
     }
 
     #[test]
