@@ -414,7 +414,7 @@ impl PatternEditorState {
         // The line just drawn or picked, else the first that turned.
         let Some(about) = turns
             .iter()
-            .find(|t| Some(t.index) == self.selected)
+            .find(|t| self.selected.contains(&t.index))
             .or_else(|| turns.first())
         else {
             return;
@@ -1403,7 +1403,7 @@ mod tests {
         assert!(as_drawn(&state, 0, FAR));
         assert_eq!(state.resize_invalid_lines, vec![0]);
         // The one red line is now another one.
-        state.selected = Some(0);
+        state.selected = vec![0];
         state.delete_selected();
         draw(&mut state, THIRTY.0, THIRTY.1);
         state.undo();
@@ -1540,7 +1540,7 @@ mod tests {
         let mut state = state(Some(HatchAngles::AfterDrawing));
         draw(&mut state, THIRTY.0, THIRTY.1);
         state.undo();
-        state.selected = Some(0);
+        state.selected = vec![0];
         let mut strokes = |on: bool| {
             let out = ctx.run_ui(
                 egui::RawInput {
@@ -1636,7 +1636,7 @@ mod tests {
         let mut waiting = state(Some(HatchAngles::AfterDrawing));
         draw(&mut waiting, THIRTY.0, THIRTY.1);
         waiting.undo();
-        waiting.selected = None;
+        waiting.selected.clear();
         let seen = counts(&mut waiting);
         assert!(
             seen.0 > 0 && seen.2 > 0,
@@ -1656,7 +1656,7 @@ mod tests {
         held.record_step();
         draw(&mut held, (20.0, 20.0), (71.0, 52.3));
         assert_eq!(held.held_lines, vec![2]);
-        held.selected = None;
+        held.selected.clear();
         let seen = counts(&mut held);
         assert!(
             seen.1 > 0 && seen.3 > 0,
@@ -1954,7 +1954,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut state = state(Some(HatchAngles::Off));
         state.set_tool(PatternEditorTool::Line);
-        state.selected = Some(0);
+        state.selected = vec![0];
         let mut time = ctx.input(|input| input.time) + 1.0;
         let mut icon = None;
         let mut canvas_closed = egui::Rect::ZERO;
@@ -2029,7 +2029,7 @@ mod tests {
         press_escape(&ctx, &mut state, true, &mut time);
         assert!(!state.hatch_help_open);
         assert_eq!(state.tool, PatternEditorTool::Line, "Esc left the tool");
-        assert_eq!(state.selected, Some(0), "Esc left the selection");
+        assert_eq!(state.selected, vec![0], "Esc left the selection");
         time += 1.0 / 60.0;
         let out = run_frame(&ctx, &mut state, true, time, vec![]);
         let shown = all_text(&out);
@@ -2055,6 +2055,39 @@ mod tests {
         }
         assert!(!state.hatch_help_open, "the switch clears any open box");
         assert_eq!(state.tool, PatternEditorTool::Line);
+    }
+
+    #[test]
+    fn a_move_or_mirror_of_several_lines_gives_one_message_for_all() {
+        let slanted = |y: f64| TileElement::Line {
+            p0: Coordinate::new(10.0, y),
+            p1: Coordinate::new(79.282_032_302_755, y + 40.0),
+        };
+        for tool in [PatternEditorTool::Move, PatternEditorTool::Mirror] {
+            let mut state = state(Some(HatchAngles::AfterDrawing));
+            state.tile = PatternTile::new_square(100.0);
+            state.tile.try_add(slanted(10.0)).unwrap();
+            state.tile.try_add(slanted(60.0)).unwrap();
+            state.clear_history();
+            state.selected = vec![0, 1];
+            state.set_tool(tool);
+            match tool {
+                PatternEditorTool::Move => {
+                    state.click_tile(Coordinate::new(0.0, 0.0));
+                    state.click_tile(Coordinate::new(2.0, 2.0));
+                }
+                PatternEditorTool::Mirror => {
+                    state.click_tile(Coordinate::new(50.0, 0.0));
+                    state.click_tile(Coordinate::new(50.0, 100.0));
+                    state.answer_mirror(true);
+                }
+                _ => unreachable!(),
+            }
+            let note = state.angle_note.clone().expect("one note for all lines");
+            assert_eq!(note.others, 1, "{tool:?}");
+            let text = note.text();
+            assert!(text.contains("1 other line"), "{tool:?}: {text}");
+        }
     }
 
     #[test]
