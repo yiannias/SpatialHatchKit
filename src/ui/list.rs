@@ -30,6 +30,7 @@ use crate::model::editor::parse_pat_text;
 use crate::session::{GuardStep, ImportSession, SwitchChoice, SwitchGuard, SwitchTarget};
 /// Draft-name helpers the list shares with the session module.
 pub(super) use crate::session::{copy_draft_name, new_draft_name};
+use crate::ui::drawing_patterns;
 use crate::ui::thumbnail::paint_builtin_thumbnail;
 use crate::ui::{DwgImportOutcome, HatchEditorRequest, HatchEvent, HatchHost};
 use spatial_ui_kit::manager_window::{ListButton, ListColumn, ManagerBody, equal_buttons};
@@ -66,6 +67,9 @@ struct ListState {
     /// a different session opens on a draft, its row starts renaming (the
     /// session id, and the `egui` time of the request).
     rename_after_open: Option<(u64, f64)>,
+    /// The drawing's pattern shown large in place of the editor. The editor's
+    /// session, and any draft in it, waits underneath.
+    looking_at: Option<String>,
 }
 
 fn load(ctx: &egui::Context) -> ListState {
@@ -101,6 +105,11 @@ pub(super) fn ask_to_close(ctx: &egui::Context) {
     state.guard.request(SwitchTarget::Close, true);
     store(ctx, state);
     ctx.request_repaint();
+}
+
+/// The drawing's pattern being looked at, if any.
+pub(super) fn looking_at(ctx: &egui::Context) -> Option<String> {
+    load(ctx).looking_at
 }
 
 /// Sets the List / Thumbnails choice.
@@ -162,6 +171,7 @@ fn request(
     events: &mut Vec<HatchEvent>,
 ) {
     st.notice = None;
+    st.looking_at = None;
     if matches!(target, SwitchTarget::New | SwitchTarget::Copy(_)) {
         st.rename_after_open = Some((session, now));
     }
@@ -221,6 +231,14 @@ pub(super) fn show(
         }
     }
 
+    // The drawing's own patterns, where the host keeps them apart.
+    let drawing = catalog.drawing_patterns();
+    st.looking_at = st
+        .looking_at
+        .take()
+        .filter(|name| drawing_patterns::find(catalog, name).is_some());
+    let looking = st.looking_at.is_some();
+
     let mut mode = st.mode;
 
     // Rows: the catalog in its own order, then the unsaved draft, if any. A
@@ -242,12 +260,13 @@ pub(super) fn show(
                     // A host that paints nothing gets the kit's own preview, in
                     // the list's text colour.
                     if !host.paint_thumbnail(ui.painter(), rect, entry) {
-                        paint_builtin_thumbnail(
-                            ui.painter(),
-                            rect,
-                            entry,
-                            ui.visuals().text_color(),
-                        );
+                        // Beside the drawing's pictures, at their scale.
+                        let paint = if drawing.is_some() {
+                            drawing_patterns::paint_picture
+                        } else {
+                            paint_builtin_thumbnail
+                        };
+                        paint(ui.painter(), rect, entry, ui.visuals().text_color());
                     }
                 })
             } else {
@@ -258,7 +277,10 @@ pub(super) fn show(
     if let Some(draft) = input.draft {
         rows.push(ListRow::style(draft));
     }
-    let selected_index = if input.draft.is_some() {
+    let selected_index = if looking {
+        // The one selected row is in the drawing's section.
+        None
+    } else if input.draft.is_some() {
         Some(rows.len() - 1)
     } else {
         input
@@ -327,11 +349,17 @@ pub(super) fn show(
     let has_selection = selected_name
         .as_deref()
         .is_some_and(|n| catalog.find(n).is_some())
-        && input.draft.is_none();
+        && input.draft.is_none()
+        && !looking;
+    let look_at = std::cell::RefCell::new(None::<String>);
     let list = body.style_list(
         ui,
         ListColumn {
-            heading: "Hatch Patterns",
+            heading: if drawing.is_some() {
+                "My Patterns"
+            } else {
+                "Hatch Patterns"
+            },
             search: None,
             // The one List / Thumbnails switch (SDB TASK-488 step 6).
             view: Some(&mut mode),
@@ -369,6 +397,10 @@ pub(super) fn show(
                         spatial_ui_kit::row_button::row_button_wide(ui, "Export to…", width);
                     export_at.replace(Some(export));
                 });
+                if let Some(patterns) = drawing {
+                    let clicked = drawing_patterns::section(ui, patterns, st.looking_at.as_deref());
+                    look_at.replace(clicked);
+                }
             });
         },
     );
@@ -385,6 +417,17 @@ pub(super) fn show(
     };
     for event in list.events {
         match event {
+            // Back from looking at the drawing: the editor is still on it.
+            ListEvent::Select(index)
+                if looking
+                    && (index >= names.len()
+                        || input.draft.is_none()
+                            && selected_name
+                                .as_deref()
+                                .is_some_and(|n| n.eq_ignore_ascii_case(names[index]))) =>
+            {
+                st.looking_at = None;
+            }
             ListEvent::Select(index) => {
                 if index < names.len() && selected_index != Some(index) {
                     request(
@@ -417,6 +460,11 @@ pub(super) fn show(
         }
     }
     st.mode = mode;
+    if let Some(name) = look_at.take() {
+        st.notice = None;
+        events.push(HatchEvent::Look { name: name.clone() });
+        st.looking_at = Some(name);
+    }
 
     match ask.get() {
         Some(Ask::New) => request(&mut st, SwitchTarget::New, dirty, session, now, events),

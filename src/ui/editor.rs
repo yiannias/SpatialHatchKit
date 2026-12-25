@@ -8,6 +8,7 @@ use crate::model::editor::{
     tile_from_fill_pattern_def_with_notes, validate_exportable,
 };
 use crate::model::line_pattern::LinePattern;
+use crate::ui::drawing_patterns;
 use crate::ui::{ARC_MODE_ITEMS, HatchEditorRequest, HatchEvent, HatchHost, SelectionStyle};
 use spatial_ui_kit::dropdown::{Dropdown, DropdownOption};
 use spatial_ui_kit::mini_ribbon::{
@@ -2918,6 +2919,7 @@ fn render_viewport_impl(
     };
     let mut list_notice = None;
     let mut areas = (egui::Rect::ZERO, egui::Rect::ZERO);
+    let mut looking = false;
     let output = spatial_ui_kit::manager_window::ManagerWindow::new(
         egui::Id::unique("hatch_pattern_editor_window"),
         saved_zoom,
@@ -2945,6 +2947,25 @@ fn render_viewport_impl(
             &mut state,
             &mut events,
         );
+        // One of the drawing's patterns, to look at. The editor and its draft
+        // wait, and take no keys meanwhile.
+        let looking_at = super::list::looking_at(&ctx);
+        if let Some(entry) = looking_at
+            .as_deref()
+            .and_then(|name| drawing_patterns::find(catalog, name))
+        {
+            looking = true;
+            body.name(ui, &entry.name);
+            body.side(ui, |ui| {
+                let surface = host.theme().surface;
+                drawing_patterns::large_view(ui, entry, surface, list_notice.as_ref(), &mut events);
+            });
+            return spatial_ui_kit::manager_window::BodyState {
+                ready: false,
+                not_ready_hint: "Save it to My Patterns first, and change the copy.".into(),
+                unsaved: state.is_dirty(),
+            };
+        }
         body.name(ui, &state.name);
         areas = body.side(ui, |ui| {
             let areas = state.show(ui, host, units);
@@ -2978,6 +2999,7 @@ fn render_viewport_impl(
         }
     });
     if output.primary
+        && !looking
         && let Some(event) = state.try_begin_apply()
     {
         events.push(event);

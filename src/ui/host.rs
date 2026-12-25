@@ -81,6 +81,19 @@ pub enum HatchEvent {
         /// The pattern to remove, matched by name.
         name: String,
     },
+    /// The person clicked one of the open drawing's patterns to look at it
+    /// (see `PatternCatalog::drawing_patterns`). A host that reads a pattern's
+    /// lines only when they are needed reads them now.
+    Look {
+        /// The drawing's pattern, matched by name.
+        name: String,
+    },
+    /// Copy one of the open drawing's patterns into the person's own, under a
+    /// free name, and open the copy. The drawing does not change.
+    SaveCopy {
+        /// The drawing's pattern, matched by name.
+        name: String,
+    },
     /// Add patterns read from a `.pat` file, each with its clash choice.
     Import {
         /// Each parsed pattern paired with how to resolve a name clash.

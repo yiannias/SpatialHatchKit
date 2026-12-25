@@ -95,6 +95,14 @@ pub trait PatternCatalog {
     /// Every entry, in the order the list shows them.
     fn patterns(&self) -> &[FillPatternDefData];
 
+    /// The patterns of the open drawing, for a host that keeps them apart from
+    /// the person's own. The list then shows two sections: these, to look at
+    /// and copy, and [`patterns`](Self::patterns), to edit. `None`, the
+    /// default, shows the one list. A pattern may be in both.
+    fn drawing_patterns(&self) -> Option<&[FillPatternDefData]> {
+        None
+    }
+
     /// Finds an entry by name. Case-insensitive, matching AutoCAD, so a `.pat`
     /// file's `ansi31` finds `ANSI31`.
     fn find(&self, name: &str) -> Option<&FillPatternDefData> {
@@ -111,13 +119,15 @@ pub trait PatternCatalog {
     }
 
     /// First free name starting from `base`: `base`, then `base 2`, `base 3`...
-    /// A name is free when it is not reserved and no entry has it, ignoring case.
+    /// A name is free when it is not reserved, and no entry and none of the
+    /// open drawing's patterns has it, ignoring case.
     fn unique_name(&self, base: &str) -> String {
         let free = |candidate: &str| {
             !self.is_reserved(candidate)
                 && !self
                     .patterns()
                     .iter()
+                    .chain(self.drawing_patterns().unwrap_or_default())
                     .any(|p| p.name.eq_ignore_ascii_case(candidate))
         };
         if free(base) {
