@@ -355,6 +355,26 @@ mod tests {
     /// so the origin is offset by half a spacing to keep every line clearly
     /// inside. Four segments, each running the full window width.
     #[test]
+    fn a_square_anywhere_shows_every_family_even_after_a_dense_one() {
+        let dense = line(0.0, (0.0, 0.0), (0.0, 0.1), &[]);
+        let sparse = line(0.0, (0.0, 0.05), (0.0, 5.0), &[]);
+        let corner = Coordinate::new(-52.0, 31.0);
+        let found =
+            segments_in_square(&def(vec![dense, sparse]), corner, 10.0, TEST_DOT_MM, 40);
+        let sparse: Vec<_> = found
+            .iter()
+            .filter(|(a, _)| ((a.y() - 0.05) / 5.0).fract().abs() < 1e-6)
+            .collect();
+        assert_eq!(found.len(), 42, "40 of the dense one, and both others");
+        assert_eq!(sparse.len(), 2);
+        for (a, b) in sparse {
+            assert_close(a.x(), -52.0);
+            assert_close(b.x(), -42.0);
+            assert!((31.0..=41.0).contains(&a.y()));
+        }
+    }
+
+    #[test]
     fn family_segments_horizontal_spacing() {
         let segments = family_segments(
             &def(vec![line(0.0, (0.0, 2.5), (0.0, 5.0), &[])]),
