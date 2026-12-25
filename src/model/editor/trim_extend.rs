@@ -2,6 +2,17 @@
 use super::{PatternTile, TileElement};
 use crate::model::Coordinate;
 
+/// Hints that nothing was trimmed or extended; footer messages show these in
+/// the warning color, like the selection hints. Refusals that block a change
+/// stay in the error color.
+pub(crate) const NO_EXTENSION_REACHES: &str = "No extension reaches that edge";
+pub(crate) const POINT_CANNOT_BE_TRIMMED_OR_EXTENDED: &str =
+    "A point cannot be trimmed or extended";
+pub(crate) const CLOSED_CIRCLE_HAS_NO_ENDPOINT: &str = "A closed circle has no endpoint to extend";
+pub(crate) const EDGE_DOES_NOT_CUT: &str = "That edge does not cut the selected geometry";
+pub(crate) const CHOOSE_CUTTING_EDGE: &str = "Choose a cutting edge";
+pub(crate) const CHOOSE_CUTTING_EDGE_OR_BOUNDARY: &str = "Choose a cutting edge or repeat boundary";
+
 fn at(e: &TileElement, t: f64) -> Coordinate {
     match e {
         TileElement::Point { at } => *at,
@@ -482,7 +493,7 @@ pub(crate) fn trim_result(
         .get(target_index)
         .ok_or("Select geometry first")?;
     if matches!(source, TileElement::Point { .. }) {
-        return Err("A point cannot be trimmed or extended".into());
+        return Err(POINT_CANNOT_BE_TRIMMED_OR_EXTENDED.into());
     }
     let edges = cutting_edges(tile, target_index, edge_indices);
     let closed = matches!(
@@ -592,11 +603,9 @@ pub(crate) fn extend_result(
         .get(target_index)
         .ok_or("Select geometry first")?;
     if matches!(source, TileElement::Point { .. }) {
-        return Err("A point cannot be trimmed or extended".into());
+        return Err(POINT_CANNOT_BE_TRIMMED_OR_EXTENDED.into());
     }
-    let endpoints = source
-        .endpoints()
-        .ok_or("A closed circle has no endpoint to extend")?;
+    let endpoints = source.endpoints().ok_or(CLOSED_CIRCLE_HAS_NO_ENDPOINT)?;
     let extend_start = pick.distance_to(&endpoints.0) < pick.distance_to(&endpoints.1);
     let (lo, hi) = if let TileElement::Arc {
         start_angle,
@@ -611,13 +620,13 @@ pub(crate) fn extend_result(
         if extend_start {
             let reach = period - 1.0 - 1e-6;
             if reach <= 0.0 {
-                return Err("No extension reaches that edge".into());
+                return Err(NO_EXTENSION_REACHES.into());
             }
             (-reach, 0.0)
         } else {
             let reach = period - 1e-6;
             if reach <= 1.0 {
-                return Err("No extension reaches that edge".into());
+                return Err(NO_EXTENSION_REACHES.into());
             }
             (1.0, reach)
         }
@@ -644,7 +653,7 @@ pub(crate) fn extend_result(
             .filter(|t| *t > 1.0 + 1e-8)
             .min_by(f64::total_cmp)
     }
-    .ok_or("No extension reaches that edge")?;
+    .ok_or(NO_EXTENSION_REACHES)?;
     let changed = if extend_start {
         span(source, t_ext, 1.0)
     } else {
@@ -694,7 +703,7 @@ pub fn apply(
         .get(selected)
         .ok_or("Select geometry first")?;
     if matches!(source, TileElement::Point { .. }) {
-        return Err("A point cannot be trimmed or extended".into());
+        return Err(POINT_CANNOT_BE_TRIMMED_OR_EXTENDED.into());
     }
     let corners = [
         Coordinate::new(0.0, 0.0),
@@ -714,14 +723,14 @@ pub fn apply(
         .map(|(_, e)| e.clone())
         .chain(edges)
         .min_by(|a, b| nearest(a, edge_pick).1.total_cmp(&nearest(b, edge_pick).1))
-        .ok_or("Choose a cutting edge")?;
+        .ok_or(CHOOSE_CUTTING_EDGE)?;
     if nearest(&target, edge_pick).1 > tile.width.max(tile.height) * 0.03 {
-        return Err("Choose a cutting edge or repeat boundary".into());
+        return Err(CHOOSE_CUTTING_EDGE_OR_BOUNDARY.into());
     }
     let picked = nearest(source, source_pick).0;
     let (a, b) = if extend {
         if source.endpoints().is_none() {
-            return Err("A closed circle has no endpoint to extend".into());
+            return Err(CLOSED_CIRCLE_HAS_NO_ENDPOINT.into());
         }
         let start = picked < 0.5;
         let reach = match source {
@@ -748,7 +757,7 @@ pub fn apply(
                     .into_iter()
                     .filter(|t| *t < -1e-8)
                     .max_by(f64::total_cmp)
-                    .ok_or("No extension reaches that edge")?,
+                    .ok_or(NO_EXTENSION_REACHES)?,
                 1.0,
             )
         } else {
@@ -758,7 +767,7 @@ pub fn apply(
                     .into_iter()
                     .filter(|t| *t > 1.0 + 1e-8)
                     .min_by(f64::total_cmp)
-                    .ok_or("No extension reaches that edge")?,
+                    .ok_or(NO_EXTENSION_REACHES)?,
             )
         }
     } else {
@@ -768,7 +777,7 @@ pub fn apply(
             .filter(|t| *t > 1e-8 && *t < 1.0 - 1e-8)
             .collect();
         if cuts.is_empty() {
-            return Err("That edge does not cut the selected geometry".into());
+            return Err(EDGE_DOES_NOT_CUT.into());
         }
         let a = cuts
             .iter()

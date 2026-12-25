@@ -3,6 +3,10 @@
 use crate::model::Coordinate;
 use crate::model::PatternUnit;
 use crate::model::catalog::PatternCatalog;
+use crate::model::editor::trim_extend::{
+    CHOOSE_CUTTING_EDGE, CHOOSE_CUTTING_EDGE_OR_BOUNDARY, CLOSED_CIRCLE_HAS_NO_ENDPOINT,
+    EDGE_DOES_NOT_CUT, NO_EXTENSION_REACHES, POINT_CANNOT_BE_TRIMMED_OR_EXTENDED,
+};
 use crate::model::editor::{
     ImportNote, PatternTile, ResizeEdge, SolidDashReason, TileElement, TileUnitPreference,
     tile_from_fill_pattern_def_with_notes, validate_exportable,
@@ -4783,10 +4787,22 @@ fn dont_show_again_box(ui: &mut egui::Ui, suppress: &mut bool) -> egui::Response
     ui.checkbox(suppress, PENDING_PAT_DONT_SHOW)
 }
 
-/// The footer ink for an error message. The two selection hints are guidance,
-/// not refusals, so they read in the warning color.
+/// The footer ink for an error message. Selection hints and Trim/Extend hints
+/// where nothing was lost or refused for good are guidance, so they read in
+/// the warning color; real refusals stay in the error color.
 fn footer_error_ink(ui: &egui::Ui, text: &str) -> egui::Color32 {
-    if text == SELECT_GEOMETRY_BEFORE_MODIFYING || text == SELECT_GEOMETRY_FIRST {
+    if [
+        SELECT_GEOMETRY_BEFORE_MODIFYING,
+        SELECT_GEOMETRY_FIRST,
+        NO_EXTENSION_REACHES,
+        POINT_CANNOT_BE_TRIMMED_OR_EXTENDED,
+        CLOSED_CIRCLE_HAS_NO_ENDPOINT,
+        EDGE_DOES_NOT_CUT,
+        CHOOSE_CUTTING_EDGE,
+        CHOOSE_CUTTING_EDGE_OR_BOUNDARY,
+    ]
+    .contains(&text)
+    {
         ui.visuals().warn_fg_color
     } else {
         hatch_angles::error_ink(ui)
@@ -12446,6 +12462,47 @@ mod existing_pattern_tests {
         let ink = text_ink(&out, "The pattern was refused.");
         out.drop_without_applying_deltas();
         assert_ne!(ink, warn, "a refusal still uses the error color");
+    }
+
+    #[test]
+    fn footer_shows_trim_and_extend_hints_in_warning_color() {
+        let ctx = egui::Context::default();
+        ctx.set_pixels_per_point(1.0);
+        ctx.set_visuals(egui::Visuals::dark());
+        let library = library_with_tile();
+        let req = request_for(Some("Drawn Tile"), false);
+        let host = footer_host(false);
+        run_footer_frames(&ctx, &req, &library, &host, 2).drop_without_applying_deltas();
+        let warn = egui::Visuals::dark().warn_fg_color;
+        for text in [
+            NO_EXTENSION_REACHES,
+            POINT_CANNOT_BE_TRIMMED_OR_EXTENDED,
+            CLOSED_CIRCLE_HAS_NO_ENDPOINT,
+            EDGE_DOES_NOT_CUT,
+            CHOOSE_CUTTING_EDGE,
+            CHOOSE_CUTTING_EDGE_OR_BOUNDARY,
+        ] {
+            edit_open_state(&ctx, |state| {
+                state.error = Some(text.into());
+            });
+            let out = run_footer_frames(&ctx, &req, &library, &host, 1);
+            let ink = text_ink(&out, text);
+            out.drop_without_applying_deltas();
+            assert_eq!(ink, warn, "{text}");
+        }
+        for text in [
+            "The trimmed geometry would cross the repeat boundary",
+            "The extended geometry would cross the repeat boundary",
+            "None of that is inside the tile",
+        ] {
+            edit_open_state(&ctx, |state| {
+                state.error = Some(text.into());
+            });
+            let out = run_footer_frames(&ctx, &req, &library, &host, 1);
+            let ink = text_ink(&out, text);
+            out.drop_without_applying_deltas();
+            assert_ne!(ink, warn, "{text} is a real refusal");
+        }
     }
 
     #[test]
