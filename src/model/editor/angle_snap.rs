@@ -13,8 +13,8 @@
 //! around and refuse.
 
 use super::convert::{
-    EXPORTABLE_MAX_K, exportable_direction_angles, exportable_directions_with_complexity,
-    is_direction_exportable,
+    EXPORTABLE_MAX_K, curve_repeats, exportable_direction_angles,
+    exportable_directions_with_complexity, is_direction_exportable,
 };
 use super::tile::{PatternTile, TileElement};
 use crate::model::Coordinate;
@@ -192,26 +192,20 @@ pub fn snap_segment_end(
     clip_to_tile(tile, start, raw_end)
 }
 
-/// Indices (into `tile.elements()`) of drawn `TileElement::Line`s whose
-/// direction would no longer be commensurate with a `new_width` x
-/// `new_height` tile -- the query a UI calls right after a resize (or
-/// live, previewing a candidate size) per decision (b)'s "resizing the
+/// Indices (into `tile.elements()`) of elements that would not repeat on a
+/// `new_width` x `new_height` tile -- the query a UI calls right after a resize
+/// (or live, previewing a candidate size) per decision (b)'s "resizing the
 /// tile changes the available angles -- the UI must re-validate existing
-/// geometry".
+/// geometry", and before Apply or Export.
 ///
-/// **Only checks `Line` elements deliberately.** A line was snapped once
-/// at draw time and stores a fixed direction that a resize can
-/// invalidate. An arc has no single "direction" to invalidate in the same
-/// sense -- `convert::stepped_arc_chords` re-derives its stepped,
-/// exportable-direction approximation from whatever tile size is current
-/// *at export time*, every time, so an arc never goes stale the way a
-/// stored line direction can; there is nothing for this validator to
-/// usefully flag about one. A direction check is translation-invariant
-/// (only the delta between a line's two endpoints matters), so this
-/// checks `tile`'s *original*, pre-resize element directions against the
-/// *new* size directly -- correct regardless of whether the resize
-/// anchors the origin-side edge (which would translate the elements) or
-/// not, since translation never changes a line's direction.
+/// A line is checked by its direction, which a resize can invalidate. A
+/// direction check is translation-invariant (only the delta between a line's
+/// two endpoints matters), so this checks `tile`'s *original*, pre-resize
+/// directions against the *new* size directly.
+///
+/// A curve (arc, spline, or sketch) is stepped into pieces for the new size
+/// each time, so it does not go stale. It is listed only when some piece still
+/// cannot repeat, which is a safety net that is not expected to trigger.
 pub fn validate_exportable(tile: &PatternTile, new_width: f64, new_height: f64) -> Vec<usize> {
     tile.elements()
         .iter()
@@ -226,8 +220,10 @@ pub fn validate_exportable(tile: &PatternTile, new_width: f64, new_height: f64) 
             }
             TileElement::Arc { .. }
             | TileElement::Spline { .. }
-            | TileElement::Sketch { .. }
-            | TileElement::Point { .. } => None,
+            | TileElement::Sketch { .. } => {
+                (!curve_repeats(el, new_width, new_height)).then_some(i)
+            }
+            TileElement::Point { .. } => None,
         })
         .collect()
 }

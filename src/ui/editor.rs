@@ -2886,7 +2886,15 @@ impl PatternEditorState {
             )
         };
         let color = geometry_tone(ui, surface, 0.6);
-        if self.hatch_angles.is_some() {
+        // A curve that cannot repeat must not be shown as copied tiles: draw
+        // the hatch's own lines, as Hatch Angles does.
+        let curve_cannot_repeat = self.resize_invalid_lines.iter().any(|&index| {
+            !matches!(
+                tile.elements().get(index),
+                None | Some(TileElement::Line { .. })
+            )
+        });
+        if self.hatch_angles.is_some() || curve_cannot_repeat {
             self.draw_true_preview_inks(
                 &painter,
                 rect,
