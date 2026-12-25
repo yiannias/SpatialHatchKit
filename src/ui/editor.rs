@@ -18,6 +18,9 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+mod hatch_angles;
+pub use hatch_angles::{HatchAngles, hatch_angles_mode, set_hatch_angles_mode};
+
 const BOUNDARY_DOT_DELAY: Duration = Duration::from_millis(350);
 const SESSION_ID: &str = "hatch_kit_pattern_editor_session";
 const PAT_EXPORT_RESULT_KEY: &str = "hatch_kit_pattern_editor_pat_export_result";
@@ -460,6 +463,12 @@ pub struct PatternEditorState {
     /// The host allows a free Line start to move. Set from the host each frame
     /// in `show`.
     free_line_start_moves: bool,
+    /// Hatch Angles, when the host has it on. Read each frame in `show`.
+    hatch_angles: Option<HatchAngles>,
+    /// What the last adjustment did, or proposes, shown beside its line.
+    angle_note: Option<hatch_angles::AngleNote>,
+    /// The last adjustment found no way to turn the red lines.
+    angles_held: bool,
     gesture: PointerGesture,
     resize_origin: Option<PatternTile>,
     preview_snapshot: Option<PatternTile>,
@@ -581,6 +590,9 @@ impl PatternEditorState {
             pending_points: Vec::new(),
             pending_start_free: false,
             free_line_start_moves: false,
+            hatch_angles: None,
+            angle_note: None,
+            angles_held: false,
             gesture: PointerGesture::None,
             resize_origin: None,
             preview_snapshot: None,
@@ -608,6 +620,7 @@ impl PatternEditorState {
         self.continuation_ready_at.clear();
         self.selected = None;
         self.error = None;
+        self.drop_angle_note();
         self.clear_history();
     }
 
@@ -648,6 +661,7 @@ impl PatternEditorState {
     fn after_history_jump(&mut self) {
         self.history_base = self.tile.clone();
         self.error = None;
+        self.drop_angle_note();
         self.cancel_pending_element();
         self.selected = self
             .selected
@@ -936,12 +950,25 @@ impl PatternEditorState {
     /// The four assist toggles, bottom-right of the canvas, laid out like the
     /// main drawing's status buttons.
     fn assist_toolbar(&mut self, ctx: &egui::Context, host: &dyn HatchHost, canvas: egui::Rect) {
-        let pos = egui::pos2(canvas.right() - 224.0, canvas.bottom() - 38.0);
+        // Three buttons where Hatch Angles has taken the fourth one's place.
+        let width = if self.hatch_angles.is_some() {
+            168.0
+        } else {
+            224.0
+        };
+        let pos = egui::pos2(canvas.right() - width, canvas.bottom() - 38.0);
         egui::Area::new(egui::Id::unique("pattern_editor_assists"))
             .order(egui::Order::Foreground)
             .fixed_pos(pos)
             .show(ctx, |ui| {
                 let a = &mut self.assists;
+                if self.hatch_angles.is_some() {
+                    let clicked = host.snap_caps(ui, [a.grid_snap, a.object_snap, a.ortho]);
+                    a.grid_snap ^= clicked[0];
+                    a.object_snap ^= clicked[1];
+                    a.ortho ^= clicked[2];
+                    return;
+                }
                 let clicked = host.drawing_assist_caps(
                     ui,
                     [a.grid_snap, a.object_snap, a.ortho, a.angle_snap],
@@ -1153,6 +1180,7 @@ impl PatternEditorState {
             .map(|point| point.is_continuation.then(Instant::now))
             .collect();
         self.record_step();
+        self.angles_after_edit();
     }
 
     /// Deletes the selected element (Delete / Backspace).
@@ -1162,6 +1190,7 @@ impl PatternEditorState {
         };
         if self.tile.remove(index).is_some() {
             self.error = None;
+            self.drop_angle_note();
             self.refresh_untileable_lines();
             self.continuation_ready_at = self
                 .tile
@@ -1182,8 +1211,13 @@ impl PatternEditorState {
     /// Commits a line using the core exportable-angle snapping rule. Each click
     /// is one action; a click that changes the tile is one undo step.
     pub fn click_tile(&mut self, point: Coordinate) {
+        self.drop_angle_note();
         self.handle_tile_click(point);
+        let changed = self.tile != self.history_base;
         self.record_step();
+        if changed {
+            self.angles_after_edit();
+        }
     }
 
     fn handle_tile_click(&mut self, point: Coordinate) {
@@ -1477,6 +1511,7 @@ impl PatternEditorState {
 
     /// Begins a resize transaction and freezes the repeated preview.
     pub fn begin_resize(&mut self, edge: ResizeEdge) {
+        self.drop_angle_note();
         if self.gesture != PointerGesture::None {
             return;
         }
@@ -1807,6 +1842,7 @@ impl PatternEditorState {
         units: TileUnitPreference,
     ) -> (egui::Rect, egui::Rect) {
         self.free_line_start_moves = host.free_line_start_moves();
+        self.sync_hatch_angles(ui.ctx(), host);
         let weak = ui.visuals().weak_text_color();
         let surface = host.theme().surface;
         // The pattern name lives in the list (right-click or F2 to rename).
@@ -1960,7 +1996,9 @@ impl PatternEditorState {
         if let Some(note) = &self.note {
             ui.colored_label(ui.visuals().warn_fg_color, note);
         }
-        if !self.resize_invalid_lines.is_empty() {
+        if self.hatch_angles.is_some() {
+            self.red_line_status(ui);
+        } else if !self.resize_invalid_lines.is_empty() {
             ui.colored_label(
                 ui.visuals().error_fg_color,
                 untileable_lines_message(self.resize_invalid_lines.len()),
@@ -2091,6 +2129,7 @@ impl PatternEditorState {
                 );
             }
         }
+        self.draw_angle_proposal(&painter, tile_rect, ui.visuals().warn_fg_color);
         // Grips of the selected element, or the live preview of one being moved.
         let sel_style = selection_style(ui.ctx());
         let grip_colour = rgb_to_color32(sel_style.highlight_color, 1.0);
@@ -2270,6 +2309,8 @@ impl PatternEditorState {
             }
         }
         self.assist_toolbar(ui.ctx(), host, rect);
+        self.hatch_angles_choice(ui.ctx(), rect);
+        self.show_angle_note(ui.ctx(), &painter, rect, tile_rect);
         for &placed in &self.pending_points {
             let at = model_to_screen(tile_rect, self.tile.width, self.tile.height, placed);
             painter.circle_filled(at, 3.0, ui.visuals().weak_text_color());

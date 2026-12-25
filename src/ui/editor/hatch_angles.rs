@@ -1,0 +1,702 @@
+//! Hatch Angles: what the editor does about a line whose angle a hatch cannot
+//! repeat. A host turns it on with `HatchHost::hatch_angles`; without that,
+//! nothing here runs and the plain Polar toggle stays.
+//!
+//! The rule it follows: **a line never moves without a word.** A small move is
+//! made at once and named in a note beside the line. A move large enough to
+//! see is only proposed, drawn dashed, until the person agrees. Either way the
+//! drawn line is one Undo away.
+
+use super::*;
+use crate::model::editor::{RepeatFit, fit_to_repeat};
+
+/// Moves under this share of the tile's shorter side are made at once; larger
+/// ones are proposed first.
+const QUIET_SHARE: f64 = 0.01;
+const NOTE_WIDTH: f32 = 236.0;
+/// Clear space between the note and its line, in points.
+const NOTE_GAP: f32 = 22.0;
+
+/// When a drawn line is brought to an angle that a hatch can repeat.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HatchAngles {
+    /// Never. A line that cannot repeat stays red.
+    Off,
+    /// While drawing: the pointer is pulled to nearby angles that repeat.
+    WhileDrawing,
+    /// After drawing: the pointer is free, and the finished line is adjusted.
+    #[default]
+    AfterDrawing,
+}
+
+fn mode_id() -> egui::Id {
+    egui::Id::unique("pattern_editor_hatch_angles")
+}
+
+/// The person's present choice, for a host that keeps it between runs.
+pub fn hatch_angles_mode(ctx: &egui::Context) -> HatchAngles {
+    ctx.data(|data| data.get_temp(mode_id()))
+        .unwrap_or_default()
+}
+
+/// Sets the choice, for a host that kept it.
+pub fn set_hatch_angles_mode(ctx: &egui::Context, mode: HatchAngles) {
+    ctx.data_mut(|data| data.insert_temp(mode_id(), mode));
+}
+
+/// What the note beside a line says.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct AngleNote {
+    /// The line the note is about, and its angles in radians.
+    index: usize,
+    old_angle: f64,
+    new_angle: f64,
+    /// Other lines that turned with it.
+    others: usize,
+    /// The adjusted tile, while it waits for a yes. `None` once it is made.
+    proposal: Option<PatternTile>,
+}
+
+/// Two angles in degrees with as few decimals as tell them apart, up to two.
+fn angle_pair(old: f64, new: f64) -> (String, String) {
+    let text = |angle: f64, places: usize| {
+        let text = format!("{:.places$}", angle.to_degrees());
+        // "30.0" reads as "30", and "180" is the same line as "0".
+        let text = if text.contains('.') {
+            text.trim_end_matches('0').trim_end_matches('.')
+        } else {
+            &text
+        };
+        format!("{}°", if text == "180" { "0" } else { text })
+    };
+    let (a, b) = (text(old, 1), text(new, 1));
+    if a == b {
+        (text(old, 2), text(new, 2))
+    } else {
+        (a, b)
+    }
+}
+
+impl AngleNote {
+    fn text(&self) -> String {
+        let (old, new) = angle_pair(self.old_angle, self.new_angle);
+        let mut text = match (&self.proposal, old == new) {
+            (None, false) => format!("{old} became {new} so it can repeat in a hatch."),
+            (None, true) => {
+                format!("This {old} line turned by less than 0.01° so it can repeat in a hatch.")
+            }
+            (Some(_), _) => {
+                format!("{old} has to become {new} to repeat in a hatch. The dashed lines show it.")
+            }
+        };
+        match (self.others, self.proposal.is_some()) {
+            (0, _) => {}
+            (1, false) => text.push_str(" 1 joined line moved with it."),
+            (n, false) => text.push_str(&format!(" {n} joined lines moved with it.")),
+            (1, true) => text.push_str(" 1 joined line moves with it."),
+            (n, true) => text.push_str(&format!(" {n} joined lines move with it.")),
+        }
+        text
+    }
+
+    fn accept_label(&self) -> String {
+        let (_, new) = angle_pair(self.old_angle, self.new_angle);
+        if self.proposal.is_some() {
+            format!("Use {new}")
+        } else {
+            format!("OK, Use {new}")
+        }
+    }
+}
+
+/// The one line about red lines, with Hatch Angles on.
+fn red_line_text(count: usize, held: bool) -> &'static str {
+    match (count == 1, held) {
+        (true, false) => "The red line is at an angle that a hatch cannot repeat.",
+        (false, false) => "The red lines are at angles that a hatch cannot repeat.",
+        (true, true) => {
+            "The red line cannot turn without breaking a joint. Move one of its ends, or draw it again."
+        }
+        (false, true) => {
+            "The red lines cannot turn without breaking a joint. Move their ends, or draw them again."
+        }
+    }
+}
+
+impl PatternEditorState {
+    /// Reads the host's switch and the person's choice, once a frame.
+    pub(super) fn sync_hatch_angles(&mut self, ctx: &egui::Context, host: &dyn HatchHost) {
+        let mode = host.hatch_angles().then(|| hatch_angles_mode(ctx));
+        if let Some(mode) = mode {
+            self.assists.angle_snap = mode == HatchAngles::WhileDrawing;
+        }
+        self.hatch_angles = mode;
+    }
+
+    /// Called when a line has been drawn or changed, after its own undo step.
+    pub(super) fn angles_after_edit(&mut self) {
+        if self.hatch_angles == Some(HatchAngles::AfterDrawing) {
+            self.adjust_red_lines();
+        }
+    }
+
+    /// Adjusts the red lines, or proposes to when the move would show.
+    pub(super) fn adjust_red_lines(&mut self) {
+        self.angle_note = None;
+        self.angles_held = false;
+        let (tile, turns, farthest_mm) = match fit_to_repeat(&self.tile) {
+            RepeatFit::AlreadyFits => return,
+            RepeatFit::CannotFit { .. } => {
+                self.angles_held = true;
+                return;
+            }
+            RepeatFit::Fitted {
+                tile,
+                turns,
+                farthest_mm,
+            } => (tile, turns, farthest_mm),
+        };
+        // The line just drawn or picked, else the first that turned.
+        let Some(about) = turns
+            .iter()
+            .find(|t| Some(t.index) == self.selected)
+            .or_else(|| turns.first())
+        else {
+            return;
+        };
+        let quiet = farthest_mm < QUIET_SHARE * tile.width.min(tile.height);
+        self.angle_note = Some(AngleNote {
+            index: about.index,
+            old_angle: about.old_angle,
+            new_angle: about.new_angle,
+            others: turns.len() - 1,
+            proposal: (!quiet).then(|| tile.clone()),
+        });
+        if quiet {
+            self.take_adjusted(tile);
+        }
+    }
+
+    /// Puts the adjusted tile in place, as an undo step of its own.
+    fn take_adjusted(&mut self, tile: PatternTile) {
+        self.tile = tile;
+        self.refresh_untileable_lines();
+        self.continuation_ready_at = self
+            .tile
+            .boundary_points()
+            .iter()
+            .map(|point| point.is_continuation.then(Instant::now))
+            .collect();
+        self.record_step();
+    }
+
+    /// The yes to a note: makes a proposed move, and closes the note.
+    fn accept_angle_note(&mut self) {
+        if self.angle_note.take().is_some_and(|n| n.proposal.is_some()) {
+            // Worked out again, not taken from the note: the line type may have
+            // changed since, and that change must stay.
+            self.record_step();
+            if let RepeatFit::Fitted { tile, .. } = fit_to_repeat(&self.tile) {
+                self.take_adjusted(tile);
+            }
+        }
+    }
+
+    /// Forgets the note. A proposal that was not taken leaves the line red.
+    pub(super) fn drop_angle_note(&mut self) {
+        self.angle_note = None;
+        self.angles_held = false;
+    }
+
+    /// The status line about red lines, and the button that adjusts them.
+    pub(super) fn red_line_status(&mut self, ui: &mut egui::Ui) {
+        let count = self.resize_invalid_lines.len();
+        let proposed = self
+            .angle_note
+            .as_ref()
+            .is_some_and(|note| note.proposal.is_some());
+        // A proposal says all this beside the line. Once is enough.
+        if count == 0 || proposed || self.is_resizing() {
+            return;
+        }
+        ui.colored_label(
+            ui.visuals().error_fg_color,
+            red_line_text(count, self.angles_held),
+        );
+        if !self.angles_held {
+            let label = if count == 1 {
+                "Adjust It"
+            } else {
+                "Adjust Them"
+            };
+            if ui.button(label).clicked() {
+                self.record_step();
+                self.adjust_red_lines();
+            }
+        }
+    }
+
+    /// The choice, right-aligned above the assist buttons.
+    pub(super) fn hatch_angles_choice(&mut self, ctx: &egui::Context, canvas: egui::Rect) {
+        let Some(mode) = self.hatch_angles else {
+            return;
+        };
+        let mut chosen = mode;
+        egui::Area::new(egui::Id::unique("pattern_editor_hatch_angles_choice"))
+            .order(spatial_ui_kit::layers::Layer::Floating.order())
+            .pivot(egui::Align2::RIGHT_BOTTOM)
+            .fixed_pos(canvas.right_bottom() + egui::vec2(-12.0, -44.0))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Hatch Angles");
+                    spatial_ui_kit::choice_toggle::ChoiceToggle::new(
+                        &mut chosen,
+                        &[
+                            (HatchAngles::Off, "Off"),
+                            (HatchAngles::WhileDrawing, "While I Draw"),
+                            (HatchAngles::AfterDrawing, "After I Draw"),
+                        ],
+                    )
+                    .fit_labels()
+                    .show(ui);
+                });
+            });
+        if chosen != mode {
+            set_hatch_angles_mode(ctx, chosen);
+            self.hatch_angles = Some(chosen);
+            self.assists.angle_snap = chosen == HatchAngles::WhileDrawing;
+            // Lines that are red already are what the person means to fix.
+            self.angles_after_edit();
+        }
+    }
+
+    /// The proposed lines, dashed, over the drawn ones.
+    pub(super) fn draw_angle_proposal(
+        &self,
+        painter: &egui::Painter,
+        tile_rect: egui::Rect,
+        color: egui::Color32,
+    ) {
+        let Some(tile) = self.angle_note.as_ref().and_then(|n| n.proposal.as_ref()) else {
+            return;
+        };
+        for (new, old) in tile.elements().iter().zip(self.tile.elements()) {
+            if let (TileElement::Line { p0, p1 }, true) = (new, new != old) {
+                let at = |p| model_to_screen(tile_rect, tile.width, tile.height, p);
+                painter.extend(egui::Shape::dashed_line(
+                    &[at(*p0), at(*p1)],
+                    egui::Stroke::new(LINE_WIDTH + 0.5, color),
+                    6.0,
+                    4.0,
+                ));
+            }
+        }
+    }
+
+    /// The note beside its line, inside `canvas` and clear of the line.
+    pub(super) fn show_angle_note(
+        &mut self,
+        ctx: &egui::Context,
+        painter: &egui::Painter,
+        canvas: egui::Rect,
+        tile_rect: egui::Rect,
+    ) {
+        let Some(note) = self.angle_note.clone() else {
+            return;
+        };
+        let Some((p0, p1)) = self
+            .tile
+            .elements()
+            .get(note.index)
+            .and_then(TileElement::endpoints)
+        else {
+            self.angle_note = None;
+            return;
+        };
+        let at = |p| model_to_screen(tile_rect, self.tile.width, self.tile.height, p);
+        let line = egui::Rect::from_two_pos(at(p0), at(p1));
+        let id = egui::Id::unique("pattern_editor_angle_note");
+        // Last frame's size; the first frame guesses.
+        let size = ctx
+            .memory(|memory| memory.area_rect(id))
+            .map_or(egui::vec2(NOTE_WIDTH, 96.0), |rect| rect.size());
+        let bounds = egui::Rect::from_min_max(
+            canvas.min + egui::vec2(8.0, self.tile_fit_top_inset + 8.0),
+            canvas.max - egui::vec2(8.0, 84.0),
+        );
+        let card = note_place(line, size, bounds);
+        let ink = ctx.global_style().visuals.warn_fg_color;
+        let toward = line.center();
+        let edge = card.clamp(toward);
+        if !card.contains(toward) {
+            painter.line_segment([edge, toward], egui::Stroke::new(1.0, ink));
+        }
+        let (mut accept, mut decline) = (false, false);
+        egui::Area::new(id)
+            .order(spatial_ui_kit::layers::Layer::Floating.order())
+            .fixed_pos(card.min)
+            .show(ctx, |ui| {
+                let visuals = ui.visuals().clone();
+                egui::Frame::new()
+                    .fill(visuals.window_fill)
+                    .stroke(egui::Stroke::new(1.0, ink))
+                    .corner_radius(egui::CornerRadius::same(8))
+                    .inner_margin(egui::Margin::same(10))
+                    .show(ui, |ui| {
+                        ui.set_width(NOTE_WIDTH - 22.0);
+                        ui.label(
+                            egui::RichText::new(note.text()).color(visuals.strong_text_color()),
+                        );
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            accept = ui.button(note.accept_label()).clicked();
+                            decline =
+                                note.proposal.is_some() && ui.button("Leave It Red").clicked();
+                        });
+                    });
+            });
+        if accept {
+            self.accept_angle_note();
+        } else if decline {
+            self.drop_angle_note();
+        }
+    }
+}
+
+/// Where the note goes: above its line, else below, else beside it, always
+/// inside `bounds`.
+fn note_place(line: egui::Rect, size: egui::Vec2, bounds: egui::Rect) -> egui::Rect {
+    let center = line.center();
+    let spots = [
+        egui::pos2(center.x - size.x / 2.0, line.top() - NOTE_GAP - size.y),
+        egui::pos2(center.x - size.x / 2.0, line.bottom() + NOTE_GAP),
+        egui::pos2(line.right() + NOTE_GAP, center.y - size.y / 2.0),
+        egui::pos2(line.left() - NOTE_GAP - size.x, center.y - size.y / 2.0),
+    ];
+    let inside = |min: egui::Pos2| {
+        let most = (bounds.max - size).max(bounds.min);
+        egui::Rect::from_min_size(min.clamp(bounds.min, most), size)
+    };
+    spots
+        .into_iter()
+        .map(inside)
+        .find(|card| !card.intersects(line.expand(2.0)))
+        .unwrap_or_else(|| inside(spots[2]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Host {
+        on: bool,
+    }
+
+    impl HatchHost for Host {
+        fn theme(&self) -> crate::ui::HatchTheme {
+            crate::ui::HatchTheme::from_visuals(&egui::Visuals::dark())
+        }
+        fn line_patterns(&self) -> &[LinePattern] {
+            &[]
+        }
+        fn pattern_unit(&self) -> PatternUnit {
+            PatternUnit::Millimeters
+        }
+        fn pat_description(&self) -> &str {
+            "test host"
+        }
+        fn hatch_angles(&self) -> bool {
+            self.on
+        }
+    }
+
+    fn state(mode: Option<HatchAngles>) -> PatternEditorState {
+        let mut state = PatternEditorState::default();
+        state.assists.object_snap = false;
+        state.assists.angle_snap = false;
+        state.hatch_angles = mode;
+        state
+    }
+
+    fn draw(state: &mut PatternEditorState, from: (f64, f64), to: (f64, f64)) {
+        state.set_tool(PatternEditorTool::Line);
+        state.click_tile(Coordinate::new(from.0, from.1));
+        state.click_tile(Coordinate::new(to.0, to.1));
+    }
+
+    /// 30 degrees, 80 mm long, on a 100 mm tile: the fit moves it 0.18 mm.
+    const THIRTY: ((f64, f64), (f64, f64)) = ((10.0, 10.0), (79.282_032_302_755, 50.0));
+    /// The fit moves this one more than one percent of the tile.
+    const FAR: ((f64, f64), (f64, f64)) = ((5.0, 10.0), (95.0, 13.6));
+
+    fn frame(
+        ctx: &egui::Context,
+        state: &mut PatternEditorState,
+        on: bool,
+        at: Vec<egui::Event>,
+    ) -> String {
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(900.0, 700.0),
+                )),
+                events: at,
+                ..Default::default()
+            },
+            |ui| {
+                state.show(ui, &Host { on }, TileUnitPreference::Centimeters);
+            },
+        );
+        out.textures_delta.clear();
+        fn text(shape: &egui::Shape, all: &mut String) {
+            match shape {
+                egui::Shape::Text(t) => {
+                    all.push_str(t.galley.text());
+                    all.push('\n');
+                }
+                egui::Shape::Vec(v) => v.iter().for_each(|s| text(s, all)),
+                _ => {}
+            }
+        }
+        let mut all = String::new();
+        out.shapes.iter().for_each(|s| text(&s.shape, &mut all));
+        all
+    }
+
+    #[test]
+    fn a_small_move_is_made_and_named_and_one_undo_brings_the_drawn_line_back() {
+        let mut state = state(Some(HatchAngles::AfterDrawing));
+        draw(&mut state, THIRTY.0, THIRTY.1);
+        assert!(state.resize_invalid_lines.is_empty());
+        let note = state.angle_note.clone().unwrap();
+        assert_eq!(note.text(), "30° became 29.7° so it can repeat in a hatch.");
+        assert_eq!(note.accept_label(), "OK, Use 29.7°");
+        let fitted = state.tile.clone();
+
+        assert!(state.undo());
+        assert_eq!(
+            state.tile.elements()[0],
+            TileElement::Line {
+                p0: Coordinate::new(THIRTY.0.0, THIRTY.0.1),
+                p1: Coordinate::new(THIRTY.1.0, THIRTY.1.1),
+            }
+        );
+        assert_eq!(state.resize_invalid_lines, vec![0], "red, as it was drawn");
+        assert_eq!(state.angle_note, None);
+        assert!(state.redo());
+        assert_eq!(state.tile, fitted);
+        assert!(!state.can_redo(), "redo adds no step of its own");
+        assert!(state.undo() && state.undo());
+        assert!(state.tile.elements().is_empty());
+        assert!(!state.can_undo());
+    }
+
+    #[test]
+    fn a_move_that_shows_waits_for_a_yes() {
+        let mut state = state(Some(HatchAngles::AfterDrawing));
+        draw(&mut state, FAR.0, FAR.1);
+        let drawn = state.tile.clone();
+        assert_eq!(state.resize_invalid_lines, vec![0]);
+        let note = state.angle_note.clone().unwrap();
+        assert!(note.proposal.is_some());
+        assert!(note.text().contains("has to become"), "{}", note.text());
+
+        // Leaving it changes nothing.
+        let mut left = state.clone();
+        left.drop_angle_note();
+        assert_eq!(left.tile, drawn);
+
+        // A line type picked meanwhile is kept.
+        let style = LinePattern {
+            name: "Mine".into(),
+            ..LinePattern::continuous()
+        };
+        state.tile.set_style(0, style.clone());
+        state.accept_angle_note();
+        assert!(state.resize_invalid_lines.is_empty());
+        assert_ne!(state.tile.elements(), drawn.elements());
+        assert_eq!(state.tile.style(0), style);
+        assert!(state.undo());
+        assert_eq!(state.tile.elements(), drawn.elements());
+        assert_eq!(state.tile.style(0), style, "the pick is a step of its own");
+    }
+
+    #[test]
+    fn without_the_switch_or_with_another_choice_nothing_moves() {
+        for mode in [
+            None,
+            Some(HatchAngles::Off),
+            Some(HatchAngles::WhileDrawing),
+        ] {
+            let mut state = state(mode);
+            draw(&mut state, THIRTY.0, THIRTY.1);
+            assert_eq!(state.resize_invalid_lines, vec![0], "{mode:?}");
+            assert_eq!(state.angle_note, None);
+        }
+    }
+
+    #[test]
+    fn a_drawing_made_click_by_click_ends_with_no_red_line() {
+        // Two uprights and three slanted lines that meet at a free point.
+        let mut state = state(Some(HatchAngles::AfterDrawing));
+        state.tile = PatternTile::new_rectangular(100.0, 178.0);
+        state.clear_history();
+        state.assists.object_snap = true;
+        state.mm_per_px = 0.2;
+        let p = (36.6, 74.76);
+        for (a, b) in [
+            ((18.0, 0.0), (18.0, 178.0)),
+            ((82.2, 0.0), (82.2, 178.0)),
+            ((18.0, 178.0), p),
+            ((82.2, 178.0), p),
+            ((18.0, 0.0), p),
+        ] {
+            draw(&mut state, a, b);
+            if state
+                .angle_note
+                .as_ref()
+                .is_some_and(|n| n.proposal.is_some())
+            {
+                state.accept_angle_note();
+            }
+            assert!(state.resize_invalid_lines.is_empty());
+        }
+        assert_eq!(state.tile.elements().len(), 5);
+        let end = |i: usize| state.tile.elements()[i].endpoints().unwrap().1;
+        assert_eq!(end(2), end(3));
+        assert_eq!(end(2), end(4));
+    }
+
+    #[test]
+    fn a_line_held_at_both_ends_says_so() {
+        let mut state = state(Some(HatchAngles::AfterDrawing));
+        for (x, y) in [(20.0, 20.0), (71.0, 52.3)] {
+            state
+                .tile
+                .try_add(TileElement::Point {
+                    at: Coordinate::new(x, y),
+                })
+                .unwrap();
+        }
+        state.record_step();
+        draw(&mut state, (20.0, 20.0), (71.0, 52.3));
+        assert!(state.angles_held);
+        assert_eq!(state.angle_note, None);
+        let ctx = egui::Context::default();
+        let shown = frame(&ctx, &mut state, true, vec![]);
+        assert!(
+            shown.contains("cannot turn without breaking a joint"),
+            "{shown}"
+        );
+        assert!(!shown.contains("Adjust It"));
+    }
+
+    #[test]
+    fn the_next_action_closes_the_note() {
+        let mut state = state(Some(HatchAngles::AfterDrawing));
+        draw(&mut state, THIRTY.0, THIRTY.1);
+        state.click_tile(Coordinate::new(20.0, 80.0));
+        assert_eq!(state.angle_note, None);
+        draw(&mut state, FAR.0, FAR.1);
+        assert!(state.angle_note.is_some());
+        state.delete_selected();
+        assert_eq!(state.angle_note, None);
+    }
+
+    #[test]
+    fn a_dragged_end_is_adjusted_too() {
+        let mut state = state(Some(HatchAngles::AfterDrawing));
+        draw(&mut state, (10.0, 10.0), (60.0, 60.0));
+        assert_eq!(state.angle_note, None, "45 degrees repeats as drawn");
+        let from = Coordinate::new(60.0, 60.0);
+        state.grip_drag = Some(GripDrag {
+            index: 0,
+            kind: GripKind::End,
+            original: state.tile.elements()[0].clone(),
+            from,
+            to: Coordinate::new(THIRTY.1.0, THIRTY.1.1),
+        });
+        state.finish_grip_drag();
+        assert!(state.resize_invalid_lines.is_empty());
+        assert!(state.angle_note.is_some());
+    }
+
+    #[test]
+    fn the_window_shows_the_choice_the_note_and_one_red_line_message() {
+        let ctx = egui::Context::default();
+        let mut state = state(None);
+        for _ in 0..3 {
+            frame(&ctx, &mut state, true, vec![]);
+        }
+        let shown = frame(&ctx, &mut state, true, vec![]);
+        for word in ["Hatch Angles", "While I Draw", "After I Draw", "OSNAP"] {
+            assert!(shown.contains(word), "{word} in {shown}");
+        }
+        assert!(!shown.contains("POLAR"));
+        assert_eq!(state.hatch_angles, Some(HatchAngles::AfterDrawing));
+
+        state.assists.object_snap = false;
+        draw(&mut state, THIRTY.0, THIRTY.1);
+        frame(&ctx, &mut state, true, vec![]);
+        let shown = frame(&ctx, &mut state, true, vec![]);
+        assert!(shown.contains("30° became 29.7°"), "{shown}");
+        assert!(!shown.contains("cannot repeat"));
+
+        state.undo();
+        let shown = frame(&ctx, &mut state, true, vec![]);
+        assert_eq!(shown.matches("cannot repeat").count(), 1, "{shown}");
+        assert!(shown.contains("Adjust It") && !shown.contains("exported"));
+
+        // The host says no: the plain Polar toggle and the old message.
+        let shown = frame(&ctx, &mut state, false, vec![]);
+        assert!(shown.contains("POLAR") && shown.contains("exported"));
+        assert!(!shown.contains("Hatch Angles") && !shown.contains("Adjust It"));
+    }
+
+    #[test]
+    fn a_new_choice_is_kept_for_the_next_pattern() {
+        let ctx = egui::Context::default();
+        set_hatch_angles_mode(&ctx, HatchAngles::WhileDrawing);
+        let mut state = state(None);
+        frame(&ctx, &mut state, true, vec![]);
+        assert_eq!(state.hatch_angles, Some(HatchAngles::WhileDrawing));
+        assert!(state.assists.angle_snap);
+    }
+
+    #[test]
+    fn angles_show_as_few_decimals_as_tell_them_apart() {
+        let pair = |a: f64, b: f64| {
+            let (a, b) = angle_pair(a.to_radians(), b.to_radians());
+            format!("{a} {b}")
+        };
+        assert_eq!(pair(30.0, 29.745), "30° 29.7°");
+        assert_eq!(pair(30.01, 30.04), "30.01° 30.04°");
+        assert_eq!(pair(100.0, 90.0), "100° 90°");
+        assert_eq!(pair(179.99, 2.0), "0° 2°");
+        assert_eq!(pair(45.0, 45.001), "45° 45°");
+    }
+
+    #[test]
+    fn the_note_keeps_clear_of_its_line_and_inside_the_canvas() {
+        let bounds = egui::Rect::from_min_size(egui::pos2(100.0, 100.0), egui::vec2(600.0, 500.0));
+        let size = egui::vec2(236.0, 96.0);
+        for (a, b) in [
+            ((300.0, 400.0), (500.0, 350.0)),
+            ((300.0, 110.0), (500.0, 180.0)),
+            ((350.0, 110.0), (360.0, 590.0)),
+            ((690.0, 110.0), (680.0, 590.0)),
+        ] {
+            let line = egui::Rect::from_two_pos(egui::pos2(a.0, a.1), egui::pos2(b.0, b.1));
+            let card = note_place(line, size, bounds);
+            assert!(bounds.contains_rect(card), "{card:?}");
+            assert!(!card.intersects(line), "{card:?} on {line:?}");
+        }
+        // Too small for the note: still no panic.
+        note_place(
+            bounds,
+            size,
+            egui::Rect::from_min_size(bounds.min, egui::vec2(50.0, 20.0)),
+        );
+    }
+}

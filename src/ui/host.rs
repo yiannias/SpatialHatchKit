@@ -208,6 +208,35 @@ pub const ARC_MODE_ITEMS: &[(&str, &str, bool, &str)] = &[
     ("arc.start_end_radius", "Start, End, Radius", true, ""),
 ];
 
+/// Label and hover text of the three toggles every editor has.
+const SNAP_CAPS: [(&str, &str); 3] = [
+    ("GSNAP", "Grid snap: round points to the grid"),
+    (
+        "OSNAP",
+        "Object snap: snap to boundary points and tile edges",
+    ),
+    ("ORTHO", "Ortho: constrain lines to horizontal or vertical"),
+];
+
+/// Toggles as plain selectable labels, for a host without its own art.
+fn plain_caps<const N: usize>(
+    ui: &mut Ui,
+    states: [bool; N],
+    caps: [(&str, &str); N],
+) -> [bool; N] {
+    let mut clicked = [false; N];
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+        for (i, (label, tip)) in caps.into_iter().enumerate() {
+            clicked[i] = ui
+                .add(egui::Button::selectable(states[i], label))
+                .on_hover_text(tip)
+                .clicked();
+        }
+    });
+    clicked
+}
+
 /// What an app must provide to host the hatch list and editor. The four
 /// methods without a default are the minimum; the rest have defaults that
 /// describe a host with no special art, no reference checks and no DWG
@@ -235,6 +264,20 @@ pub trait HatchHost {
         false
     }
 
+    /// Whether the editor offers Hatch Angles in place of the Polar toggle: a
+    /// choice between angles matched while drawing and lines adjusted after
+    /// drawing, with a note beside each line that moved. The default is no.
+    fn hatch_angles(&self) -> bool {
+        false
+    }
+
+    /// Draws the grid snap, object snap, and ortho toggles, for an editor whose
+    /// fourth one is the Hatch Angles choice. Same rules as
+    /// [`Self::drawing_assist_caps`]. The default draws plain labels.
+    fn snap_caps(&self, ui: &mut Ui, states: [bool; 3]) -> [bool; 3] {
+        plain_caps(ui, states, SNAP_CAPS)
+    }
+
     /// Paints the monochrome glyph for `key` into `rect` in `color`. Returns
     /// `false` when there is no art for `key`, and the caller falls back to
     /// its own letter glyph. The default draws the shared kit icon for `key`
@@ -257,26 +300,8 @@ pub trait HatchHost {
     /// `polar_tip` is the hover text for the polar toggle, which varies by
     /// tool. The default draws plain selectable labels.
     fn drawing_assist_caps(&self, ui: &mut Ui, states: [bool; 4], polar_tip: &str) -> [bool; 4] {
-        let caps: [(&str, &str); 4] = [
-            ("GSNAP", "Grid snap: round points to the grid"),
-            (
-                "OSNAP",
-                "Object snap: snap to boundary points and tile edges",
-            ),
-            ("ORTHO", "Ortho: constrain lines to horizontal or vertical"),
-            ("POLAR", polar_tip),
-        ];
-        let mut clicked = [false; 4];
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
-            for (i, (label, tip)) in caps.into_iter().enumerate() {
-                clicked[i] = ui
-                    .add(egui::Button::selectable(states[i], label))
-                    .on_hover_text(tip)
-                    .clicked();
-            }
-        });
-        clicked
+        let [grid, object, ortho] = SNAP_CAPS;
+        plain_caps(ui, states, [grid, object, ortho, ("POLAR", polar_tip)])
     }
 
     /// The segments that draw one tile element, in tile millimetres. The
