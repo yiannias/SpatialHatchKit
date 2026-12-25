@@ -22,6 +22,15 @@ const MARK_RADIUS: f32 = 7.0;
 const NOTE_WIDTH: f32 = 236.0;
 /// Clear space between the note and its line, in points.
 const NOTE_GAP: f32 = 22.0;
+/// Diameter and ring radius of the Hatch Angles "i" button, in points.
+const INFO_SIZE: f32 = 16.0;
+const INFO_RADIUS: f32 = 7.5;
+/// Width of the Hatch Angles explanation box, in points.
+const HELP_WIDTH: f32 = 320.0;
+/// Inner margin of the explanation box, in points.
+const HELP_MARGIN: f32 = 10.0;
+/// The explanation box's egui id.
+const HELP_ID: &str = "pattern_editor_hatch_angles_help";
 
 /// When a drawn line is brought to an angle that a hatch can repeat.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -283,6 +292,25 @@ fn pitch_picture(ui: &mut egui::Ui, over: i32, up: i32, tile: (f64, f64)) {
     }
 }
 
+/// One paragraph of the explanation box, with its lead words stronger and
+/// the rest in the ordinary words color.
+fn help_paragraph(ui: &mut egui::Ui, lead: &str, rest: &str) {
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = HELP_WIDTH - 2.0 * HELP_MARGIN;
+    job.append(
+        lead,
+        0.0,
+        egui::text::TextFormat::simple(font.clone(), ui.visuals().strong_text_color()),
+    );
+    job.append(
+        rest,
+        0.0,
+        egui::text::TextFormat::simple(font, ui.visuals().text_color()),
+    );
+    ui.label(job);
+}
+
 /// The suggested answer: the blue of the window's own Apply, at row height.
 pub(super) fn suggested_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
     let (rect, _) = ui.allocate_exact_size(row_button_size(ui, label), egui::Sense::hover());
@@ -343,6 +371,8 @@ impl PatternEditorState {
         let mode = host.hatch_angles().then(|| hatch_angles_mode(ctx));
         if let Some(mode) = mode {
             self.assists.angle_snap = mode == HatchAngles::WhileDrawing;
+        } else {
+            self.hatch_help_open = false;
         }
         self.hatch_angles = mode;
     }
@@ -652,14 +682,48 @@ impl PatternEditorState {
     }
 
     /// The choice, under the preview's other settings: over the canvas it would
-    /// cover a corner of the tile.
+    /// cover a corner of the tile. The circled "i" after the words opens the
+    /// explanation of the whole idea.
     pub(super) fn hatch_angles_choice(&mut self, ui: &mut egui::Ui) {
         let Some(mode) = self.hatch_angles else {
             return;
         };
         let mut chosen = mode;
         ui.add_space(8.0);
-        ui.label("Hatch Angles");
+        let mut info_rect = egui::Rect::ZERO;
+        let mut info_clicked = false;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.label("Hatch Angles");
+            let (rect, response) =
+                ui.allocate_exact_size(egui::vec2(INFO_SIZE, INFO_SIZE), egui::Sense::click());
+            info_rect = rect;
+            info_clicked = response.clicked();
+            let color = if response.hovered() {
+                ui.visuals().strong_text_color()
+            } else {
+                ui.visuals().text_color()
+            };
+            let painter = ui.painter();
+            painter.circle_stroke(rect.center(), INFO_RADIUS, egui::Stroke::new(1.0, color));
+            painter.text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                "i",
+                egui::FontId::proportional(12.0),
+                color,
+            );
+        });
+        let click_elsewhere = !info_clicked && ui.input(|input| input.pointer.any_click());
+        if info_clicked {
+            self.hatch_help_open = !self.hatch_help_open;
+            ui.ctx().request_repaint();
+        } else if click_elsewhere {
+            self.hatch_help_open = false;
+        }
+        if self.hatch_help_open {
+            self.show_hatch_help(ui.ctx(), info_rect);
+        }
         ui.add_space(2.0);
         spatial_ui_kit::choice_toggle::ChoiceToggle::new(
             &mut chosen,
@@ -677,6 +741,55 @@ impl PatternEditorState {
             self.hatch_angles = Some(chosen);
             self.assists.angle_snap = chosen == HatchAngles::WhileDrawing;
         }
+    }
+
+    /// The explanation box beside the circled "i", floating over the drawing's
+    /// left edge without moving anything else.
+    fn show_hatch_help(&self, ctx: &egui::Context, anchor: egui::Rect) {
+        let pos = egui::pos2(anchor.right() + 8.0, anchor.top() - 2.0);
+        egui::Area::new(egui::Id::unique(HELP_ID))
+            .order(spatial_ui_kit::layers::Layer::Floating.order())
+            .fixed_pos(pos)
+            .show(ctx, |ui| {
+                let visuals = ui.visuals().clone();
+                egui::Frame::new()
+                    .fill(visuals.window_fill)
+                    .stroke(visuals.window_stroke)
+                    .corner_radius(egui::CornerRadius::same(8))
+                    .inner_margin(egui::Margin::same(HELP_MARGIN as i8))
+                    .show(ui, |ui| {
+                        ui.set_width(HELP_WIDTH - 2.0 * HELP_MARGIN);
+                        ui.label(
+                            egui::RichText::new("What Hatch Angles Does")
+                                .strong()
+                                .color(visuals.strong_text_color()),
+                        );
+                        ui.add_space(6.0);
+                        ui.label(
+                            "A hatch is one tile, repeated. A slanted line meets itself in the next tiles only if it goes a whole number of tiles over while it goes a whole number up, like a roof pitch: 3 over and 2 up. At any other angle, a hatch cannot draw it.",
+                        );
+                        ui.add_space(6.0);
+                        pitch_picture(ui, 3, 2, (1.0, 1.0));
+                        ui.add_space(6.0);
+                        help_paragraph(
+                            ui,
+                            "Off: ",
+                            "your line stays as you drew it. If it cannot repeat, it is marked, and Apply waits until you change it.",
+                        );
+                        ui.add_space(4.0);
+                        help_paragraph(
+                            ui,
+                            "While I Draw: ",
+                            "your line is pulled to the nearest angle that works.",
+                        );
+                        ui.add_space(4.0);
+                        help_paragraph(
+                            ui,
+                            "After I Draw: ",
+                            "draw freely. The line is then turned a little, and you can put it back.",
+                        );
+                    });
+            });
     }
 
     /// The preview, drawn from the hatch's own lines and not from copies of the
@@ -968,26 +1081,30 @@ mod tests {
     /// The fit moves this one more than one percent of the tile.
     const FAR: ((f64, f64), (f64, f64)) = ((5.0, 10.0), (95.0, 13.6));
 
-    fn frame(
+    fn run_frame(
         ctx: &egui::Context,
         state: &mut PatternEditorState,
         on: bool,
-        at: Vec<egui::Event>,
-    ) -> String {
-        let mut out = ctx.run_ui(
+        time: f64,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        ctx.run_ui(
             egui::RawInput {
+                time: Some(time),
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
                     egui::vec2(900.0, 700.0),
                 )),
-                events: at,
+                events,
                 ..Default::default()
             },
             |ui| {
                 state.show(ui, &Host { on }, TileUnitPreference::Centimeters);
             },
-        );
-        out.textures_delta.clear();
+        )
+    }
+
+    fn all_text(out: &egui::FullOutput) -> String {
         fn text(shape: &egui::Shape, all: &mut String) {
             match shape {
                 egui::Shape::Text(t) => {
@@ -1001,6 +1118,108 @@ mod tests {
         let mut all = String::new();
         out.shapes.iter().for_each(|s| text(&s.shape, &mut all));
         all
+    }
+
+    fn frame(
+        ctx: &egui::Context,
+        state: &mut PatternEditorState,
+        on: bool,
+        at: Vec<egui::Event>,
+    ) -> String {
+        // Later than any earlier frame: input time never goes back.
+        let time = ctx.input(|input| input.time) + 1.0;
+        let out = run_frame(ctx, state, on, time, at);
+        let all = all_text(&out);
+        out.drop_without_applying_deltas();
+        all
+    }
+
+    /// The circled "i": its center, ring color, and ring radius.
+    fn info_circle(out: &egui::FullOutput) -> Option<(egui::Pos2, egui::Color32, f32)> {
+        fn find(shape: &egui::Shape) -> Option<(egui::Pos2, egui::Color32, f32)> {
+            match shape {
+                egui::Shape::Circle(circle)
+                    if (circle.stroke.width - 1.0).abs() < 0.01
+                        && (circle.radius - INFO_RADIUS).abs() < 0.01
+                        && circle.center.x < 240.0 =>
+                {
+                    Some((circle.center, circle.stroke.color, circle.radius))
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(find),
+                _ => None,
+            }
+        }
+        out.shapes.iter().find_map(|s| find(&s.shape))
+    }
+
+    /// The ink and rect of the one text `label`.
+    fn text_ink_rect(out: &egui::FullOutput, label: &str) -> Option<(egui::Color32, egui::Rect)> {
+        fn find(shape: &egui::Shape, label: &str) -> Option<(egui::Color32, egui::Rect)> {
+            match shape {
+                egui::Shape::Text(text) if text.galley.text() == label => {
+                    let mut ink = text.galley.job.sections.first()?.format.color;
+                    if ink == egui::Color32::PLACEHOLDER {
+                        ink = text.fallback_color;
+                    }
+                    if let Some(over) = text.override_text_color {
+                        ink = over;
+                    }
+                    let rect = text.galley.rect.translate(text.pos.to_vec2());
+                    Some((ink, rect))
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| find(s, label)),
+                _ => None,
+            }
+        }
+        out.shapes.iter().find_map(|s| find(&s.shape, label))
+    }
+
+    fn click_at(
+        ctx: &egui::Context,
+        state: &mut PatternEditorState,
+        on: bool,
+        time: &mut f64,
+        pos: egui::Pos2,
+    ) {
+        *time += 1.0 / 60.0;
+        run_frame(ctx, state, on, *time, vec![egui::Event::PointerMoved(pos)])
+            .drop_without_applying_deltas();
+        for pressed in [true, false] {
+            *time += 1.0 / 60.0;
+            run_frame(
+                ctx,
+                state,
+                on,
+                *time,
+                vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            )
+            .drop_without_applying_deltas();
+        }
+    }
+
+    fn press_escape(ctx: &egui::Context, state: &mut PatternEditorState, on: bool, time: &mut f64) {
+        for pressed in [true, false] {
+            *time += 1.0 / 60.0;
+            run_frame(
+                ctx,
+                state,
+                on,
+                *time,
+                vec![egui::Event::Key {
+                    key: egui::Key::Escape,
+                    physical_key: Some(egui::Key::Escape),
+                    pressed,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            )
+            .drop_without_applying_deltas();
+        }
     }
 
     #[test]
@@ -1635,6 +1854,207 @@ mod tests {
         draw(&mut state, THIRTY.1, (31.0, 83.0));
         let shown = frame(&ctx, &mut state, true, vec![]);
         assert!(shown.contains("roof pitch") && !shown.contains("over\n"));
+    }
+
+    fn run_frame_canvas(
+        ctx: &egui::Context,
+        state: &mut PatternEditorState,
+        on: bool,
+        time: f64,
+    ) -> (egui::FullOutput, egui::Rect) {
+        let mut canvas = egui::Rect::ZERO;
+        let out = ctx.run_ui(
+            egui::RawInput {
+                time: Some(time),
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(900.0, 700.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                let (_, rect) = state.show(ui, &Host { on }, TileUnitPreference::Centimeters);
+                canvas = rect;
+            },
+        );
+        (out, canvas)
+    }
+
+    #[test]
+    fn the_hatch_angles_info_circle_is_there_with_each_choice_and_with_a_message() {
+        for mode in [
+            HatchAngles::Off,
+            HatchAngles::WhileDrawing,
+            HatchAngles::AfterDrawing,
+        ] {
+            let ctx = egui::Context::default();
+            let mut state = state(Some(mode));
+            let mut time = ctx.input(|input| input.time) + 1.0;
+            let mut base_ink = egui::Color32::PLACEHOLDER;
+            let mut words_ink = egui::Color32::PLACEHOLDER;
+            let mut center = egui::Pos2::ZERO;
+            for _ in 0..2 {
+                time += 1.0 / 60.0;
+                let out = run_frame(&ctx, &mut state, true, time, vec![]);
+                let text = all_text(&out);
+                let (circle_center, ink, radius) =
+                    info_circle(&out).expect("the circled i is there");
+                base_ink = ink;
+                center = circle_center;
+                words_ink = text_ink_rect(&out, "Hatch Angles")
+                    .expect("the words are drawn")
+                    .0;
+                assert_eq!(radius, INFO_RADIUS);
+                assert!(text.contains("Hatch Angles"), "{mode:?}: {text}");
+                assert!(!text.contains("What Hatch Angles Does"), "{mode:?}");
+                out.drop_without_applying_deltas();
+            }
+            assert_eq!(base_ink, words_ink, "{mode:?}: the ring is the words' ink");
+            // Under the mouse the ring is brighter.
+            let mut hover_ink = base_ink;
+            for _ in 0..2 {
+                time += 1.0 / 60.0;
+                let out = run_frame(
+                    &ctx,
+                    &mut state,
+                    true,
+                    time,
+                    vec![egui::Event::PointerMoved(center)],
+                );
+                hover_ink = info_circle(&out).expect("the circled i is still there").1;
+                out.drop_without_applying_deltas();
+            }
+            let luma = |c: egui::Color32| u32::from(c.r()) + u32::from(c.g()) + u32::from(c.b());
+            assert!(
+                luma(hover_ink) > luma(base_ink),
+                "{mode:?}: {hover_ink:?} should be brighter than {base_ink:?}"
+            );
+        }
+
+        // With a message under it, the circled i is still there.
+        let ctx = egui::Context::default();
+        let mut state = state(Some(HatchAngles::AfterDrawing));
+        draw(&mut state, THIRTY.0, THIRTY.1);
+        let mut time = ctx.input(|input| input.time) + 1.0;
+        let mut shown = String::new();
+        let mut has_circle = false;
+        for _ in 0..2 {
+            time += 1.0 / 60.0;
+            let out = run_frame(&ctx, &mut state, true, time, vec![]);
+            shown = all_text(&out);
+            has_circle = info_circle(&out).is_some();
+            out.drop_without_applying_deltas();
+        }
+        assert!(shown.contains("30° became 29.7°"), "{shown}");
+        assert!(has_circle, "the circled i stays with a message showing");
+    }
+
+    #[test]
+    fn the_hatch_angles_info_box_opens_and_closes_three_ways() {
+        let ctx = egui::Context::default();
+        let mut state = state(Some(HatchAngles::Off));
+        state.set_tool(PatternEditorTool::Line);
+        state.selected = Some(0);
+        let mut time = ctx.input(|input| input.time) + 1.0;
+        let mut icon = None;
+        let mut canvas_closed = egui::Rect::ZERO;
+        for _ in 0..2 {
+            time += 1.0 / 60.0;
+            let (out, canvas) = run_frame_canvas(&ctx, &mut state, true, time);
+            icon = info_circle(&out).map(|(center, _, _)| center);
+            out.drop_without_applying_deltas();
+            canvas_closed = canvas;
+        }
+        let icon = icon.expect("the circled i is there");
+        assert!(!state.hatch_help_open);
+
+        // A click opens it, beside the circle and over the drawing's left
+        // edge, and nothing else moves.
+        click_at(&ctx, &mut state, true, &mut time, icon);
+        let mut opened = String::new();
+        let mut canvas_open = egui::Rect::ZERO;
+        for _ in 0..2 {
+            time += 1.0 / 60.0;
+            let (out, canvas) = run_frame_canvas(&ctx, &mut state, true, time);
+            opened = all_text(&out);
+            out.drop_without_applying_deltas();
+            canvas_open = canvas;
+        }
+        assert!(state.hatch_help_open);
+        for words in [
+            "What Hatch Angles Does",
+            "A hatch is one tile, repeated. A slanted line meets itself in the next tiles only if it goes a whole number of tiles over while it goes a whole number up, like a roof pitch: 3 over and 2 up. At any other angle, a hatch cannot draw it.",
+            "Off: your line stays as you drew it. If it cannot repeat, it is marked, and Apply waits until you change it.",
+            "While I Draw: your line is pulled to the nearest angle that works.",
+            "After I Draw: draw freely. The line is then turned a little, and you can put it back.",
+        ] {
+            assert!(opened.contains(words), "{words} in {opened}");
+        }
+        let help = ctx
+            .memory(|memory| memory.area_rect(egui::Id::unique(HELP_ID)))
+            .expect("the box has an area");
+        assert!(
+            (help.width() - HELP_WIDTH).abs() <= 8.0,
+            "the box is about 320 wide: {help:?}"
+        );
+        assert!(
+            help.left() < canvas_closed.left() && help.right() > canvas_closed.left(),
+            "the box sits over the drawing's left edge: {help:?} vs {canvas_closed:?}"
+        );
+        assert_eq!(canvas_closed, canvas_open, "opening the box moves nothing");
+
+        // Another click on the circle closes it.
+        click_at(&ctx, &mut state, true, &mut time, icon);
+        assert!(!state.hatch_help_open);
+        time += 1.0 / 60.0;
+        let out = run_frame(&ctx, &mut state, true, time, vec![]);
+        let shown = all_text(&out);
+        out.drop_without_applying_deltas();
+        assert!(!shown.contains("What Hatch Angles Does"));
+
+        // A click elsewhere closes it.
+        click_at(&ctx, &mut state, true, &mut time, icon);
+        assert!(state.hatch_help_open);
+        click_at(&ctx, &mut state, true, &mut time, egui::pos2(20.0, 650.0));
+        assert!(!state.hatch_help_open);
+        time += 1.0 / 60.0;
+        let out = run_frame(&ctx, &mut state, true, time, vec![]);
+        let shown = all_text(&out);
+        out.drop_without_applying_deltas();
+        assert!(!shown.contains("What Hatch Angles Does"));
+
+        // Esc closes it and does nothing else.
+        click_at(&ctx, &mut state, true, &mut time, icon);
+        assert!(state.hatch_help_open);
+        press_escape(&ctx, &mut state, true, &mut time);
+        assert!(!state.hatch_help_open);
+        assert_eq!(state.tool, PatternEditorTool::Line, "Esc left the tool");
+        assert_eq!(state.selected, Some(0), "Esc left the selection");
+        time += 1.0 / 60.0;
+        let out = run_frame(&ctx, &mut state, true, time, vec![]);
+        let shown = all_text(&out);
+        out.drop_without_applying_deltas();
+        assert!(!shown.contains("What Hatch Angles Does"));
+    }
+
+    #[test]
+    fn without_hatch_angles_the_info_circle_and_box_never_show() {
+        let ctx = egui::Context::default();
+        let mut state = state(None);
+        state.hatch_help_open = true;
+        state.set_tool(PatternEditorTool::Line);
+        let mut time = ctx.input(|input| input.time) + 1.0;
+        for _ in 0..2 {
+            time += 1.0 / 60.0;
+            let out = run_frame(&ctx, &mut state, false, time, vec![]);
+            let shown = all_text(&out);
+            assert!(!shown.contains("Hatch Angles"), "{shown}");
+            assert!(!shown.contains("What Hatch Angles Does"), "{shown}");
+            assert!(info_circle(&out).is_none());
+            out.drop_without_applying_deltas();
+        }
+        assert!(!state.hatch_help_open, "the switch clears any open box");
+        assert_eq!(state.tool, PatternEditorTool::Line);
     }
 
     #[test]

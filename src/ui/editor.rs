@@ -519,6 +519,8 @@ pub struct PatternEditorState {
     red_line_turn: Option<(PatternTile, Option<(f64, f64)>)>,
     /// Whether the reason for a turn is shown, here and beside the next line.
     why_open: bool,
+    /// Whether the Hatch Angles explanation box is open.
+    hatch_help_open: bool,
     /// What the preview draws with Hatch Angles on, kept until the tile changes.
     true_repeat: Option<hatch_angles::TrueRepeat>,
     gesture: PointerGesture,
@@ -779,6 +781,7 @@ impl PatternEditorState {
             held_lines: Vec::new(),
             red_line_turn: None,
             why_open: false,
+            hatch_help_open: false,
             true_repeat: None,
             gesture: PointerGesture::None,
             resize_origin: None,
@@ -2212,9 +2215,10 @@ impl PatternEditorState {
         // The pattern name lives in the list (right-click or F2 to rename).
         let name_focused = false;
         if !name_focused && !ui.ctx().egui_wants_keyboard_input() {
-            if ui.input(|input| input.key_pressed(egui::Key::Escape))
-                && !spatial_ui_kit::dropdown::dropdown_owns_escape(ui.ctx())
-            {
+            let escape = ui.input(|input| input.key_pressed(egui::Key::Escape));
+            if escape && self.hatch_help_open && self.hatch_angles.is_some() {
+                self.hatch_help_open = false;
+            } else if escape && !spatial_ui_kit::dropdown::dropdown_owns_escape(ui.ctx()) {
                 if self.tool != PatternEditorTool::Select {
                     // One press drops a gesture or half-drawn shape and arms
                     // Select. A drawing tool also drops the last drawn
