@@ -58,23 +58,39 @@ pub(super) struct TrueRepeat {
     tolerance_mm: f64,
     good: FillPatternDef,
     broken: FillPatternDef,
+    waiting: FillPatternDef,
+    lost: FillPatternDef,
 }
 
 impl TrueRepeat {
-    fn new(tile: &PatternTile, tolerance_mm: f64) -> Self {
+    fn new(tile: &PatternTile, tolerance_mm: f64, waiting_lines: &[bool]) -> Self {
         let red = validate_exportable(tile, tile.width, tile.height);
-        let part = |broken: bool| {
-            let mut part = PatternTile::new_rectangular(tile.width, tile.height);
-            for (index, element) in tile.elements().iter().enumerate() {
-                if red.contains(&index) == broken && part.try_add(element.clone()).is_ok() {
+        let mut good = PatternTile::new_rectangular(tile.width, tile.height);
+        let mut broken = PatternTile::new_rectangular(tile.width, tile.height);
+        let mut waiting = PatternTile::new_rectangular(tile.width, tile.height);
+        let mut lost = PatternTile::new_rectangular(tile.width, tile.height);
+        for (index, element) in tile.elements().iter().enumerate() {
+            if red.contains(&index) {
+                if broken.try_add(element.clone()).is_ok() {
+                    broken.set_style(broken.elements().len() - 1, tile.style(index));
+                }
+                let part = if waiting_lines.get(index).copied().unwrap_or(false) {
+                    &mut waiting
+                } else {
+                    &mut lost
+                };
+                if part.try_add(element.clone()).is_ok() {
                     part.set_style(part.elements().len() - 1, tile.style(index));
                 }
+            } else if good.try_add(element.clone()).is_ok() {
+                good.set_style(good.elements().len() - 1, tile.style(index));
             }
-            to_fill_pattern_def(&part, tolerance_mm)
-        };
+        }
         Self {
-            good: part(false),
-            broken: part(true),
+            good: to_fill_pattern_def(&good, tolerance_mm),
+            broken: to_fill_pattern_def(&broken, tolerance_mm),
+            waiting: to_fill_pattern_def(&waiting, tolerance_mm),
+            lost: to_fill_pattern_def(&lost, tolerance_mm),
             tile: tile.clone(),
             tolerance_mm,
         }
@@ -430,6 +446,40 @@ impl PatternEditorState {
         }
     }
 
+    /// Whether the invalid line at `index` can still be turned, so it only
+    /// waits for a proposal and its yes.
+    fn line_waits_for_proposal(&self, index: usize) -> bool {
+        if self.hatch_angles.is_none() {
+            return false;
+        }
+        if self
+            .angle_note
+            .as_ref()
+            .is_some_and(|note| note.proposal.is_some() && note.targets.contains(&index))
+        {
+            return true;
+        }
+        matches!(
+            fit_lines_to_repeat(&self.tile, &[index]),
+            RepeatFit::Fitted { turns, .. } if turns.iter().any(|turn| turn.index == index)
+        )
+    }
+
+    /// The color for a line: amber while it only waits for a proposal, and
+    /// the error color when it cannot be turned at all.
+    pub(super) fn line_color(
+        &self,
+        index: usize,
+        waiting: egui::Color32,
+        cannot_turn: egui::Color32,
+    ) -> egui::Color32 {
+        if self.line_waits_for_proposal(index) {
+            waiting
+        } else {
+            cannot_turn
+        }
+    }
+
     /// The red-line status as data for the footer, `None` when there is no
     /// message to show.
     pub(super) fn red_line_view(&mut self) -> Option<RedLineView> {
@@ -675,9 +725,11 @@ impl PatternEditorState {
 
     /// The preview, drawn from the hatch's own lines and not from copies of the
     /// tile. A line that cannot repeat then shows as a hatch would really draw
-    /// it, missing from most of its places, in the error color.
+    /// it, missing from most of its places: amber while it only waits for a
+    /// proposal, and the error color when it cannot turn at all.
     ///
     /// `cell` is where the tile itself sits on screen.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn draw_true_preview(
         &mut self,
         painter: &egui::Painter,
@@ -685,13 +737,31 @@ impl PatternEditorState {
         cell: egui::Rect,
         inks: [egui::Color32; 2],
     ) {
+        self.draw_true_preview_inks(painter, rect, cell, inks[0], inks[1], inks[1]);
+    }
+
+    /// The preview with one ink for good lines, one for lines waiting for a
+    /// proposal, and one for lines that cannot turn.
+    pub(super) fn draw_true_preview_inks(
+        &mut self,
+        painter: &egui::Painter,
+        rect: egui::Rect,
+        cell: egui::Rect,
+        good_ink: egui::Color32,
+        waiting_ink: egui::Color32,
+        lost_ink: egui::Color32,
+    ) {
         let tolerance = self.chord_tolerance_mm;
+        let tile = self.preview_tile().clone();
         let fresh = self
             .true_repeat
             .as_ref()
-            .is_some_and(|r| r.tile == *self.preview_tile() && r.tolerance_mm == tolerance);
+            .is_some_and(|r| r.tile == tile && r.tolerance_mm == tolerance);
         if !fresh {
-            self.true_repeat = Some(TrueRepeat::new(self.preview_tile(), tolerance));
+            let waiting_lines: Vec<bool> = (0..tile.elements().len())
+                .map(|index| self.line_color(index, waiting_ink, lost_ink) == waiting_ink)
+                .collect();
+            self.true_repeat = Some(TrueRepeat::new(&tile, tolerance, &waiting_lines));
         }
         let Some(repeat) = &self.true_repeat else {
             return;
@@ -709,7 +779,15 @@ impl PatternEditorState {
         );
         let size = f64::from(rect.width().max(rect.height())) / points_per_mm;
         let dot = f64::from(PREVIEW_DOT) / points_per_mm;
-        for (def, ink) in [&repeat.good, &repeat.broken].into_iter().zip(inks) {
+        debug_assert_eq!(
+            repeat.broken.lines.len(),
+            repeat.waiting.lines.len() + repeat.lost.lines.len()
+        );
+        for (def, ink) in [
+            (&repeat.good, good_ink),
+            (&repeat.waiting, waiting_ink),
+            (&repeat.lost, lost_ink),
+        ] {
             let stroke = egui::Stroke::new(LINE_WIDTH, ink);
             for (a, b) in segments_in_square(def, corner, size, dot, PREVIEW_SEGMENTS_PER_FAMILY) {
                 painter.line_segment([to_screen(a), to_screen(b)], stroke);
@@ -1280,15 +1358,16 @@ mod tests {
     }
 
     #[test]
-    fn a_selected_red_line_keeps_its_highlight_around_a_red_core() {
+    fn a_selected_waiting_line_keeps_its_highlight_around_an_amber_core() {
         let ctx = egui::Context::default();
+        let mut warn = egui::Color32::PLACEHOLDER;
         let mut red = egui::Color32::PLACEHOLDER;
         let mut state = state(Some(HatchAngles::AfterDrawing));
         draw(&mut state, THIRTY.0, THIRTY.1);
         state.undo();
         state.selected = Some(0);
         let mut strokes = |on: bool| {
-            let mut out = ctx.run_ui(
+            let out = ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
                         egui::Pos2::ZERO,
@@ -1297,28 +1376,119 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| {
+                    warn = ui.visuals().warn_fg_color;
                     red = error_ink(ui);
                     state.show(ui, &Host { on }, TileUnitPreference::Centimeters);
                 },
             );
-            out.textures_delta.clear();
-            let mut seen = (0, 0);
+            let mut seen = (0, 0, 0);
             for shape in &out.shapes {
                 if let egui::Shape::LineSegment { stroke, points } = &shape.shape {
                     // The canvas only: the preview is in the left column.
                     if points[0].x < PREVIEW_COLUMN_WIDTH + 14.0 {
                         continue;
                     }
-                    seen.0 += usize::from(stroke.color == red);
-                    seen.1 += usize::from(stroke.width == LINE_WIDTH + 3.0);
+                    seen.0 += usize::from(stroke.color == warn);
+                    seen.1 += usize::from(stroke.color == red);
+                    seen.2 += usize::from(stroke.width == LINE_WIDTH + 3.0);
                 }
             }
+            out.drop_without_applying_deltas();
             seen
         };
-        // The line, the wide highlight, and the line again on top of it.
-        assert_eq!(strokes(true), (2, 1));
+        // The waiting line is amber, with the wide highlight and the line
+        // drawn again on top of it.
+        assert_eq!(strokes(true), (2, 0, 1));
         // With the switch off: the plain error color, as before, and no extra.
-        assert_eq!(strokes(false), (0, 0));
+        assert_eq!(strokes(false), (0, 0, 0));
+    }
+
+    #[test]
+    fn a_waiting_line_is_amber_and_a_line_that_cannot_turn_stays_red() {
+        let ctx = egui::Context::default();
+        let mut warn = egui::Color32::PLACEHOLDER;
+        let mut red = egui::Color32::PLACEHOLDER;
+        let mut counts =
+            |state: &mut PatternEditorState| -> (usize, usize, usize, usize, usize, usize) {
+                let out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(900.0, 700.0),
+                        )),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        warn = ui.visuals().warn_fg_color;
+                        red = error_ink(ui);
+                        state.show(ui, &Host { on: true }, TileUnitPreference::Centimeters);
+                    },
+                );
+                fn walk(shape: &egui::Shape, f: &mut dyn FnMut(&egui::Shape)) {
+                    f(shape);
+                    if let egui::Shape::Vec(shapes) = shape {
+                        for shape in shapes {
+                            walk(shape, f);
+                        }
+                    }
+                }
+                let mut seen = [0usize; 6];
+                for clipped in &out.shapes {
+                    walk(&clipped.shape, &mut |shape| match shape {
+                        egui::Shape::LineSegment { stroke, points } => {
+                            let preview = points[0].x < PREVIEW_COLUMN_WIDTH + 14.0;
+                            let slot = if preview { 2 } else { 0 };
+                            if stroke.color == warn {
+                                seen[slot] += 1;
+                            } else if stroke.color == red {
+                                seen[slot + 1] += 1;
+                            }
+                        }
+                        egui::Shape::Circle(circle) if (circle.stroke.width - 1.5).abs() < 0.01 => {
+                            if circle.stroke.color == warn {
+                                seen[4] += 1;
+                            } else if circle.stroke.color == red {
+                                seen[5] += 1;
+                            }
+                        }
+                        _ => {}
+                    });
+                }
+                out.drop_without_applying_deltas();
+                (seen[0], seen[1], seen[2], seen[3], seen[4], seen[5])
+            };
+
+        let mut waiting = state(Some(HatchAngles::AfterDrawing));
+        draw(&mut waiting, THIRTY.0, THIRTY.1);
+        waiting.undo();
+        waiting.selected = None;
+        let seen = counts(&mut waiting);
+        assert!(
+            seen.0 > 0 && seen.2 > 0,
+            "amber drawing and preview: {seen:?}"
+        );
+        assert!(seen.4 > 0, "amber ! mark: {seen:?}");
+        assert_eq!((seen.1, seen.3, seen.5), (0, 0, 0), "{seen:?}");
+
+        let mut held = state(Some(HatchAngles::AfterDrawing));
+        for (x, y) in [(20.0, 20.0), (71.0, 52.3)] {
+            held.tile
+                .try_add(TileElement::Point {
+                    at: Coordinate::new(x, y),
+                })
+                .unwrap();
+        }
+        held.record_step();
+        draw(&mut held, (20.0, 20.0), (71.0, 52.3));
+        assert_eq!(held.held_lines, vec![2]);
+        held.selected = None;
+        let seen = counts(&mut held);
+        assert!(
+            seen.1 > 0 && seen.3 > 0,
+            "red drawing and preview: {seen:?}"
+        );
+        assert!(seen.5 > 0, "red ! mark: {seen:?}");
+        assert_eq!((seen.0, seen.2, seen.4), (0, 0, 0), "{seen:?}");
     }
 
     #[test]

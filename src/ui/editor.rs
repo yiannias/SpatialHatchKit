@@ -572,6 +572,10 @@ const CONTINUE_LABEL: &str = "Continue";
 const CANCEL_LABEL: &str = "Cancel";
 const WHY_LABEL: &str = "Why?";
 const DISMISS_LABEL: &str = "Dismiss";
+/// Hints that ask for a selection first, shared by the messages and their
+/// footer color rule.
+const SELECT_GEOMETRY_BEFORE_MODIFYING: &str = "Select geometry before modifying it";
+const SELECT_GEOMETRY_FIRST: &str = "Select geometry first";
 
 /// Which buttons a copy notice offers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1541,7 +1545,7 @@ impl PatternEditorState {
                             return;
                         }
                         None => {
-                            self.error = Some("Select geometry before modifying it".into());
+                            self.error = Some(SELECT_GEOMETRY_BEFORE_MODIFYING.into());
                             return;
                         }
                     },
@@ -1627,7 +1631,7 @@ impl PatternEditorState {
             PatternEditorTool::Point => self.add_element(TileElement::Point { at: point }),
             PatternEditorTool::Trim | PatternEditorTool::Extend => {
                 let Some(selected) = self.selected else {
-                    self.error = Some("Select geometry first".into());
+                    self.error = Some(SELECT_GEOMETRY_FIRST.into());
                     return;
                 };
                 self.pending_points.push(point);
@@ -2414,11 +2418,13 @@ impl PatternEditorState {
             // Color only for state: an invalid line. Selection is the shared
             // glow/dash effect drawn over the line's own colour.
             let color = if self.resize_invalid_lines.contains(&index) {
-                if self.hatch_angles.is_some() {
+                let waiting = ui.visuals().warn_fg_color;
+                let cannot_turn = if self.hatch_angles.is_some() {
                     hatch_angles::error_ink(ui)
                 } else {
                     ui.visuals().error_fg_color
-                }
+                };
+                self.line_color(index, waiting, cannot_turn)
             } else {
                 geometry_color(ui, surface)
             };
@@ -2447,15 +2453,20 @@ impl PatternEditorState {
                 }
             }
         }
-        self.draw_angle_proposal(&painter, tile_rect, ui.visuals().strong_text_color());
+        self.draw_angle_proposal(&painter, tile_rect, geometry_tone(ui, surface, 1.0));
         if self.hatch_angles.is_some() {
             for index in &self.resize_invalid_lines {
                 if let Some(TileElement::Line { p0, p1 }) = self.tile.elements().get(*index) {
                     let at = |p| model_to_screen(tile_rect, self.tile.width, self.tile.height, p);
+                    let ink = self.line_color(
+                        *index,
+                        ui.visuals().warn_fg_color,
+                        hatch_angles::error_ink(ui),
+                    );
                     hatch_angles::cannot_repeat_mark(
                         &painter,
                         at(*p0).lerp(at(*p1), 0.5),
-                        hatch_angles::error_ink(ui),
+                        ink,
                         surface,
                     );
                 }
@@ -2850,8 +2861,14 @@ impl PatternEditorState {
         };
         let color = geometry_tone(ui, surface, 0.6);
         if self.hatch_angles.is_some() {
-            let inks = [color, hatch_angles::error_ink(ui)];
-            self.draw_true_preview(&painter, rect, cell_at(0, 0), inks);
+            self.draw_true_preview_inks(
+                &painter,
+                rect,
+                cell_at(0, 0),
+                color,
+                ui.visuals().warn_fg_color,
+                hatch_angles::error_ink(ui),
+            );
         } else {
             for row in -rows..=rows {
                 for col in -columns..=columns {
@@ -3136,8 +3153,9 @@ impl PatternEditorState {
         match kind {
             FooterKind::Error => {
                 let text = self.error.clone().unwrap_or_default();
+                let ink = footer_error_ink(ui, &text);
                 let controls = [FooterControl::Row(DISMISS_LABEL.into())];
-                let out = footer_message_row(ui, &text, error, scale, &controls);
+                let out = footer_message_row(ui, &text, ink, scale, &controls);
                 if out.clicked == Some(0) {
                     self.error = None;
                 }
@@ -3351,6 +3369,16 @@ fn footer_message_row(
 /// The Don't-show-again box for the lossy PAT export warning.
 fn dont_show_again_box(ui: &mut egui::Ui, suppress: &mut bool) -> egui::Response {
     ui.checkbox(suppress, PENDING_PAT_DONT_SHOW)
+}
+
+/// The footer ink for an error message. The two selection hints are guidance,
+/// not refusals, so they read in the warning color.
+fn footer_error_ink(ui: &egui::Ui, text: &str) -> egui::Color32 {
+    if text == SELECT_GEOMETRY_BEFORE_MODIFYING || text == SELECT_GEOMETRY_FIRST {
+        ui.visuals().warn_fg_color
+    } else {
+        hatch_angles::error_ink(ui)
+    }
 }
 
 /// The draft's save status in the footer.
@@ -4664,6 +4692,31 @@ mod existing_pattern_tests {
         FooterTestHost {
             lines: test_lines(),
             angles,
+        }
+    }
+
+    /// A host whose canvas surface is light under a dark theme.
+    struct LightSurfaceHost {
+        lines: Vec<LinePattern>,
+    }
+
+    impl HatchHost for LightSurfaceHost {
+        fn theme(&self) -> HatchTheme {
+            let mut theme = test_host(false).theme();
+            theme.surface = egui::Color32::WHITE;
+            theme
+        }
+        fn line_patterns(&self) -> &[LinePattern] {
+            &self.lines
+        }
+        fn pattern_unit(&self) -> PatternUnit {
+            PatternUnit::Millimeters
+        }
+        fn pat_description(&self) -> &str {
+            "test host"
+        }
+        fn hatch_angles(&self) -> bool {
+            true
         }
     }
 
@@ -6461,6 +6514,27 @@ mod existing_pattern_tests {
         out
     }
 
+    /// The color of the one text `label`.
+    fn text_ink(output: &egui::FullOutput, label: &str) -> egui::Color32 {
+        fn find(shape: &egui::Shape, label: &str) -> Option<egui::Color32> {
+            match shape {
+                egui::Shape::Text(t) if t.galley.text() == label => t
+                    .galley
+                    .job
+                    .sections
+                    .first()
+                    .map(|section| section.format.color),
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| find(s, label)),
+                _ => None,
+            }
+        }
+        output
+            .shapes
+            .iter()
+            .find_map(|s| find(&s.shape, label))
+            .unwrap_or_else(|| panic!("{label} not painted"))
+    }
+
     /// The one text `label`, whatever its size.
     fn text_named(rows: &[(String, egui::Rect, f32)], label: &str) -> egui::Rect {
         let found: Vec<&(String, egui::Rect, f32)> =
@@ -7908,6 +7982,72 @@ mod existing_pattern_tests {
             canvas_cursor(&ctx, &mut state, canvas, at),
             egui::CursorIcon::Crosshair
         );
+    }
+
+    #[test]
+    fn a_proposed_line_on_a_light_surface_uses_a_dark_ink() {
+        let ctx = egui::Context::default();
+        ctx.set_visuals(egui::Visuals::dark());
+        let host = LightSurfaceHost {
+            lines: test_lines(),
+        };
+        let mut state = plain_state();
+        state.hatch_angles = Some(HatchAngles::AfterDrawing);
+        state.set_tool(PatternEditorTool::Line);
+        state.click_tile(Coordinate::new(5.0, 10.0));
+        state.click_tile(Coordinate::new(95.0, 13.6));
+        assert!(state.angle_note.is_some(), "a proposed move is waiting");
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 700.0));
+        let out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                state.show(ui, &host, TileUnitPreference::Centimeters);
+            },
+        );
+        fn has_dark_dash(shape: &egui::Shape) -> bool {
+            match shape {
+                egui::Shape::LineSegment { stroke, .. } => {
+                    (stroke.width - (LINE_WIDTH + 0.5)).abs() < 0.01
+                        && stroke.color == egui::Color32::BLACK
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().any(has_dark_dash),
+                _ => false,
+            }
+        }
+        let found = out.shapes.iter().any(|s| has_dark_dash(&s.shape));
+        out.drop_without_applying_deltas();
+        assert!(found, "the dashed proposal is dark on a white surface");
+    }
+
+    #[test]
+    fn footer_shows_selection_hints_in_warning_color() {
+        let ctx = egui::Context::default();
+        ctx.set_pixels_per_point(1.0);
+        ctx.set_visuals(egui::Visuals::dark());
+        let library = library_with_tile();
+        let req = request_for(Some("Drawn Tile"), false);
+        let host = footer_host(false);
+        run_footer_frames(&ctx, &req, &library, &host, 2).drop_without_applying_deltas();
+        let warn = egui::Visuals::dark().warn_fg_color;
+        for text in [SELECT_GEOMETRY_BEFORE_MODIFYING, SELECT_GEOMETRY_FIRST] {
+            edit_open_state(&ctx, |state| {
+                state.error = Some(text.into());
+            });
+            let out = run_footer_frames(&ctx, &req, &library, &host, 1);
+            let ink = text_ink(&out, text);
+            out.drop_without_applying_deltas();
+            assert_eq!(ink, warn, "{text}");
+        }
+        edit_open_state(&ctx, |state| {
+            state.error = Some("The pattern was refused.".into());
+        });
+        let out = run_footer_frames(&ctx, &req, &library, &host, 1);
+        let ink = text_ink(&out, "The pattern was refused.");
+        out.drop_without_applying_deltas();
+        assert_ne!(ink, warn, "a refusal still uses the error color");
     }
 
     #[test]
