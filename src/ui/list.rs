@@ -257,7 +257,7 @@ pub(super) fn show(
 
     // The app answered an Apply that a switch was waiting on.
     if st.guard.awaiting_apply() && !editor.apply_in_flight() {
-        match st.guard.apply_finished(!editor.has_error()) {
+        match st.guard.apply_finished(!editor.has_error() && !editor.is_dirty()) {
             Some(target) => events.push(open_event(target)),
             // The draft was not saved: show it, with the reason.
             None => st.looking_at = None,

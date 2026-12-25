@@ -1192,7 +1192,7 @@ impl PatternEditorState {
             return None;
         }
         self.close_after_apply = false;
-        (!self.has_error()).then_some(crate::ui::HatchEvent::Close)
+        (!self.has_error() && !self.is_dirty()).then_some(crate::ui::HatchEvent::Close)
     }
 
     fn apply_event(&self) -> crate::ui::HatchEvent {
@@ -7928,6 +7928,7 @@ mod existing_pattern_tests {
         assert_eq!(state.finish_ok(), None);
         assert!(state.press_ok().is_empty());
         state.apply_in_flight = false;
+        state.mark_saved();
         assert_eq!(state.finish_ok(), Some(HatchEvent::Close));
         assert_eq!(state.finish_ok(), None, "the close is sent once");
 
@@ -7938,6 +7939,38 @@ mod existing_pattern_tests {
         state.error = Some("There is already a pattern named \"X\"".into());
         assert_eq!(state.finish_ok(), None);
         assert!(!state.close_after_apply);
+    }
+
+    /// OK does not close when the person kept editing while the Apply was in
+    /// flight: the answer records the submitted tile as saved, the newer draft
+    /// stays, and the next OK sends Apply again.
+    #[test]
+    fn ok_keeps_a_draft_changed_while_the_apply_was_in_flight() {
+        let mut draft = PatternEditorState::default();
+        draft.mark_saved();
+        draft.tile = PatternTile::new_square(25.0);
+        let submitted = draft.tile.clone();
+        let [HatchEvent::Apply { .. }] = draft.press_ok().as_slice() else {
+            panic!("a changed draft must send Apply first");
+        };
+        let changed = PatternTile::new_square(35.0);
+        draft.tile = changed.clone();
+        let ctx = egui::Context::default();
+        let session_id = draft.session_id;
+        let name = draft.name.clone();
+        let tolerance = draft.chord_tolerance_mm;
+        ctx.data_mut(|data| {
+            data.insert_temp(egui::Id::unique(SESSION_ID), (name.clone(), draft));
+        });
+        apply_result(&ctx, session_id, &submitted, tolerance, Ok(name));
+        let mut draft = state(&ctx);
+        assert_eq!(draft.tile, changed, "the success keeps the newer draft");
+        assert_eq!(draft.finish_ok(), None, "the newer edit must not close");
+        let events = draft.press_ok();
+        let [HatchEvent::Apply { tile, .. }] = events.as_slice() else {
+            panic!("a second OK must send Apply again: {events:?}");
+        };
+        assert_eq!(tile, &changed);
     }
 
     #[test]
@@ -9392,6 +9425,60 @@ mod existing_pattern_tests {
         );
         assert!(state(&ctx).is_dirty(), "Keep editing keeps the draft");
         assert!(!events.contains(&HatchEvent::Close));
+    }
+
+    /// Choosing Save on the unsaved-changes question never throws away edits
+    /// made after the Apply was sent: the pending close is dropped, and the
+    /// newer draft stays.
+    #[test]
+    fn save_from_the_unsaved_question_keeps_edits_made_before_the_answer() {
+        let ctx = egui::Context::default();
+        let library = library_with_tile();
+        let mut time = 0.0;
+        let req = request_for(Some("Drawn Tile"), false);
+        settle_list(&ctx, &req, &library, &mut time, 3);
+        make_dirty(&ctx);
+        assert!(!request_close(&ctx), "unsaved changes: ask first");
+        // A new question spends its first frames measuring itself, unseen.
+        settle_list(&ctx, &req, &library, &mut time, 3);
+        let (out, _) = frame_with(&ctx, &req, &library, &mut time, Vec::new());
+        let save = text_center(&out, "Save");
+        out.drop_without_applying_deltas();
+        let asked = click_at(&ctx, &req, &library, &mut time, save);
+        let (session_id, submitted, tolerance) = asked
+            .iter()
+            .find_map(|event| match event {
+                HatchEvent::Apply {
+                    session_id,
+                    tile,
+                    chord_tolerance_mm,
+                    ..
+                } => Some((*session_id, tile.clone(), *chord_tolerance_mm)),
+                _ => None,
+            })
+            .expect("Save sends Apply");
+        // The person keeps editing before the host answers.
+        let changed = PatternTile::new_square(35.0);
+        edit_open_state(&ctx, |state| state.tile = changed.clone());
+        apply_result(
+            &ctx,
+            session_id,
+            &submitted,
+            tolerance,
+            Ok("Drawn Tile".into()),
+        );
+        let (out, events) = frame_with(&ctx, &req, &library, &mut time, Vec::new());
+        out.drop_without_applying_deltas();
+        assert!(
+            !events.iter().any(|event| matches!(
+                event,
+                HatchEvent::Open(_) | HatchEvent::Close | HatchEvent::SaveCopy { .. }
+            )),
+            "a newer edit must drop the pending switch: {events:?}"
+        );
+        let draft = state(&ctx);
+        assert_eq!(draft.tile, changed, "the newer edit stays in the draft");
+        assert!(draft.is_dirty(), "the newer edit is still unsaved");
     }
 
     // ---- Undo and redo of the tile ----
