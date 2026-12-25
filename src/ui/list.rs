@@ -393,9 +393,14 @@ pub(super) fn show(
                     }
                     // Kept every frame, not just the click's: a popup is drawn
                     // each frame to stay open (see the end of `show`).
-                    let export =
-                        spatial_ui_kit::row_button::row_button_wide(ui, "Export to…", width);
-                    export_at.replace(Some(export));
+                    // It exports what is in the editor, so not while looking at
+                    // something else.
+                    let export = ui
+                        .add_enabled_ui(!looking, |ui| {
+                            spatial_ui_kit::row_button::row_button_wide(ui, "Export to…", width)
+                        })
+                        .inner;
+                    export_at.replace((!looking).then_some(export));
                 });
                 if let Some(patterns) = drawing {
                     let clicked = drawing_patterns::section(ui, patterns, st.looking_at.as_deref());

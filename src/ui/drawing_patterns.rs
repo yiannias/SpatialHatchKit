@@ -182,8 +182,9 @@ fn tile(
     if ui.is_rect_visible(rect) {
         let visuals = ui.visuals();
         if on {
-            ui.painter()
-                .rect_filled(rect, 6.0 * scale, visuals.selection.bg_fill);
+            let fill = spatial_ui_kit::interface_tokens::theme_colors(ui)
+                .map_or(visuals.selection.bg_fill, |colors| colors.pill_active);
+            ui.painter().rect_filled(rect, 6.0 * scale, fill);
         } else if response.hovered() || response.has_focus() {
             ui.painter()
                 .rect_filled(rect, 6.0 * scale, visuals.widgets.hovered.weak_bg_fill);
@@ -517,10 +518,11 @@ mod tests {
         ] {
             assert_eq!(rig.key(key), vec![], "{key:?}");
         }
-        for button in ["Edit", "Copy", "Delete", "Apply"] {
+        for button in ["Edit", "Copy", "Delete", "Export to…", "Apply"] {
             assert_eq!(rig.click(button, 0), vec![], "{button}");
         }
         assert!(rig.shows(NOTE));
+        assert!(!rig.shows(".pat file…") && !rig.shows("AutoCAD pattern (.pat)…"));
     }
 
     #[test]
