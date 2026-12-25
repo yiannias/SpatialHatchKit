@@ -467,8 +467,10 @@ pub struct PatternEditorState {
     hatch_angles: Option<HatchAngles>,
     /// What the last adjustment did, or proposes, shown beside its line.
     angle_note: Option<hatch_angles::AngleNote>,
-    /// The last adjustment found no way to turn the red lines.
-    angles_held: bool,
+    /// Lines that the last adjustment found no way to turn.
+    held_lines: Vec<usize>,
+    /// The tile the status line last worked out a turn for, and that turn.
+    red_line_turn: Option<(PatternTile, Option<(f64, f64)>)>,
     gesture: PointerGesture,
     resize_origin: Option<PatternTile>,
     preview_snapshot: Option<PatternTile>,
@@ -592,7 +594,8 @@ impl PatternEditorState {
             free_line_start_moves: false,
             hatch_angles: None,
             angle_note: None,
-            angles_held: false,
+            held_lines: Vec::new(),
+            red_line_turn: None,
             gesture: PointerGesture::None,
             resize_origin: None,
             preview_snapshot: None,
@@ -1163,6 +1166,9 @@ impl PatternEditorState {
             self.error = Some("None of that is inside the tile".into());
             return;
         }
+        // The line goes to the end of the list, so a note's number would be off.
+        self.drop_angle_note();
+        let before = self.tile.clone();
         let style = self.tile.style(drag.index);
         self.tile.remove(drag.index);
         let first_new = self.tile.elements().len();
@@ -1180,7 +1186,7 @@ impl PatternEditorState {
             .map(|point| point.is_continuation.then(Instant::now))
             .collect();
         self.record_step();
-        self.angles_after_edit();
+        self.angles_after_edit(&before);
     }
 
     /// Deletes the selected element (Delete / Backspace).
@@ -1212,11 +1218,12 @@ impl PatternEditorState {
     /// is one action; a click that changes the tile is one undo step.
     pub fn click_tile(&mut self, point: Coordinate) {
         self.drop_angle_note();
+        let before = self.hatch_angles.map(|_| self.tile.clone());
         self.handle_tile_click(point);
         let changed = self.tile != self.history_base;
         self.record_step();
-        if changed {
-            self.angles_after_edit();
+        if let Some(before) = before.filter(|_| changed) {
+            self.angles_after_edit(&before);
         }
     }
 
@@ -2127,21 +2134,26 @@ impl PatternEditorState {
             };
             draw_styled_element(host, &painter, tile_rect, &self.tile, index, color);
             if self.selected == Some(index) {
-                let mut style = selection_style(ui.ctx());
-                // The line just drawn is the selected one. Its highlight must
-                // not hide that it is red while a message speaks of red lines.
-                if self.hatch_angles.is_some() && self.resize_invalid_lines.contains(&index) {
-                    let [r, g, b, _] = hatch_angles::error_ink(ui).to_array();
-                    style.highlight_color = [r, g, b].map(|v| f32::from(v) / 255.0);
-                }
                 draw_selected_element(
                     host,
                     &painter,
                     tile_rect,
                     &self.tile,
                     index,
-                    &style,
+                    &selection_style(ui.ctx()),
                 );
+                // Selected and red: the highlight stays, around a red core.
+                if self.hatch_angles.is_some() && self.resize_invalid_lines.contains(&index) {
+                    let highlight = selection_style(ui.ctx()).highlight_color;
+                    for (a, b) in host.stroke_segments(&self.tile, index, 0.05) {
+                        let at = |p| model_to_screen(tile_rect, self.tile.width, self.tile.height, p);
+                        painter.line_segment(
+                            [at(a), at(b)],
+                            egui::Stroke::new(LINE_WIDTH + 3.0, rgb_to_color32(highlight, 1.0)),
+                        );
+                    }
+                    draw_styled_element(host, &painter, tile_rect, &self.tile, index, color);
+                }
             }
         }
         self.draw_angle_proposal(&painter, tile_rect, ui.visuals().strong_text_color());

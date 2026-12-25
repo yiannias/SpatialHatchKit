@@ -56,7 +56,7 @@ pub mod tile;
 pub mod trim_extend;
 
 pub use angle_fit::{
-    LineTurn, RepeatFit, TileShape, fit_to_repeat, repeat_steps, tile_shapes_for_angles,
+    LineTurn, RepeatFit, TileShape, fit_lines_to_repeat, fit_to_repeat, repeat_steps, tile_shapes_for_angles,
 };
 pub use angle_snap::{
     exportable_directions, is_exportable_direction, snap_directions, snap_segment_end,

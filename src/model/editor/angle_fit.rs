@@ -626,7 +626,32 @@ fn unit(d: (f64, f64)) -> (f64, f64) {
 /// the same point on the opposite edge. Groups in which every line repeats
 /// already are left exactly as they are.
 pub fn fit_to_repeat(tile: &PatternTile) -> RepeatFit {
-    let red = validate_exportable(tile, tile.width, tile.height);
+    fit_lines_to_repeat(tile, &validate_exportable(tile, tile.width, tile.height))
+}
+
+/// [`fit_to_repeat`] for some of the lines, named by their indices into
+/// `PatternTile::elements()`: for a host that repairs what the person just
+/// drew, and leaves alone what they chose to keep.
+///
+/// Lines that are joined can only move together. So a line that is joined to
+/// another one that cannot repeat, and is not in `lines`, stays as it is.
+/// `AlreadyFits` then means that there was nothing to move.
+pub fn fit_lines_to_repeat(tile: &PatternTile, lines: &[usize]) -> RepeatFit {
+    let mut red = validate_exportable(tile, tile.width, tile.height);
+    if red.iter().any(|r| !lines.contains(r)) {
+        let joints = Joints::new(tile);
+        let groups = joints.groups();
+        let group_of = |line: usize| {
+            let edge = joints.edges.iter().find(|e| e.element == line)?;
+            Some(groups[edge.a])
+        };
+        let kept: Vec<_> = red
+            .iter()
+            .filter(|r| !lines.contains(r))
+            .filter_map(|r| group_of(*r))
+            .collect();
+        red.retain(|r| lines.contains(r) && group_of(*r).is_none_or(|g| !kept.contains(&g)));
+    }
     if red.is_empty() {
         return RepeatFit::AlreadyFits;
     }
@@ -908,6 +933,34 @@ mod tests {
             repeat_steps((b.x() - a.x(), b.y() - a.y()), 100.0, 100.0),
             Some((7, 4))
         );
+    }
+
+    #[test]
+    fn only_the_named_lines_move_and_never_one_that_is_kept() {
+        let tile = tile_of(
+            100.0,
+            100.0,
+            &[
+                ((10.0, 10.0), (40.0, 27.0)),
+                ((60.0, 60.0), (90.0, 77.0)),
+                // Joined to the one before.
+                ((90.0, 77.0), (71.0, 91.0)),
+            ],
+        );
+        assert_eq!(validate_exportable(&tile, 100.0, 100.0), vec![0, 1, 2]);
+        let RepeatFit::Fitted { tile: new, .. } = fit_lines_to_repeat(&tile, &[0]) else {
+            panic!("the first line is free to turn");
+        };
+        assert_eq!(validate_exportable(&new, 100.0, 100.0), vec![1, 2]);
+        assert_eq!(new.elements()[1..], tile.elements()[1..]);
+        // The third would take the second along, which was not named.
+        assert_eq!(fit_lines_to_repeat(&tile, &[2]), RepeatFit::AlreadyFits);
+        let RepeatFit::Fitted { tile: new, .. } = fit_lines_to_repeat(&tile, &[1, 2]) else {
+            panic!("both are free to turn");
+        };
+        assert_eq!(validate_exportable(&new, 100.0, 100.0), vec![0]);
+        assert_eq!(new.elements()[0], tile.elements()[0]);
+        assert_eq!(fit_lines_to_repeat(&tile, &[]), RepeatFit::AlreadyFits);
     }
 
     #[test]
