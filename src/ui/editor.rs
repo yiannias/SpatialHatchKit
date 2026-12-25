@@ -2298,6 +2298,11 @@ impl PatternEditorState {
     /// Enter, Space or right click: ends a step, takes the default answer,
     /// or starts the last tool again from Select.
     fn command_confirm(&mut self) {
+        if self.tool == PatternEditorTool::Select && self.selection_box.take().is_some() {
+            // With a rectangle open, the press only drops it; the next press
+            // starts the last tool.
+            return;
+        }
         self.selection_box = None;
         match self.tool {
             PatternEditorTool::Select => {
@@ -13128,6 +13133,42 @@ mod existing_pattern_tests {
             assert!(state.selection_box.is_none(), "{trigger}");
             state.click_tile(Coordinate::new(50.0, 50.0));
             assert_eq!(state.selected, vec![0], "{trigger}");
+        }
+    }
+
+    #[test]
+    fn command_confirm_on_a_selection_rectangle_only_drops_it() {
+        let ctx = egui::Context::default();
+        let mut time = ctx.input(|input| input.time) + 1.0;
+        for dragging in [false, true] {
+            for trigger in ["enter", "space", "right"] {
+                let mut state = plain_state();
+                state.set_tool(PatternEditorTool::Line);
+                state.set_tool(PatternEditorTool::Select);
+                state.selection_box = Some(SelectionBox {
+                    start: Coordinate::new(20.0, 20.0),
+                    end: Coordinate::new(50.0, 50.0),
+                    dragging,
+                });
+                let press = |state: &mut PatternEditorState, time: &mut f64| match trigger {
+                    "enter" => command_key(&ctx, state, time, egui::Key::Enter),
+                    "space" => command_key(&ctx, state, time, egui::Key::Space),
+                    _ => command_right_click(&ctx, state, time, egui::pos2(450.0, 300.0)),
+                };
+                press(&mut state, &mut time);
+                assert!(state.selection_box.is_none(), "{trigger} {dragging}");
+                assert_eq!(
+                    state.tool,
+                    PatternEditorTool::Select,
+                    "first press only drops the rectangle: {trigger} {dragging}"
+                );
+                press(&mut state, &mut time);
+                assert_eq!(
+                    state.tool,
+                    PatternEditorTool::Line,
+                    "next press starts the last tool: {trigger} {dragging}"
+                );
+            }
         }
     }
 
