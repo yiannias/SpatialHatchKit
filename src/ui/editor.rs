@@ -1919,6 +1919,7 @@ impl PatternEditorState {
                     finish_pane(ui.painter(), rect, surface);
                     ui.add_space(10.0 * scale);
                     self.preview_controls(ui, host.line_patterns());
+                    self.hatch_angles_choice(ui);
                     self.status_lines(ui, host);
                 },
             );
@@ -2119,13 +2120,20 @@ impl PatternEditorState {
             };
             draw_styled_element(host, &painter, tile_rect, &self.tile, index, color);
             if self.selected == Some(index) {
+                let mut style = selection_style(ui.ctx());
+                // The line just drawn is the selected one. Its highlight must
+                // not hide that it is red while a message speaks of red lines.
+                if self.hatch_angles.is_some() && self.resize_invalid_lines.contains(&index) {
+                    let [r, g, b, _] = ui.visuals().error_fg_color.to_array();
+                    style.highlight_color = [r, g, b].map(|v| f32::from(v) / 255.0);
+                }
                 draw_selected_element(
                     host,
                     &painter,
                     tile_rect,
                     &self.tile,
                     index,
-                    &selection_style(ui.ctx()),
+                    &style,
                 );
             }
         }
@@ -2309,7 +2317,6 @@ impl PatternEditorState {
             }
         }
         self.assist_toolbar(ui.ctx(), host, rect);
-        self.hatch_angles_choice(ui.ctx(), rect);
         self.show_angle_note(ui.ctx(), &painter, rect, tile_rect);
         for &placed in &self.pending_points {
             let at = model_to_screen(tile_rect, self.tile.width, self.tile.height, placed);

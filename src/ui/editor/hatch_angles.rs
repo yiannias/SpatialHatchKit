@@ -236,33 +236,29 @@ impl PatternEditorState {
         }
     }
 
-    /// The choice, right-aligned above the assist buttons.
-    pub(super) fn hatch_angles_choice(&mut self, ctx: &egui::Context, canvas: egui::Rect) {
+    /// The choice, under the preview's other settings: over the canvas it would
+    /// cover a corner of the tile.
+    pub(super) fn hatch_angles_choice(&mut self, ui: &mut egui::Ui) {
         let Some(mode) = self.hatch_angles else {
             return;
         };
         let mut chosen = mode;
-        egui::Area::new(egui::Id::unique("pattern_editor_hatch_angles_choice"))
-            .order(spatial_ui_kit::layers::Layer::Floating.order())
-            .pivot(egui::Align2::RIGHT_BOTTOM)
-            .fixed_pos(canvas.right_bottom() + egui::vec2(-12.0, -44.0))
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label("Hatch Angles");
-                    spatial_ui_kit::choice_toggle::ChoiceToggle::new(
-                        &mut chosen,
-                        &[
-                            (HatchAngles::Off, "Off"),
-                            (HatchAngles::WhileDrawing, "While I Draw"),
-                            (HatchAngles::AfterDrawing, "After I Draw"),
-                        ],
-                    )
-                    .fit_labels()
-                    .show(ui);
-                });
-            });
+        ui.add_space(8.0);
+        ui.label("Hatch Angles");
+        ui.add_space(2.0);
+        spatial_ui_kit::choice_toggle::ChoiceToggle::new(
+            &mut chosen,
+            &[
+                (HatchAngles::Off, "Off"),
+                (HatchAngles::WhileDrawing, "While I Draw"),
+                (HatchAngles::AfterDrawing, "After I Draw"),
+            ],
+        )
+        .fit_labels()
+        .show(ui);
+        ui.add_space(8.0);
         if chosen != mode {
-            set_hatch_angles_mode(ctx, chosen);
+            set_hatch_angles_mode(ui.ctx(), chosen);
             self.hatch_angles = Some(chosen);
             self.assists.angle_snap = chosen == HatchAngles::WhileDrawing;
             // Lines that are red already are what the person means to fix.
@@ -322,7 +318,7 @@ impl PatternEditorState {
             .map_or(egui::vec2(NOTE_WIDTH, 96.0), |rect| rect.size());
         let bounds = egui::Rect::from_min_max(
             canvas.min + egui::vec2(8.0, self.tile_fit_top_inset + 8.0),
-            canvas.max - egui::vec2(8.0, 84.0),
+            canvas.max - egui::vec2(8.0, 44.0),
         );
         let card = note_place(line, size, bounds);
         let ink = ctx.global_style().visuals.warn_fg_color;
@@ -652,6 +648,41 @@ mod tests {
         let shown = frame(&ctx, &mut state, false, vec![]);
         assert!(shown.contains("POLAR") && shown.contains("exported"));
         assert!(!shown.contains("Hatch Angles") && !shown.contains("Adjust It"));
+    }
+
+    #[test]
+    fn a_red_line_looks_red_while_it_is_selected() {
+        let ctx = egui::Context::default();
+        let red = ctx.global_style().visuals.error_fg_color;
+        let mut state = state(Some(HatchAngles::AfterDrawing));
+        draw(&mut state, THIRTY.0, THIRTY.1);
+        state.undo();
+        state.selected = Some(0);
+        let mut strokes = |on: bool| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(900.0, 700.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    state.show(ui, &Host { on }, TileUnitPreference::Centimeters);
+                },
+            );
+            out.textures_delta.clear();
+            // The highlight is drawn as a path; the line itself is not.
+            out.shapes
+                .iter()
+                .filter(|s| {
+                    matches!(&s.shape, egui::Shape::Path(p)
+                        if p.stroke.color == egui::epaint::ColorMode::Solid(red))
+                })
+                .count()
+        };
+        assert!(strokes(true) > 0);
+        assert_eq!(strokes(false), 0);
     }
 
     #[test]
