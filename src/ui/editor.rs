@@ -3835,10 +3835,18 @@ impl PatternEditorState {
                         pressed,
                     )];
                 } else if self.selection_box.is_none() {
-                    if !shift_held && let Some((index, kind)) = self.grip_at(tile_rect, pressed) {
-                        let at =
-                            screen_to_model(tile_rect, self.tile.width, self.tile.height, pressed);
-                        if let Some(original) = self.tile.elements().get(index).cloned() {
+                    if let Some((index, kind)) = self.grip_at(tile_rect, pressed) {
+                        // A press on a grip never falls through to the edge
+                        // resize handle; Shift suppresses the grip drag only.
+                        if !shift_held
+                            && let Some(original) = self.tile.elements().get(index).cloned()
+                        {
+                            let at = screen_to_model(
+                                tile_rect,
+                                self.tile.width,
+                                self.tile.height,
+                                pressed,
+                            );
                             // Start from the grip's own position, not the
                             // pointer's, so the element does not jump.
                             let grip_at = element_grips(&original)
@@ -13544,6 +13552,102 @@ mod existing_pattern_tests {
         assert!(state.grip_drag.is_none());
         assert_eq!(state.tile, before, "Shift drag does not grab the grip");
         assert_eq!(state.selected, vec![0]);
+    }
+
+    #[test]
+    fn shift_drag_on_a_grip_at_a_tile_edge_does_not_resize() {
+        let ctx = egui::Context::default();
+        ctx.set_pixels_per_point(1.0);
+        let host = test_host(false);
+        let canvas = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 500.0));
+        let mut time = ctx.input(|input| input.time) + 1.0;
+        for (grip_point, target) in [
+            (Coordinate::new(0.0, 50.0), Coordinate::new(-30.0, 50.0)),
+            (Coordinate::new(100.0, 50.0), Coordinate::new(130.0, 50.0)),
+        ] {
+            let mut state = plain_state();
+            state
+                .tile
+                .try_add(TileElement::Line {
+                    p0: Coordinate::new(0.0, 50.0),
+                    p1: Coordinate::new(100.0, 50.0),
+                })
+                .unwrap();
+            state.set_tool(PatternEditorTool::Select);
+            state.click_tile(Coordinate::new(50.0, 50.0));
+            assert_eq!(state.selected, vec![0]);
+            let tile_rect = fitted_tile_rect(
+                canvas,
+                state.tile.width,
+                state.tile.height,
+                state.tile_zoom,
+                state.tile_pan,
+            );
+            let from = model_to_screen(tile_rect, state.tile.width, state.tile.height, grip_point);
+            let to = model_to_screen(tile_rect, state.tile.width, state.tile.height, target);
+            let before = state.tile.clone();
+            let mut frame = |state: &mut PatternEditorState, events: Vec<egui::Event>| {
+                time += 1.0 / 60.0;
+                let mut events = events;
+                events.insert(0, egui::Event::ModifiersChanged(egui::Modifiers::SHIFT));
+                ctx.run_ui(
+                    egui::RawInput {
+                        time: Some(time),
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(900.0, 600.0),
+                        )),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        let response = ui.allocate_rect(canvas, egui::Sense::click_and_drag());
+                        state.tile_canvas(
+                            ui,
+                            &host,
+                            canvas,
+                            &response,
+                            TileUnitPreference::Centimeters,
+                        );
+                    },
+                )
+                .drop_without_applying_deltas();
+            };
+            frame(&mut state, vec![egui::Event::PointerMoved(from)]);
+            frame(
+                &mut state,
+                vec![egui::Event::PointerButton {
+                    pos: from,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::SHIFT,
+                }],
+            );
+            for step in 1..=4 {
+                frame(
+                    &mut state,
+                    vec![egui::Event::PointerMoved(from.lerp(to, step as f32 / 4.0))],
+                );
+            }
+            frame(
+                &mut state,
+                vec![egui::Event::PointerButton {
+                    pos: to,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::SHIFT,
+                }],
+            );
+            assert!(
+                !state.is_resizing(),
+                "Shift dragging {grip_point:?} must not resize the tile"
+            );
+            assert!(
+                state.grip_drag.is_none(),
+                "Shift drag must not grab {grip_point:?}"
+            );
+            assert_eq!(state.tile, before, "the tile is unchanged");
+        }
     }
 
     #[test]
