@@ -11,7 +11,9 @@
 //! tile edge" are all linear in the moves of the points. The smallest total
 //! move that meets them has one answer, found by projection. The search is
 //! only over which of its nearest repeating angles each line aims for, and
-//! keeps the choice whose farthest point moves least.
+//! keeps the choice whose farthest point moves least. "Smallest" counts an end
+//! that touches nothing as nearly free, so a line turns about the end that is
+//! joined, or about its start when neither is.
 //!
 //! **Fallback.** Any two points on a 12 by 12 grid of the tile are at most 12
 //! steps apart each way, so the line between them always repeats
@@ -44,6 +46,10 @@ const MAX_WORK: usize = 40_000_000;
 const MAX_POINTS: usize = 300;
 /// A line may not shrink below this share of its length.
 const MIN_LENGTH_SHARE: f64 = 0.25;
+/// How much more readily an end that touches nothing moves than a joined one.
+/// Large enough that the joined end stays where it was put, to within float
+/// noise a person could never see.
+const LOOSE_END_EASE: f64 = 1000.0;
 /// How closely a tile shape must meet a wanted angle, in radians.
 const EXACT_RAD: f64 = 1e-9;
 
@@ -244,6 +250,32 @@ impl Joints {
         }
     }
 
+    /// Whether nothing but its own line touches this point.
+    fn is_loose(&self, point: usize) -> bool {
+        !self.held[point]
+            && self
+                .edges
+                .iter()
+                .filter(|e| e.a == point || e.b == point)
+                .count()
+                == 1
+            && !self.on_edge.iter().any(|(p, _)| *p == point)
+            && !self.twins.iter().any(|(a, b, _)| *a == point || *b == point)
+    }
+
+    fn ease(&self, point: usize) -> f64 {
+        // With both ends loose, the start stays and the end moves.
+        let start_of_loose_line = self
+            .edges
+            .iter()
+            .any(|e| e.a == point && self.is_loose(e.b));
+        if self.is_loose(point) && !start_of_loose_line {
+            LOOSE_END_EASE
+        } else {
+            1.0
+        }
+    }
+
     /// A group number for each point. Points that affect each other share one.
     fn groups(&self) -> Vec<usize> {
         let mut group: Vec<usize> = (0..self.points.len()).collect();
@@ -302,6 +334,8 @@ struct Group<'a> {
     height: f64,
     points: Vec<usize>,
     edges: Vec<usize>,
+    /// How readily each point moves: 1, or `LOOSE_END_EASE`.
+    ease: Vec<f64>,
     /// The conditions that hold whatever angles are picked.
     fixed: Vec<Row>,
 }
@@ -311,8 +345,10 @@ impl<'a> Group<'a> {
         let edges = (0..joints.edges.len())
             .filter(|e| points.contains(&joints.edges[*e].a))
             .collect();
+        let ease = points.iter().map(|p| joints.ease(*p)).collect();
         let mut group = Self {
             joints,
+            ease,
             width: tile.width,
             height: tile.height,
             points,
@@ -380,6 +416,15 @@ impl<'a> Group<'a> {
         (v, -off)
     }
 
+    /// Between moves in mm and the units their size is judged in. The fixed
+    /// conditions need none: each is about one point, or about twins, which
+    /// are never loose.
+    fn apply_ease(&self, v: &mut [f64]) {
+        for (pair, ease) in v.chunks_mut(2).zip(&self.ease) {
+            pair.iter_mut().for_each(|x| *x *= ease);
+        }
+    }
+
     /// The smallest moves that put each edge at its angle, as new positions.
     fn solve(&self, angles: &[f64]) -> Option<Vec<Coordinate>> {
         let mut basis = self.fixed.clone();
@@ -400,8 +445,9 @@ impl<'a> Group<'a> {
                     .filter(|(on, _)| *on == e)
                     .map(|(_, spot)| self.along(Err(*spot), edge.a, angle)),
             );
-            for row in rows {
-                if !add_row(&mut basis, row) {
+            for (mut v, target) in rows {
+                self.apply_ease(&mut v);
+                if !add_row(&mut basis, (v, target)) {
                     return None;
                 }
             }
@@ -410,6 +456,7 @@ impl<'a> Group<'a> {
         for (v, target) in &basis {
             moves.iter_mut().zip(v).for_each(|(m, x)| *m += target * x);
         }
+        self.apply_ease(&mut moves);
         let moved: Vec<_> = self
             .points
             .iter()
@@ -861,6 +908,56 @@ mod tests {
             repeat_steps((b.x() - a.x(), b.y() - a.y()), 100.0, 100.0),
             Some((7, 4))
         );
+    }
+
+    #[test]
+    fn a_line_turns_about_its_joined_end_or_else_its_start() {
+        let still = |a: Coordinate, b: (f64, f64)| a.distance_to(&Coordinate::new(b.0, b.1)) < 1e-4;
+        // Alone: the start stays.
+        let alone = tile_of(100.0, 100.0, &[((18.0, 24.0), (80.0, 59.8))]);
+        let (new, _, _) = fitted(&alone);
+        assert!(still(ends(&new, 0).0, (18.0, 24.0)));
+        assert!(!still(ends(&new, 0).1, (80.0, 59.8)));
+        // Its end joined to another line: the end stays, and so does the other.
+        let joined = tile_of(
+            100.0,
+            100.0,
+            &[
+                ((18.0, 24.0), (80.0, 59.8)),
+                ((80.0, 59.8), (80.0, 90.0)),
+            ],
+        );
+        let (new, turns, _) = fitted(&joined);
+        assert_eq!(turns.len(), 1);
+        assert!(still(ends(&new, 0).1, (80.0, 59.8)));
+        assert!(!still(ends(&new, 0).0, (18.0, 24.0)));
+        // Started partway along another line: that spot stays.
+        let on = tile_of(
+            100.0,
+            100.0,
+            &[
+                ((18.0, 0.0), (18.0, 100.0)),
+                ((18.0, 24.0), (80.0, 59.8)),
+            ],
+        );
+        let (new, _, _) = fitted(&on);
+        assert!(still(ends(&new, 1).0, (18.0, 24.0)));
+        // The same, drawn the other way: still that spot, now its end.
+        let on = tile_of(
+            100.0,
+            100.0,
+            &[((18.0, 0.0), (18.0, 100.0)), ((80.0, 59.8), (18.0, 24.0))],
+        );
+        let (new, _, _) = fitted(&on);
+        assert!(still(ends(&new, 1).1, (18.0, 24.0)));
+        // Ended on the tile edge, where the next copy goes on: that spot stays.
+        let over = tile_of(
+            100.0,
+            100.0,
+            &[((40.0, 8.0), (100.0, 31.0)), ((0.0, 31.0), (30.0, 31.0))],
+        );
+        let (new, _, _) = fitted(&over);
+        assert!(still(ends(&new, 0).1, (100.0, 31.0)));
     }
 
     #[test]

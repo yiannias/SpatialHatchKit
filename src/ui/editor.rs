@@ -1979,6 +1979,9 @@ impl PatternEditorState {
         // Closes whatever this frame changed (a sketch stroke, a Line Type
         // pick) as one step. A resize in progress waits for its own end.
         if !self.is_resizing() {
+            if self.tile != self.history_base {
+                self.close_note_of_made_move();
+            }
             self.record_step();
         }
         (preview_rect, canvas_rect)
@@ -2114,7 +2117,11 @@ impl PatternEditorState {
             // Color only for state: an invalid line. Selection is the shared
             // glow/dash effect drawn over the line's own colour.
             let color = if self.resize_invalid_lines.contains(&index) {
-                ui.visuals().error_fg_color
+                if self.hatch_angles.is_some() {
+                    hatch_angles::error_ink(ui)
+                } else {
+                    ui.visuals().error_fg_color
+                }
             } else {
                 geometry_color(ui, surface)
             };
@@ -2124,7 +2131,7 @@ impl PatternEditorState {
                 // The line just drawn is the selected one. Its highlight must
                 // not hide that it is red while a message speaks of red lines.
                 if self.hatch_angles.is_some() && self.resize_invalid_lines.contains(&index) {
-                    let [r, g, b, _] = ui.visuals().error_fg_color.to_array();
+                    let [r, g, b, _] = hatch_angles::error_ink(ui).to_array();
                     style.highlight_color = [r, g, b].map(|v| f32::from(v) / 255.0);
                 }
                 draw_selected_element(
@@ -2137,7 +2144,20 @@ impl PatternEditorState {
                 );
             }
         }
-        self.draw_angle_proposal(&painter, tile_rect, ui.visuals().warn_fg_color);
+        self.draw_angle_proposal(&painter, tile_rect, ui.visuals().strong_text_color());
+        if self.hatch_angles.is_some() {
+            for index in &self.resize_invalid_lines {
+                if let Some(TileElement::Line { p0, p1 }) = self.tile.elements().get(*index) {
+                    let at = |p| model_to_screen(tile_rect, self.tile.width, self.tile.height, p);
+                    hatch_angles::cannot_repeat_mark(
+                        &painter,
+                        at(*p0).lerp(at(*p1), 0.5),
+                        hatch_angles::error_ink(ui),
+                        surface,
+                    );
+                }
+            }
+        }
         // Grips of the selected element, or the live preview of one being moved.
         let sel_style = selection_style(ui.ctx());
         let grip_colour = rgb_to_color32(sel_style.highlight_color, 1.0);

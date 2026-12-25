@@ -9,10 +9,13 @@
 
 use super::*;
 use crate::model::editor::{RepeatFit, fit_to_repeat};
+use spatial_ui_kit::manager_window::{ListButton, natural_buttons};
 
 /// Moves under this share of the tile's shorter side are made at once; larger
 /// ones are proposed first.
 const QUIET_SHARE: f64 = 0.01;
+/// Radius of the "!" mark on a line that cannot repeat, in points.
+const MARK_RADIUS: f32 = 7.0;
 const NOTE_WIDTH: f32 = 236.0;
 /// Clear space between the note and its line, in points.
 const NOTE_GAP: f32 = 22.0;
@@ -85,9 +88,14 @@ impl AngleNote {
             (None, true) => {
                 format!("This {old} line turned by less than 0.01° so it can repeat in a hatch.")
             }
-            (Some(_), _) => {
-                format!("{old} has to become {new} to repeat in a hatch. The dashed lines show it.")
-            }
+            (Some(_), _) => format!(
+                "{old} has to become {new} to repeat in a hatch. The dashed {} it.",
+                if self.others == 0 {
+                    "line shows"
+                } else {
+                    "lines show"
+                }
+            ),
         };
         match (self.others, self.proposal.is_some()) {
             (0, _) => {}
@@ -99,27 +107,49 @@ impl AngleNote {
         text
     }
 
-    fn accept_label(&self) -> String {
-        let (_, new) = angle_pair(self.old_angle, self.new_angle);
+    /// The buttons: the yes, then the way to keep the line as it was drawn.
+    fn labels(&self) -> [String; 2] {
+        let (old, new) = angle_pair(self.old_angle, self.new_angle);
         if self.proposal.is_some() {
-            format!("Use {new}")
+            [format!("Use {new}"), format!("Keep {old}")]
         } else {
-            format!("OK, Use {new}")
+            ["OK".into(), "Put It Back".into()]
         }
     }
 }
 
-/// The one line about red lines, with Hatch Angles on.
-fn red_line_text(count: usize, held: bool) -> &'static str {
-    match (count == 1, held) {
-        (true, false) => "The red line is at an angle that a hatch cannot repeat.",
-        (false, false) => "The red lines are at angles that a hatch cannot repeat.",
-        (true, true) => {
-            "The red line cannot turn without breaking a joint. Move one of its ends, or draw it again."
-        }
-        (false, true) => {
-            "The red lines cannot turn without breaking a joint. Move their ends, or draw them again."
-        }
+/// The theme's error color where the app publishes a theme: the plain one is
+/// harsh on a dark background.
+pub(super) fn error_ink(ui: &egui::Ui) -> egui::Color32 {
+    spatial_ui_kit::interface_tokens::theme_colors(ui)
+        .map_or(ui.visuals().error_fg_color, |colors| colors.error)
+}
+
+/// A small "!" at the middle of a line that cannot repeat, so that its color is
+/// not the only sign.
+pub(super) fn cannot_repeat_mark(
+    painter: &egui::Painter,
+    middle: egui::Pos2,
+    ink: egui::Color32,
+    surface: egui::Color32,
+) {
+    painter.circle(middle, MARK_RADIUS, surface, egui::Stroke::new(1.5, ink));
+    painter.text(
+        middle,
+        egui::Align2::CENTER_CENTER,
+        "!",
+        egui::FontId::proportional(12.0),
+        ink,
+    );
+}
+
+/// The one message about lines that cannot repeat, with Hatch Angles on.
+fn red_line_text(count: usize, held: bool) -> String {
+    match (count, held) {
+        (1, false) => "This line's angle cannot repeat in a hatch.".into(),
+        (n, false) => format!("{n} lines have angles that cannot repeat in a hatch."),
+        (1, true) => "This line's angle cannot repeat in a hatch, and it cannot turn without breaking a joint. Move one of its ends, or draw it again.".into(),
+        (n, true) => format!("{n} lines have angles that cannot repeat in a hatch, and they cannot turn without breaking a joint. Move their ends, or draw them again."),
     }
 }
 
@@ -208,6 +238,14 @@ impl PatternEditorState {
         self.angles_held = false;
     }
 
+    /// Called when something else changed the tile this frame, such as a line
+    /// type. "Put It Back" would undo that instead, so its note goes.
+    pub(super) fn close_note_of_made_move(&mut self) {
+        if self.angle_note.as_ref().is_some_and(|n| n.proposal.is_none()) {
+            self.angle_note = None;
+        }
+    }
+
     /// The status line about red lines, and the button that adjusts them.
     pub(super) fn red_line_status(&mut self, ui: &mut egui::Ui) {
         let count = self.resize_invalid_lines.len();
@@ -219,17 +257,15 @@ impl PatternEditorState {
         if count == 0 || proposed || self.is_resizing() {
             return;
         }
-        ui.colored_label(
-            ui.visuals().error_fg_color,
-            red_line_text(count, self.angles_held),
-        );
+        ui.colored_label(error_ink(ui), red_line_text(count, self.angles_held));
         if !self.angles_held {
             let label = if count == 1 {
                 "Adjust It"
             } else {
                 "Adjust Them"
             };
-            if ui.button(label).clicked() {
+            ui.add_space(4.0);
+            if natural_buttons(ui, &[ListButton::new(label)]).is_some() {
                 self.record_step();
                 self.adjust_red_lines();
             }
@@ -325,9 +361,15 @@ impl PatternEditorState {
         let toward = line.center();
         let edge = card.clamp(toward);
         if !card.contains(toward) {
-            painter.line_segment([edge, toward], egui::Stroke::new(1.0, ink));
+            // Up to the "!" mark, where the line has one.
+            let stop = if note.proposal.is_some() {
+                toward + (edge - toward).normalized() * MARK_RADIUS
+            } else {
+                toward
+            };
+            painter.line_segment([edge, stop], egui::Stroke::new(1.0, ink));
         }
-        let (mut accept, mut decline) = (false, false);
+        let mut pressed = None;
         egui::Area::new(id)
             .order(spatial_ui_kit::layers::Layer::Floating.order())
             .fixed_pos(card.min)
@@ -344,17 +386,28 @@ impl PatternEditorState {
                             egui::RichText::new(note.text()).color(visuals.strong_text_color()),
                         );
                         ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            accept = ui.button(note.accept_label()).clicked();
-                            decline =
-                                note.proposal.is_some() && ui.button("Leave It Red").clicked();
-                        });
+                        let labels = note.labels();
+                        pressed = natural_buttons(ui, &labels.each_ref().map(|l| ListButton::new(l)));
                     });
             });
-        if accept {
-            self.accept_angle_note();
-        } else if decline {
-            self.drop_angle_note();
+        self.answer_angle_note(pressed);
+    }
+
+    /// Acts on the note's button `pressed`, if any.
+    fn answer_angle_note(&mut self, pressed: Option<usize>) {
+        let proposed = self
+            .angle_note
+            .as_ref()
+            .is_some_and(|note| note.proposal.is_some());
+        match pressed {
+            Some(0) => self.accept_angle_note(),
+            Some(_) if proposed => self.drop_angle_note(),
+            // The adjustment is the last step, since any other action closes
+            // the note.
+            Some(_) => {
+                self.undo();
+            }
+            None => {}
         }
     }
 }
@@ -467,7 +520,7 @@ mod tests {
         assert!(state.resize_invalid_lines.is_empty());
         let note = state.angle_note.clone().unwrap();
         assert_eq!(note.text(), "30° became 29.7° so it can repeat in a hatch.");
-        assert_eq!(note.accept_label(), "OK, Use 29.7°");
+        assert_eq!(note.labels(), ["OK", "Put It Back"]);
         let fitted = state.tile.clone();
 
         assert!(state.undo());
@@ -496,7 +549,11 @@ mod tests {
         assert_eq!(state.resize_invalid_lines, vec![0]);
         let note = state.angle_note.clone().unwrap();
         assert!(note.proposal.is_some());
-        assert!(note.text().contains("has to become"), "{}", note.text());
+        assert_eq!(
+            note.text(),
+            "2.3° has to become 0° to repeat in a hatch. The dashed line shows it."
+        );
+        assert_eq!(note.labels(), ["Use 0°", "Keep 2.3°"]);
 
         // Leaving it changes nothing.
         let mut left = state.clone();
@@ -582,7 +639,7 @@ mod tests {
         let ctx = egui::Context::default();
         let shown = frame(&ctx, &mut state, true, vec![]);
         assert!(
-            shown.contains("cannot turn without breaking a joint"),
+            shown.contains("cannot turn without"),
             "{shown}"
         );
         assert!(!shown.contains("Adjust It"));
@@ -653,7 +710,7 @@ mod tests {
     #[test]
     fn a_red_line_looks_red_while_it_is_selected() {
         let ctx = egui::Context::default();
-        let red = ctx.global_style().visuals.error_fg_color;
+        let mut red = egui::Color32::PLACEHOLDER;
         let mut state = state(Some(HatchAngles::AfterDrawing));
         draw(&mut state, THIRTY.0, THIRTY.1);
         state.undo();
@@ -668,6 +725,7 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| {
+                    red = error_ink(ui);
                     state.show(ui, &Host { on }, TileUnitPreference::Centimeters);
                 },
             );
@@ -683,6 +741,43 @@ mod tests {
         };
         assert!(strokes(true) > 0);
         assert_eq!(strokes(false), 0);
+    }
+
+    #[test]
+    fn the_second_button_keeps_the_line_as_it_was_drawn() {
+        let drawn = |to: (f64, f64)| (Coordinate::new(10.0, 10.0), Coordinate::new(to.0, to.1));
+        let mut state = state(Some(HatchAngles::AfterDrawing));
+        draw(&mut state, THIRTY.0, THIRTY.1);
+        state.answer_angle_note(Some(1));
+        assert_eq!(state.tile.elements()[0].endpoints(), Some(drawn(THIRTY.1)));
+        assert_eq!(state.angle_note, None);
+        assert_eq!(state.resize_invalid_lines, vec![0]);
+        assert!(state.undo());
+        draw(&mut state, (10.0, 10.0), (95.0, 13.4));
+        state.answer_angle_note(Some(1));
+        assert_eq!(
+            state.tile.elements()[0].endpoints(),
+            Some(drawn((95.0, 13.4)))
+        );
+        assert_eq!(state.angle_note, None);
+        state.answer_angle_note(None);
+        assert_eq!(state.tile.elements().len(), 1);
+    }
+
+    #[test]
+    fn put_it_back_never_undoes_a_line_type_picked_since() {
+        let ctx = egui::Context::default();
+        let mut state = state(Some(HatchAngles::AfterDrawing));
+        draw(&mut state, THIRTY.0, THIRTY.1);
+        frame(&ctx, &mut state, true, vec![]);
+        assert!(state.angle_note.is_some());
+        let style = LinePattern {
+            name: "Mine".into(),
+            ..LinePattern::continuous()
+        };
+        state.tile.set_style(0, style);
+        frame(&ctx, &mut state, true, vec![]);
+        assert_eq!(state.angle_note, None);
     }
 
     #[test]
