@@ -423,6 +423,200 @@ fn intersections(e: &TileElement, target: &TileElement, lo: f64, hi: f64) -> Vec
     roots
 }
 
+fn cutting_edges(
+    tile: &PatternTile,
+    target_index: usize,
+    edge_indices: &[usize],
+) -> Vec<TileElement> {
+    let mut edges = Vec::new();
+    let mut seen = Vec::new();
+    for &index in edge_indices {
+        if index == target_index || seen.contains(&index) {
+            continue;
+        }
+        if let Some(edge) = tile.elements().get(index)
+            && !matches!(edge, TileElement::Point { .. })
+        {
+            seen.push(index);
+            edges.push(edge.clone());
+        }
+    }
+    let w = tile.width;
+    let h = tile.height;
+    let corners = [
+        Coordinate::new(0.0, 0.0),
+        Coordinate::new(w, 0.0),
+        Coordinate::new(w, h),
+        Coordinate::new(0.0, h),
+    ];
+    for i in 0..4 {
+        edges.push(TileElement::Line {
+            p0: corners[i],
+            p1: corners[(i + 1) % 4],
+        });
+    }
+    edges
+}
+
+fn roots_along(source: &TileElement, edges: &[TileElement], lo: f64, hi: f64) -> Vec<f64> {
+    let mut roots: Vec<f64> = edges
+        .iter()
+        .flat_map(|edge| intersections(source, edge, lo, hi))
+        .collect();
+    roots.sort_by(f64::total_cmp);
+    roots.dedup_by(|a, b| (*a - *b).abs() < 1e-7);
+    roots
+}
+
+/// Trims the part of `target_index` under `pick`, between the nearest
+/// crossings on each side. An object with no crossing is removed whole.
+/// Returns the new tile and the piece that was removed, for the preview.
+pub(crate) fn trim_result(
+    tile: &PatternTile,
+    target_index: usize,
+    edge_indices: &[usize],
+    pick: Coordinate,
+) -> Result<(PatternTile, Option<TileElement>), String> {
+    let source = tile
+        .elements()
+        .get(target_index)
+        .ok_or("Select geometry first")?;
+    if matches!(source, TileElement::Point { .. }) {
+        return Err("A point cannot be trimmed or extended".into());
+    }
+    let edges = cutting_edges(tile, target_index, edge_indices);
+    let cuts: Vec<f64> = roots_along(source, &edges, 0.0, 1.0)
+        .into_iter()
+        .filter(|t| *t > 1e-8 && *t < 1.0 - 1e-8)
+        .collect();
+    let pick_t = nearest(source, pick).0;
+    let left = cuts
+        .iter()
+        .copied()
+        .filter(|t| *t <= pick_t)
+        .max_by(f64::total_cmp)
+        .unwrap_or(0.0);
+    let right = cuts
+        .iter()
+        .copied()
+        .filter(|t| *t > pick_t)
+        .min_by(f64::total_cmp)
+        .unwrap_or(1.0);
+    if right <= left + 1e-9 {
+        return Ok((tile.clone(), None));
+    }
+    let removed = Some(span(source, left, right));
+    let mut pieces: Vec<TileElement> = Vec::new();
+    if left > 1e-8 {
+        pieces.push(span(source, 0.0, left));
+    }
+    if right < 1.0 - 1e-8 {
+        pieces.push(span(source, right, 1.0));
+    }
+    let mut out = PatternTile::new_rectangular(tile.width, tile.height);
+    for (index, element) in tile.elements().iter().enumerate() {
+        if index == target_index {
+            for piece in &pieces {
+                out.try_add(piece.clone()).map_err(|_| {
+                    "The trimmed geometry would cross the repeat boundary".to_string()
+                })?;
+                let new_index = out.elements().len() - 1;
+                out.set_style(new_index, tile.style(target_index));
+            }
+        } else {
+            out.try_add(element.clone())
+                .map_err(|_| "The trimmed geometry would cross the repeat boundary".to_string())?;
+            let new_index = out.elements().len() - 1;
+            out.set_style(new_index, tile.style(index));
+        }
+    }
+    Ok((out, removed))
+}
+
+/// Extends the endpoint of `target_index` nearer `pick` out to the nearest
+/// edge crossing beyond it. Returns the new tile and the added piece, for the
+/// preview.
+pub(crate) fn extend_result(
+    tile: &PatternTile,
+    target_index: usize,
+    edge_indices: &[usize],
+    pick: Coordinate,
+) -> Result<(PatternTile, Option<TileElement>), String> {
+    let source = tile
+        .elements()
+        .get(target_index)
+        .ok_or("Select geometry first")?;
+    if matches!(source, TileElement::Point { .. }) {
+        return Err("A point cannot be trimmed or extended".into());
+    }
+    let endpoints = source
+        .endpoints()
+        .ok_or("A closed circle has no endpoint to extend")?;
+    let extend_start = pick.distance_to(&endpoints.0) < pick.distance_to(&endpoints.1);
+    let reach = match source {
+        TileElement::Arc {
+            start_angle,
+            end_angle,
+            ..
+        } => std::f64::consts::TAU / (end_angle - start_angle).abs(),
+        _ => {
+            let d = derivative(source, if extend_start { 0.0 } else { 1.0 });
+            (2.0 * tile.width.hypot(tile.height) / d.x().hypot(d.y()).max(1e-9)).clamp(2.0, 1024.0)
+        }
+    };
+    let edges = cutting_edges(tile, target_index, edge_indices);
+    let (lo, hi) = if extend_start {
+        (-reach, 0.0)
+    } else {
+        (1.0, 1.0 + reach)
+    };
+    let roots = roots_along(source, &edges, lo, hi);
+    let t_ext = if extend_start {
+        roots
+            .into_iter()
+            .filter(|t| *t < -1e-8)
+            .max_by(f64::total_cmp)
+    } else {
+        roots
+            .into_iter()
+            .filter(|t| *t > 1.0 + 1e-8)
+            .min_by(f64::total_cmp)
+    }
+    .ok_or("No extension reaches that edge")?;
+    let changed = if extend_start {
+        span(source, t_ext, 1.0)
+    } else {
+        span(source, 0.0, t_ext)
+    };
+    let added = if extend_start {
+        span(source, t_ext, 0.0)
+    } else {
+        span(source, 1.0, t_ext)
+    };
+    let pieces = super::clip::clip_to_tile(&changed, tile.width, tile.height);
+    if pieces.is_empty() {
+        return Err("None of that is inside the tile".into());
+    }
+    let mut out = PatternTile::new_rectangular(tile.width, tile.height);
+    for (index, element) in tile.elements().iter().enumerate() {
+        if index == target_index {
+            for piece in &pieces {
+                out.try_add(piece.clone()).map_err(|_| {
+                    "The extended geometry would cross the repeat boundary".to_string()
+                })?;
+                let new_index = out.elements().len() - 1;
+                out.set_style(new_index, tile.style(target_index));
+            }
+        } else {
+            out.try_add(element.clone())
+                .map_err(|_| "The extended geometry would cross the repeat boundary".to_string())?;
+            let new_index = out.elements().len() - 1;
+            out.set_style(new_index, tile.style(index));
+        }
+    }
+    Ok((out, Some(added)))
+}
+
 /// Selects a cutting edge (other primitive or repeat boundary), then a portion
 /// to retain or an endpoint to extend. All mutations validate transactionally.
 /// Retaining the picked side follows the existing drawing TRIM command.

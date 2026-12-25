@@ -244,7 +244,8 @@ fn pitch_picture(ui: &mut egui::Ui, over: i32, up: i32, tile: (f64, f64)) {
     // A level or upright line still gets a tile to stand in.
     let (columns, rows) = (over.abs().max(1), up.max(1));
     let (wide, high) = (f64::from(columns) * tile.0, f64::from(rows) * tile.1);
-    let scale = (f64::from(PITCH_SIZE.x) / wide).min(f64::from(PITCH_SIZE.y) / high);
+    let max_pitch_width = (ui.available_width() - 60.0).clamp(16.0, PITCH_SIZE.x);
+    let scale = (f64::from(max_pitch_width) / wide).min(f64::from(PITCH_SIZE.y) / high);
     let size = egui::vec2((wide * scale) as f32, (high * scale) as f32);
     let font = egui::TextStyle::Body.resolve(ui.style());
     let line = font.size + 4.0;
@@ -294,10 +295,10 @@ fn pitch_picture(ui: &mut egui::Ui, over: i32, up: i32, tile: (f64, f64)) {
 
 /// One paragraph of the explanation box, with its lead words stronger and
 /// the rest in the ordinary words color.
-fn help_paragraph(ui: &mut egui::Ui, lead: &str, rest: &str) {
+fn help_paragraph(ui: &mut egui::Ui, lead: &str, rest: &str, max_width: f32) {
     let font = egui::TextStyle::Body.resolve(ui.style());
     let mut job = egui::text::LayoutJob::default();
-    job.wrap.max_width = HELP_WIDTH - 2.0 * HELP_MARGIN;
+    job.wrap.max_width = max_width;
     job.append(
         lead,
         0.0,
@@ -683,10 +684,11 @@ impl PatternEditorState {
 
     /// The choice, under the preview's other settings: over the canvas it would
     /// cover a corner of the tile. The circled "i" after the words opens the
-    /// explanation of the whole idea.
-    pub(super) fn hatch_angles_choice(&mut self, ui: &mut egui::Ui) {
+    /// explanation of the whole idea. Returns the "i" rect while the box is
+    /// open, for the pane to show beside the drawing once its left edge is known.
+    pub(super) fn hatch_angles_choice(&mut self, ui: &mut egui::Ui) -> Option<egui::Rect> {
         let Some(mode) = self.hatch_angles else {
-            return;
+            return None;
         };
         let mut chosen = mode;
         ui.add_space(8.0);
@@ -721,9 +723,7 @@ impl PatternEditorState {
         } else if click_elsewhere {
             self.hatch_help_open = false;
         }
-        if self.hatch_help_open {
-            self.show_hatch_help(ui.ctx(), info_rect);
-        }
+        let anchor = self.hatch_help_open.then_some(info_rect);
         ui.add_space(2.0);
         spatial_ui_kit::choice_toggle::ChoiceToggle::new(
             &mut chosen,
@@ -741,15 +741,26 @@ impl PatternEditorState {
             self.hatch_angles = Some(chosen);
             self.assists.angle_snap = chosen == HatchAngles::WhileDrawing;
         }
+        anchor
     }
 
-    /// The explanation box beside the circled "i", floating over the drawing's
-    /// left edge without moving anything else.
-    fn show_hatch_help(&self, ctx: &egui::Context, anchor: egui::Rect) {
-        let pos = egui::pos2(anchor.right() + 8.0, anchor.top() - 2.0);
+    /// The explanation box at the drawing's left edge, level with the circled
+    /// "i", cut back to fit when the window is narrow.
+    pub(super) fn show_hatch_help(
+        &self,
+        ctx: &egui::Context,
+        anchor: egui::Rect,
+        drawing_left: f32,
+    ) {
+        let x = drawing_left + 8.0;
+        let right = ctx.content_rect().right() - 12.0;
+        let width = HELP_WIDTH.min((right - x).max(2.0 * HELP_MARGIN + 40.0));
+        let inner_width = (width - 2.0 * HELP_MARGIN).max(20.0);
+        let pos = egui::pos2(x, anchor.top());
         egui::Area::new(egui::Id::unique(HELP_ID))
             .order(spatial_ui_kit::layers::Layer::Floating.order())
             .fixed_pos(pos)
+            .constrain(false)
             .show(ctx, |ui| {
                 let visuals = ui.visuals().clone();
                 egui::Frame::new()
@@ -758,7 +769,7 @@ impl PatternEditorState {
                     .corner_radius(egui::CornerRadius::same(8))
                     .inner_margin(egui::Margin::same(HELP_MARGIN as i8))
                     .show(ui, |ui| {
-                        ui.set_width(HELP_WIDTH - 2.0 * HELP_MARGIN);
+                        ui.set_width(inner_width);
                         ui.label(
                             egui::RichText::new("What Hatch Angles Does")
                                 .strong()
@@ -775,18 +786,21 @@ impl PatternEditorState {
                             ui,
                             "Off: ",
                             "your line stays as you drew it. If it cannot repeat, it is marked, and Apply waits until you change it.",
+                            inner_width,
                         );
                         ui.add_space(4.0);
                         help_paragraph(
                             ui,
                             "While I Draw: ",
                             "your line is pulled to the nearest angle that works.",
+                            inner_width,
                         );
                         ui.add_space(4.0);
                         help_paragraph(
                             ui,
                             "After I Draw: ",
                             "draw freely. The line is then turned a little, and you can put it back.",
+                            inner_width,
                         );
                     });
             });
@@ -1350,6 +1364,7 @@ mod tests {
         assert!(shown.contains("cannot turn without"), "{shown}");
         assert!(!shown.contains("Adjust") && !shown.contains("Use "));
         // It still says so later, when no adjustment has just been tried.
+        state.cancel_pending_element();
         state.click_tile(Coordinate::new(40.0, 90.0));
         assert!(state.held_lines.is_empty(), "line numbers may change now");
         state.cancel_pending_element();
@@ -1473,6 +1488,7 @@ mod tests {
     fn the_next_action_closes_the_note() {
         let mut state = state(Some(HatchAngles::AfterDrawing));
         draw(&mut state, THIRTY.0, THIRTY.1);
+        state.cancel_pending_element();
         state.click_tile(Coordinate::new(20.0, 80.0));
         assert_eq!(state.angle_note, None);
         draw(&mut state, FAR.0, FAR.1);
@@ -1856,11 +1872,12 @@ mod tests {
         assert!(shown.contains("roof pitch") && !shown.contains("over\n"));
     }
 
-    fn run_frame_canvas(
+    fn run_frame_canvas_sized(
         ctx: &egui::Context,
         state: &mut PatternEditorState,
         on: bool,
         time: f64,
+        width: f32,
     ) -> (egui::FullOutput, egui::Rect) {
         let mut canvas = egui::Rect::ZERO;
         let out = ctx.run_ui(
@@ -1868,7 +1885,7 @@ mod tests {
                 time: Some(time),
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
-                    egui::vec2(900.0, 700.0),
+                    egui::vec2(width, 700.0),
                 )),
                 ..Default::default()
             },
@@ -1878,6 +1895,15 @@ mod tests {
             },
         );
         (out, canvas)
+    }
+
+    fn run_frame_canvas(
+        ctx: &egui::Context,
+        state: &mut PatternEditorState,
+        on: bool,
+        time: f64,
+    ) -> (egui::FullOutput, egui::Rect) {
+        run_frame_canvas_sized(ctx, state, on, time, 900.0)
     }
 
     #[test]
@@ -1968,8 +1994,8 @@ mod tests {
         let icon = icon.expect("the circled i is there");
         assert!(!state.hatch_help_open);
 
-        // A click opens it, beside the circle and over the drawing's left
-        // edge, and nothing else moves.
+        // A click opens it at the drawing's left edge plus 8, level with the
+        // circled i, and nothing else moves.
         click_at(&ctx, &mut state, true, &mut time, icon);
         let mut opened = String::new();
         let mut canvas_open = egui::Rect::ZERO;
@@ -1998,8 +2024,20 @@ mod tests {
             "the box is about 320 wide: {help:?}"
         );
         assert!(
-            help.left() < canvas_closed.left() && help.right() > canvas_closed.left(),
-            "the box sits over the drawing's left edge: {help:?} vs {canvas_closed:?}"
+            (help.left() - (canvas_closed.left() + 8.0)).abs() <= 1.0,
+            "the box starts at the drawing's left edge plus 8: {help:?} vs {canvas_closed:?}"
+        );
+        assert!(
+            help.left() > canvas_closed.left(),
+            "the whole left column stays visible: {help:?} vs {canvas_closed:?}"
+        );
+        assert!(
+            (help.top() - (icon.y - INFO_SIZE / 2.0)).abs() <= 2.0,
+            "the box is at the height of the i: {help:?} vs {icon:?}"
+        );
+        assert!(
+            help.right() <= ctx.content_rect().right() + 0.5,
+            "the box fits in the window: {help:?}"
         );
         assert_eq!(canvas_closed, canvas_open, "opening the box moves nothing");
 
@@ -2035,6 +2073,38 @@ mod tests {
         let shown = all_text(&out);
         out.drop_without_applying_deltas();
         assert!(!shown.contains("What Hatch Angles Does"));
+    }
+
+    #[test]
+    fn the_info_box_is_cut_back_to_fit_a_narrow_window() {
+        let ctx = egui::Context::default();
+        let mut state = state(Some(HatchAngles::Off));
+        state.hatch_help_open = true;
+        let mut time = ctx.input(|input| input.time) + 1.0;
+        let width = 360.0;
+        let mut canvas = egui::Rect::ZERO;
+        for _ in 0..2 {
+            time += 1.0 / 60.0;
+            let (out, rect) = run_frame_canvas_sized(&ctx, &mut state, true, time, width);
+            canvas = rect;
+            out.drop_without_applying_deltas();
+        }
+        let help = ctx
+            .memory(|memory| memory.area_rect(egui::Id::unique(HELP_ID)))
+            .expect("the box has an area");
+        assert!(
+            (help.left() - (canvas.left() + 8.0)).abs() <= 1.0,
+            "starts at the drawing's left edge plus 8: {help:?} vs {canvas:?}"
+        );
+        assert!(
+            help.width() < HELP_WIDTH - 1.0,
+            "cut back from the full width: {help:?}"
+        );
+        assert!(
+            help.right() <= width - 7.0,
+            "the box stays inside the narrow window: {help:?}"
+        );
+        assert!(help.left() > canvas.left(), "left column stays visible");
     }
 
     #[test]
