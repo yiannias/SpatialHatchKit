@@ -3278,13 +3278,17 @@ impl PatternEditorState {
         };
         let status_width = footer_text_width(ui, status_shown, scale);
         let room = ui.available_rect_before_wrap();
-        let room_width = room.width().max(0.0);
-        // The footer places this clipped room one item-spacing before Close.
-        // The room between the zoom words and Close runs to the Close button,
-        // but every shape must stay inside the clipped room.
-        let distance_to_close = ui.spacing().item_spacing.x.max(0.0);
-        let target_center = room.left() + (room_width + distance_to_close) / 2.0;
-        let max_group = (room_width - distance_to_close).max(0.0);
+        // The shared manager footer insets this clipped room by GAP after the
+        // zoom words and by GAP + FOOTER_BUTTON_GAP before Close, both scaled.
+        // Center between those two edges, but keep every shape inside the
+        // clipped room.
+        let footer_gap = 14.0 * scale;
+        let footer_button_gap = 8.0 * scale;
+        let distance_to_close = footer_gap + footer_button_gap;
+        let zoom_end = room.left() - footer_gap;
+        let close_left = room.right() + distance_to_close;
+        let target_center = (zoom_end + close_left) / 2.0;
+        let max_group = (2.0 * (room.right() - target_center)).max(0.0);
         let status_draw_width = status_width.min(max_group);
         let gap = 16.0;
         let control_gap = 8.0;
