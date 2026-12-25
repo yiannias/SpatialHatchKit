@@ -89,7 +89,9 @@ pub enum HatchEvent {
         name: String,
     },
     /// Copy one of the open drawing's patterns into the person's own, under a
-    /// free name, and open the copy. The drawing does not change.
+    /// free name, and open the copy. The drawing does not change. An unsaved
+    /// draft was asked about before this is sent; a host that answers later
+    /// checks `ui::list::looking_at` before it opens the copy.
     SaveCopy {
         /// The drawing's pattern, matched by name.
         name: String,

@@ -21,6 +21,8 @@ pub enum SwitchTarget {
     New,
     /// An editable copy of this catalog pattern under a fresh name.
     Copy(String),
+    /// The person's own copy of this pattern of the open drawing.
+    SaveCopy(String),
     /// Close the editor window.
     Close,
 }

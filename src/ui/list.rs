@@ -107,8 +107,26 @@ pub(super) fn ask_to_close(ctx: &egui::Context) {
     ctx.request_repaint();
 }
 
-/// The drawing's pattern being looked at, if any.
-pub(super) fn looking_at(ctx: &egui::Context) -> Option<String> {
+/// "Save to My Patterns" was pressed for `name`. The copy opens in the editor,
+/// in place of whatever is there, so a draft that is not saved is asked about
+/// first. Returns the event when there is nothing to ask.
+pub(super) fn ask_to_save_copy(
+    ctx: &egui::Context,
+    name: String,
+    dirty: bool,
+) -> Option<HatchEvent> {
+    let mut state = load(ctx);
+    state.notice = None;
+    let go = state.guard.request(SwitchTarget::SaveCopy(name), dirty);
+    store(ctx, state);
+    ctx.request_repaint();
+    go.map(open_event)
+}
+
+/// The drawing's pattern being looked at, if any. A host that takes a while to
+/// make a copy ([`HatchEvent::SaveCopy`]) opens it only while this still names
+/// the pattern: the person may be drawing again by then.
+pub fn looking_at(ctx: &egui::Context) -> Option<String> {
     load(ctx).looking_at
 }
 
@@ -150,6 +168,7 @@ fn open_event(target: SwitchTarget) -> HatchEvent {
         SwitchTarget::Existing(name) => (Some(name), false),
         SwitchTarget::New => (None, false),
         SwitchTarget::Copy(name) => (Some(name), true),
+        SwitchTarget::SaveCopy(name) => return HatchEvent::SaveCopy { name },
         SwitchTarget::Close => return HatchEvent::Close,
     };
     HatchEvent::Open(HatchEditorRequest {
@@ -226,8 +245,10 @@ pub(super) fn show(
 
     // The app answered an Apply that a switch was waiting on.
     if st.guard.awaiting_apply() && !editor.apply_in_flight() {
-        if let Some(target) = st.guard.apply_finished(!editor.has_error()) {
-            events.push(open_event(target));
+        match st.guard.apply_finished(!editor.has_error()) {
+            Some(target) => events.push(open_event(target)),
+            // The draft was not saved: show it, with the reason.
+            None => st.looking_at = None,
         }
     }
 
@@ -338,7 +359,7 @@ pub(super) fn show(
             ask.set(Some(Ask::New));
             return true;
         }
-        let is_open_row = selected_name.as_deref() == Some(row_name);
+        let is_open_row = selected_name.as_deref() == Some(row_name) && !looking;
         ui.add_enabled_ui(is_open_row, |ui| {
             ui.menu_button("Export to…", |ui| editor.export_menu(ui, host))
                 .response
@@ -671,6 +692,10 @@ fn prompts(
         if let Some(choice) = choice {
             if matches!(choice, SwitchChoice::Cancel) {
                 st.rename_after_open = None;
+                if matches!(target, SwitchTarget::SaveCopy(_)) {
+                    // "Keep editing" means the draft, not the drawing.
+                    st.looking_at = None;
+                }
             }
             match st.guard.choose(choice) {
                 GuardStep::StartApply => events.extend(editor.try_begin_apply()),

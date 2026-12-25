@@ -2956,10 +2956,14 @@ fn render_viewport_impl(
         {
             looking = true;
             body.name(ui, &entry.name);
-            body.side(ui, |ui| {
-                let surface = host.theme().surface;
-                drawing_patterns::large_view(ui, entry, surface, list_notice.as_ref(), &mut events);
+            let surface = host.theme().surface;
+            let save = body.side(ui, |ui| {
+                drawing_patterns::large_view(ui, entry, surface, list_notice.as_ref())
             });
+            if save {
+                let name = entry.name.clone();
+                events.extend(super::list::ask_to_save_copy(&ctx, name, state.is_dirty()));
+            }
             return spatial_ui_kit::manager_window::BodyState {
                 ready: false,
                 not_ready_hint: "Save it to My Patterns first, and change the copy.".into(),

@@ -5,12 +5,11 @@
 //!
 //! **Look only.** Nothing here opens the editor or changes a pattern. The one
 //! action is a copy into the person's own patterns, which the host makes
-//! ([`HatchEvent::SaveCopy`]).
+//! ([`HatchEvent::SaveCopy`](crate::ui::HatchEvent::SaveCopy)).
 
 use crate::model::Coordinate;
 use crate::model::catalog::{FillPatternDefData, PatternCatalog};
 use crate::model::fill::FillPatternDef;
-use crate::ui::HatchEvent;
 use crate::ui::thumbnail::segments_in_square;
 use spatial_ui_kit::row_button::row_button_size;
 use spatial_ui_kit::sketch::{ButtonKind, SketchFrame, sketch_button};
@@ -219,16 +218,15 @@ fn tile(
     response.hover_hint(&entry.name)
 }
 
-/// The pattern called `name`, shown large in place of the editor. Pushes
-/// [`HatchEvent::SaveCopy`] when the person asks for their own copy. `notice`
-/// is the list's, such as why a copy could not be made.
+/// The pattern `entry`, shown large in place of the editor. Returns whether the
+/// person asked for their own copy. `notice` is the list's, such as why a copy
+/// could not be made.
 pub(super) fn large_view(
     ui: &mut egui::Ui,
     entry: &FillPatternDefData,
     surface: egui::Color32,
     notice: Option<&Result<String, String>>,
-    events: &mut Vec<HatchEvent>,
-) {
+) -> bool {
     let scale = spatial_ui_kit::theme::current_text_scale(ui);
     let weak = ui.visuals().weak_text_color();
     ui.label(egui::RichText::new("From this drawing. Look only.").color(weak));
@@ -263,15 +261,16 @@ pub(super) fn large_view(
             egui::FontId::proportional(13.0 * scale),
             weak,
         );
-        return;
+        return false;
     }
     let ink = ui.visuals().text_color();
     paint(ui.painter(), rect.shrink(1.0), entry, ink, view, LARGE_SEGMENTS);
     ui.add_space(8.0 * scale);
     if entry.is_solid() {
         ui.label(egui::RichText::new("A solid fill has no lines to copy.").color(weak));
-        return;
+        return false;
     }
+    let mut save = false;
     ui.horizontal(|ui| {
         let label = "Save to My Patterns";
         let (at, _) = ui.allocate_exact_size(row_button_size(ui, label), egui::Sense::hover());
@@ -282,11 +281,7 @@ pub(super) fn large_view(
             scale: 1.0,
         };
         frame.scale = spatial_ui_kit::spacing::row_text_font(ui).size / frame.font(20.0).size;
-        if sketch_button(ui, &frame, at, label, ButtonKind::Primary, true).clicked() {
-            events.push(HatchEvent::SaveCopy {
-                name: entry.name.clone(),
-            });
-        }
+        save = sketch_button(ui, &frame, at, label, ButtonKind::Primary, true).clicked();
         ui.label(
             egui::RichText::new(
                 "Makes your own copy, which you can change. The drawing stays as it is.",
@@ -294,6 +289,7 @@ pub(super) fn large_view(
             .color(weak),
         );
     });
+    save
 }
 
 /// The drawing's pattern called `name`.
@@ -315,7 +311,7 @@ mod tests {
     use crate::model::fill::FillPatternLine;
     use crate::model::line_pattern::LinePattern;
     use crate::ui::editor::{render_viewport, set_list_notice};
-    use crate::ui::{HatchEditorRequest, HatchHost, HatchTheme};
+    use crate::ui::{HatchEditorRequest, HatchEvent, HatchHost, HatchTheme};
 
     struct Host;
     impl HatchHost for Host {
@@ -542,10 +538,9 @@ mod tests {
         assert!(rig.shows("No room for it."));
     }
 
-    #[test]
-    fn a_draft_waits_while_the_drawing_is_looked_at() {
+    /// Draws a line on "Mine", then looks at the drawing's ANSI31.
+    fn looking_with_a_draft() -> Rig {
         let mut rig = Rig::new(catalog());
-        // Draw a line in the editor, so that there is something to lose.
         rig.click("line", 0);
         for x in [700.0, 800.0] {
             let at = egui::pos2(x, 400.0);
@@ -559,13 +554,79 @@ mod tests {
                 }]);
             }
         }
-        let unsaved = "Unsaved changes: press Apply to save";
-        assert!(rig.shows(unsaved));
+        assert!(rig.shows(UNSAVED));
         rig.click("ANSI31", 0);
-        assert!(rig.shows(NOTE), "no question: nothing is lost");
+        assert!(rig.shows(NOTE), "looking loses nothing, so nothing is asked");
+        rig
+    }
+
+    const UNSAVED: &str = "Unsaved changes: press Apply to save";
+
+    #[test]
+    fn a_copy_asks_about_an_unsaved_draft_first() {
+        let copy = || HatchEvent::SaveCopy {
+            name: "ANSI31".into(),
+        };
+        // Keep editing: no copy, and the draft is back.
+        let mut rig = looking_with_a_draft();
+        assert_eq!(rig.click(SAVE, 0), vec![]);
+        rig.frame(vec![]);
+        assert!(rig.shows("Discard"));
+        assert_eq!(rig.click("Keep editing", 0), vec![]);
+        assert!(!rig.shows(NOTE) && rig.shows(UNSAVED));
+
+        // Discard: the copy goes ahead.
+        let mut rig = looking_with_a_draft();
+        rig.click(SAVE, 0);
+        rig.frame(vec![]);
+        assert_eq!(rig.click("Discard", 0), vec![copy()]);
+
+        // Save: the draft is sent first, and the copy waits for the answer.
+        for saved in [true, false] {
+            let mut rig = looking_with_a_draft();
+            rig.click(SAVE, 0);
+            rig.frame(vec![]);
+            let sent = rig.click("Save", 0);
+            let [
+                HatchEvent::Apply {
+                    session_id,
+                    tile,
+                    chord_tolerance_mm,
+                    ..
+                },
+            ] = &sent[..]
+            else {
+                panic!("{sent:?}");
+            };
+            let answer = if saved {
+                Ok("Saved".to_owned())
+            } else {
+                Err("The disk is full.".to_owned())
+            };
+            crate::ui::editor::apply_result(
+                &rig.ctx,
+                *session_id,
+                tile,
+                *chord_tolerance_mm,
+                answer,
+            );
+            let (events, _) = rig.frame(vec![]);
+            if saved {
+                assert_eq!(events, vec![copy()]);
+            } else {
+                assert_eq!(events, vec![], "the draft is not saved, so it stays");
+                assert!(!rig.shows(NOTE) && rig.shows("The disk is full."));
+                assert!(rig.shows(UNSAVED));
+            }
+        }
+    }
+
+    #[test]
+    fn a_draft_waits_while_the_drawing_is_looked_at() {
+        let mut rig = looking_with_a_draft();
         // The row of the pattern being edited brings its draft back.
         assert_eq!(rig.click("Mine", 0), vec![]);
-        assert!(!rig.shows(NOTE) && rig.shows(unsaved));
+        assert!(!rig.shows(NOTE) && rig.shows(UNSAVED));
         assert!(!rig.shows("Discard"), "nothing to ask");
     }
 
