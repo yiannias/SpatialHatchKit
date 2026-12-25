@@ -256,7 +256,8 @@ impl Stepper {
             // Reach farther while it fits, then close in on where it stops.
             let mut good: Option<(f64, Vec<Coordinate>)> = None;
             let mut bad: Option<f64> = None;
-            let mut trial = step.clamp(MIN_STEP_MM, end - s0);
+            // Not `clamp`: what is left can be shorter than the smallest step.
+            let mut trial = step.max(MIN_STEP_MM).min(end - s0);
             loop {
                 let s1 = if trial >= end - s0 { end } else { s0 + trial };
                 match self.fit(s0, p0, s1) {
@@ -276,6 +277,9 @@ impl Stepper {
                 }
             }
             let Some((mut s1, mut found)) = good else {
+                if end - s0 <= MIN_STEP_MM {
+                    break; // a crumb too small to draw
+                }
                 joints.push(*self.path.points.last().unwrap()); // does not repeat
                 break;
             };
@@ -326,7 +330,8 @@ fn step_curve_capped(
     }
     let tolerance = tolerance.max(0.001);
     let path = Path::new(curve);
-    if path.length() <= SAME_POINT_MM {
+    // A curve shorter than the smallest step has nothing to draw.
+    if path.length() <= MIN_STEP_MM {
         return Vec::new();
     }
     let directions = exportable_directions_with_complexity(width, height, EXPORTABLE_MAX_K);

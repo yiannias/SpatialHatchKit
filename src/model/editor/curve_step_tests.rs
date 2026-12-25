@@ -269,6 +269,34 @@ fn a_curve_with_nothing_to_draw_makes_no_lines() {
     }
 }
 
+/// Curves at and below the smallest step used to panic.
+#[test]
+fn tiny_curves_neither_panic_nor_leave_junk() {
+    for (width, height) in [(127.0, 127.0), (254.0, 127.0)] {
+        for length in [
+            1e-7, 1e-6, 2e-6, 1e-5, 5e-5, 9.9e-5, 1e-4, 1.01e-4, 1.5e-4, 3e-4, 1e-3, 1e-2,
+        ] {
+            for turn in 0..24 {
+                let a = 0.013 + std::f64::consts::TAU * turn as f64 / 24.0;
+                let start = c(40.0, 30.0);
+                let end = c(40.0 + length * a.cos(), 30.0 + length * a.sin());
+                let joints = step_curve(&[start, end], 0.0, width, height, TOL);
+                let what = format!("{length} mm at {a}: {joints:?}");
+                if length < 9.95e-5 {
+                    assert!(joints.is_empty(), "{what}");
+                } else if length > 1.005e-4 {
+                    assert_eq!(joints.first(), Some(&start), "{what}");
+                    assert_eq!(joints.last(), Some(&end), "{what}");
+                }
+                for w in joints.windows(2) {
+                    assert!(chord_direction_exportable(w[0], w[1], width, height), "{what}");
+                    assert!(w[0].distance_to(&w[1]) <= TOL, "{what}");
+                }
+            }
+        }
+    }
+}
+
 /// The last resort: a curve that would take too many pieces ends with one
 /// plain piece that does not repeat, which `validate_exportable` then names.
 #[test]

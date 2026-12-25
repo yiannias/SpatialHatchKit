@@ -38,7 +38,7 @@ use super::tile::{PatternTile, TileElement};
 use crate::model::Coordinate;
 use crate::model::fill::{FillPatternDef, FillPatternLine};
 use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::collections::HashMap;
 use std::f64::consts::PI;
 
 /// One straight chord, the unit both arc segmentation and line-family
@@ -479,43 +479,107 @@ fn element_chords(
     }
 }
 
-/// How many stepped curves are remembered.
-const REMEMBERED_CURVES: usize = 64;
+/// How many joint points of stepped curves are remembered, over all curves
+/// (about 16 bytes each). Far more than one tile holds, even one imported from
+/// an SVG with thousands of curves.
+const REMEMBERED_JOINTS: usize = 1_000_000;
 
-type SteppedCurve = (TileElement, [u64; 3], Vec<Coordinate>);
+/// A curve, the tile size, and the tolerance, as exact numbers.
+type CurveKey = (bool, Vec<u64>);
+
+struct Stepped {
+    joints: Vec<Coordinate>,
+    last_used: u64,
+}
+
+/// The stepped curves kept, dropping the least recently used when full.
+#[derive(Default)]
+struct SteppedCurves {
+    curves: HashMap<CurveKey, Stepped>,
+    joints: usize,
+    clock: u64,
+}
+
+impl SteppedCurves {
+    fn get(&mut self, key: &CurveKey) -> Option<Vec<Coordinate>> {
+        self.clock += 1;
+        let found = self.curves.get_mut(key)?;
+        found.last_used = self.clock;
+        Some(found.joints.clone())
+    }
+
+    fn insert(&mut self, key: CurveKey, joints: Vec<Coordinate>, budget: usize) {
+        // Each entry counts at least 1, so empty answers are bounded too.
+        let cost = |joints: &Vec<Coordinate>| joints.len() + 1;
+        self.clock += 1;
+        self.joints += cost(&joints);
+        let stepped = Stepped {
+            joints,
+            last_used: self.clock,
+        };
+        if let Some(replaced) = self.curves.insert(key, stepped) {
+            self.joints -= cost(&replaced.joints);
+        }
+        if self.joints <= budget {
+            return;
+        }
+        // Drop the oldest down to three quarters, so this sort is rare.
+        let mut used: Vec<(u64, usize)> = self
+            .curves
+            .values()
+            .map(|c| (c.last_used, cost(&c.joints)))
+            .collect();
+        used.sort_unstable();
+        let mut oldest_kept = 0;
+        for (last_used, cost) in used {
+            if self.joints <= budget / 4 * 3 {
+                break;
+            }
+            self.joints -= cost;
+            oldest_kept = last_used + 1;
+        }
+        self.curves.retain(|_, c| c.last_used >= oldest_kept);
+    }
+}
 
 thread_local! {
-    static STEPPED: RefCell<VecDeque<SteppedCurve>> = const { RefCell::new(VecDeque::new()) };
+    static STEPPED: RefCell<SteppedCurves> = RefCell::default();
+    /// How many curves this thread has stepped, to test what is remembered.
+    #[cfg(test)]
+    static STEPPINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The joints of a spline or sketch stepped by `curve_step`. The editor asks
-/// again for the same curve on every check and redraw, so the last answers are
+/// again for the same curve on every check and redraw, so the answers are
 /// kept.
 fn curve_joints(element: &TileElement, width: f64, height: f64, tolerance: f64) -> Vec<Coordinate> {
     let tolerance = tolerance.max(0.001);
-    let key = [width.to_bits(), height.to_bits(), tolerance.to_bits()];
-    let known = STEPPED.with_borrow(|known| {
-        known
-            .iter()
-            .find(|k| k.1 == key && k.0 == *element)
-            .map(|k| k.2.clone())
-    });
-    if let Some(joints) = known {
+    let points: &[Coordinate] = match element {
+        TileElement::Spline { control } => control,
+        TileElement::Sketch { points } => points,
+        _ => return Vec::new(),
+    };
+    let spline = matches!(element, TileElement::Spline { .. });
+    let numbers = [width, height, tolerance]
+        .into_iter()
+        .chain(points.iter().flat_map(|p| [p.x(), p.y()]))
+        .map(f64::to_bits)
+        .collect();
+    let key: CurveKey = (spline, numbers);
+    if let Some(joints) = STEPPED.with_borrow_mut(|known| known.get(&key)) {
         return joints;
     }
+    #[cfg(test)]
+    STEPPINGS.set(STEPPINGS.get() + 1);
     let joints = match element {
         TileElement::Spline { control } => {
             let sampling = sampling_error(tolerance);
             let points = bezier_points(control, sampling);
             step_curve(&points, sampling, width, height, tolerance)
         }
-        TileElement::Sketch { points } => step_curve(points, 0.0, width, height, tolerance),
-        _ => Vec::new(),
+        _ => step_curve(points, 0.0, width, height, tolerance),
     };
-    STEPPED.with_borrow_mut(|known| {
-        known.truncate(REMEMBERED_CURVES - 1);
-        known.push_front((element.clone(), key, joints.clone()));
-    });
+    STEPPED.with_borrow_mut(|known| known.insert(key, joints.clone(), REMEMBERED_JOINTS));
     joints
 }
 
@@ -809,6 +873,40 @@ pub fn to_fill_pattern_def(tile: &PatternTile, chord_tolerance_mm: f64) -> FillP
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hundreds_of_curves_are_each_stepped_once() {
+        let mut tile = PatternTile::new_square(127.0);
+        for i in 0..300 {
+            let (x, y) = (2.0 + (i % 20) as f64 * 6.0, 2.0 + (i / 20) as f64 * 6.0);
+            tile.try_add(TileElement::Sketch {
+                points: vec![Coordinate::new(x, y), Coordinate::new(x + 3.0, y + 1.1)],
+            })
+            .unwrap();
+        }
+        let before = STEPPINGS.get();
+        let first = to_fill_pattern_def(&tile, DEFAULT_CHORD_TOLERANCE_MM);
+        assert_eq!(STEPPINGS.get() - before, 300);
+        for _ in 0..2 {
+            assert_eq!(to_fill_pattern_def(&tile, DEFAULT_CHORD_TOLERANCE_MM), first);
+        }
+        assert_eq!(STEPPINGS.get() - before, 300);
+    }
+
+    #[test]
+    fn a_full_cache_drops_the_least_recently_used_curve() {
+        let key = |n: u64| (false, vec![n]);
+        let joints = || vec![Coordinate::new(0.0, 0.0); 9]; // costs 10
+        let mut known = SteppedCurves::default();
+        for n in 0..4 {
+            known.insert(key(n), joints(), 40);
+        }
+        assert!(known.get(&key(0)).is_some()); // now the newest
+        known.insert(key(4), joints(), 40);
+        let kept: Vec<u64> = (0..5).filter(|n| known.get(&key(*n)).is_some()).collect();
+        assert_eq!(kept, [0, 3, 4]);
+        assert_eq!(known.joints, 30);
+    }
 
     #[test]
     fn stepped_arc_chords_endpoints_match_the_arc_exactly() {
