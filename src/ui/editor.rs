@@ -1234,9 +1234,8 @@ impl PatternEditorState {
         spatial_geometry::snap::snap_to_grid(&point, spacing, 0.0, [0.0, 0.0])
     }
 
-    /// Whether the armed tool draws new geometry, which may start or end
-    /// anywhere on the canvas, outside the tile too.
-    fn draws_anywhere(&self) -> bool {
+    /// Whether the armed tool draws new geometry.
+    fn is_drawing_tool(&self) -> bool {
         matches!(
             self.tool,
             PatternEditorTool::Line
@@ -1246,6 +1245,30 @@ impl PatternEditorState {
                 | PatternEditorTool::Sketch
                 | PatternEditorTool::Point
         )
+    }
+
+    /// Whether the armed tool moves or changes selected geometry.
+    fn is_modify_tool(&self) -> bool {
+        matches!(
+            self.tool,
+            PatternEditorTool::Move
+                | PatternEditorTool::Copy
+                | PatternEditorTool::Rotate
+                | PatternEditorTool::Mirror
+                | PatternEditorTool::Trim
+                | PatternEditorTool::Extend
+        )
+    }
+
+    /// Whether the armed tool is picking an object, which gets a pickbox.
+    fn wants_pickbox(&self) -> bool {
+        self.tool == PatternEditorTool::Select || (self.is_modify_tool() && self.selected.is_none())
+    }
+
+    /// Whether the armed tool draws new geometry, which may start or end
+    /// anywhere on the canvas, outside the tile too.
+    fn draws_anywhere(&self) -> bool {
+        self.is_drawing_tool()
     }
 
     fn assist_point(&self, point: Coordinate) -> Coordinate {
@@ -2103,14 +2126,17 @@ impl PatternEditorState {
             if ui.input(|input| input.key_pressed(egui::Key::Escape))
                 && !spatial_ui_kit::dropdown::dropdown_owns_escape(ui.ctx())
             {
-                // Same ladder as the main drawing: finish the thing in
-                // progress, then clear the selection, then drop back to Select.
-                if !self.pending_points.is_empty() {
-                    self.cancel_pending_element();
-                } else if self.selected.is_some() {
-                    self.selected = None;
-                } else {
+                if self.tool != PatternEditorTool::Select {
+                    // One press drops the half-drawn shape and arms Select.
+                    // A drawing tool also drops the last drawn highlight; a
+                    // modify tool keeps its selection.
+                    if self.is_drawing_tool() {
+                        self.selected = None;
+                    }
                     self.set_tool(PatternEditorTool::Select);
+                } else {
+                    self.cancel_pending_element();
+                    self.selected = None;
                 }
                 self.pending_crossing_since = None;
             }
@@ -2475,6 +2501,26 @@ impl PatternEditorState {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
             }
         }
+        if let Some(pos) = response.hover_pos().filter(|_| response.hovered()) {
+            let over_edge = hit_resize_edge(fit_rect, pos).is_some();
+            let over_grip = self.grip_at(tile_rect, pos).is_some() || self.grip_drag.is_some();
+            if !over_edge && !over_grip && !self.is_resizing() {
+                if self.wants_pickbox() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::None);
+                    let square = egui::Rect::from_center_size(pos, egui::vec2(9.0, 9.0));
+                    painter.rect_stroke(
+                        square,
+                        0.0,
+                        egui::Stroke::new(1.0, ui.visuals().strong_text_color()),
+                        egui::StrokeKind::Middle,
+                    );
+                } else if self.is_drawing_tool()
+                    || (self.is_modify_tool() && self.selected.is_some())
+                {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+                }
+            }
+        }
         if let Some(point) = self.hover_point {
             if let Some(candidate) = self.pending_element_preview(point) {
                 let old_point_count = self.tile.boundary_points().len();
@@ -2639,7 +2685,9 @@ impl PatternEditorState {
         if let Some(pos) = response.interact_pointer_pos() {
             if response.clicked()
                 && rect.contains(pos)
-                && (tile_rect.contains(pos) || self.draws_anywhere())
+                && (tile_rect.contains(pos)
+                    || self.draws_anywhere()
+                    || self.tool == PatternEditorTool::Select)
                 && self.grip_at(tile_rect, pos).is_none()
             {
                 self.click_tile(screen_to_model(
@@ -6966,6 +7014,98 @@ mod existing_pattern_tests {
         }
     }
 
+    /// One tile-canvas frame on `canvas` with `events` and input `time`.
+    fn canvas_frame(
+        ctx: &egui::Context,
+        state: &mut PatternEditorState,
+        canvas: egui::Rect,
+        time: f64,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        let host = test_host(false);
+        ctx.run_ui(
+            egui::RawInput {
+                time: Some(time),
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(900.0, 600.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                let response = ui.allocate_rect(canvas, egui::Sense::click_and_drag());
+                state.tile_canvas(
+                    ui,
+                    &host,
+                    canvas,
+                    &response,
+                    TileUnitPreference::Centimeters,
+                );
+            },
+        )
+    }
+
+    /// Moves the pointer to `at` and clicks the primary button there, through
+    /// the tile canvas.
+    fn canvas_click(
+        ctx: &egui::Context,
+        state: &mut PatternEditorState,
+        canvas: egui::Rect,
+        at: egui::Pos2,
+        time: &mut f64,
+    ) {
+        *time += 1.0 / 60.0;
+        canvas_frame(
+            ctx,
+            state,
+            canvas,
+            *time,
+            vec![egui::Event::PointerMoved(at)],
+        )
+        .drop_without_applying_deltas();
+        for pressed in [true, false] {
+            *time += 1.0 / 60.0;
+            canvas_frame(
+                ctx,
+                state,
+                canvas,
+                *time,
+                vec![egui::Event::PointerButton {
+                    pos: at,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            )
+            .drop_without_applying_deltas();
+        }
+    }
+
+    /// The cursor the tile canvas asks for while the pointer is at `at`.
+    fn canvas_cursor(
+        ctx: &egui::Context,
+        state: &mut PatternEditorState,
+        canvas: egui::Rect,
+        at: egui::Pos2,
+    ) -> egui::CursorIcon {
+        // Later than any earlier frame: input time must not go back.
+        let start = ctx.input(|input| input.time) + 1.0;
+        let mut icon = egui::CursorIcon::Default;
+        for frame in 0..2 {
+            let out = canvas_frame(
+                ctx,
+                state,
+                canvas,
+                start + frame as f64 / 60.0,
+                vec![egui::Event::PointerMoved(at)],
+            );
+            icon = out.platform_output.cursor_icon;
+            out.drop_without_applying_deltas();
+        }
+        icon
+    }
+
     /// Undoes each recorded action in turn, checking the tile after each one
     /// against the snapshot taken right after that action, then checks the
     /// tile is empty again (the tests start from an empty tile).
@@ -7486,6 +7626,141 @@ mod existing_pattern_tests {
         );
         assert!(state.redo());
         assert_eq!(state.invalid_line_indices(), steep.as_slice());
+    }
+
+    #[test]
+    fn the_select_ribbon_button_is_lit_when_select_is_armed() {
+        let state = PatternEditorState::default();
+        assert_eq!(state.tool, PatternEditorTool::Select);
+        let groups = state.ribbon_groups();
+        let select = groups
+            .iter()
+            .flat_map(|group| group.items.iter())
+            .find(|item| item.id == "hatch_editor.select")
+            .expect("Select item");
+        assert!(select.selected);
+    }
+
+    #[test]
+    fn escape_from_line_arms_select_and_clears_the_last_drawn_highlight() {
+        let ctx = egui::Context::default();
+        let mut state = plain_state();
+        // Half-drawn line: one press drops it, arms Select, and clears the
+        // highlight left by the earlier finished line.
+        draw_line(&mut state, (20.0, 20.0), (40.0, 20.0));
+        assert_eq!(state.selected, Some(0));
+        state.set_tool(PatternEditorTool::Line);
+        state.click_tile(Coordinate::new(60.0, 60.0));
+        assert!(!state.pending_points.is_empty());
+        editor_shortcut(&ctx, &mut state, egui::Key::Escape, egui::Modifiers::NONE);
+        assert_eq!(state.tool, PatternEditorTool::Select);
+        assert!(state.pending_points.is_empty());
+        assert_eq!(state.selected, None);
+
+        // After a finished line the same single press arms Select with
+        // nothing selected.
+        draw_line(&mut state, (60.0, 20.0), (80.0, 20.0));
+        assert_eq!(state.tool, PatternEditorTool::Line);
+        assert!(state.selected.is_some());
+        editor_shortcut(&ctx, &mut state, egui::Key::Escape, egui::Modifiers::NONE);
+        assert_eq!(state.tool, PatternEditorTool::Select);
+        assert_eq!(state.selected, None);
+        assert!(state.pending_points.is_empty());
+    }
+
+    #[test]
+    fn escape_in_select_clears_pending_points_and_selection() {
+        let ctx = egui::Context::default();
+        let mut state = plain_state();
+        draw_line(&mut state, (20.0, 20.0), (40.0, 20.0));
+        state.set_tool(PatternEditorTool::Select);
+        state.pending_points.push(Coordinate::new(10.0, 10.0));
+        assert_eq!(state.selected, Some(0));
+        editor_shortcut(&ctx, &mut state, egui::Key::Escape, egui::Modifiers::NONE);
+        assert_eq!(state.tool, PatternEditorTool::Select);
+        assert_eq!(state.selected, None);
+        assert!(state.pending_points.is_empty());
+    }
+
+    #[test]
+    fn escape_from_a_modify_tool_keeps_its_selection() {
+        let ctx = egui::Context::default();
+        for tool in [
+            PatternEditorTool::Move,
+            PatternEditorTool::Copy,
+            PatternEditorTool::Rotate,
+            PatternEditorTool::Mirror,
+            PatternEditorTool::Trim,
+            PatternEditorTool::Extend,
+        ] {
+            let mut state = plain_state();
+            draw_line(&mut state, (20.0, 20.0), (40.0, 20.0));
+            assert_eq!(state.selected, Some(0));
+            state.set_tool(tool);
+            state.pending_points.push(Coordinate::new(30.0, 30.0));
+            editor_shortcut(&ctx, &mut state, egui::Key::Escape, egui::Modifiers::NONE);
+            assert_eq!(state.tool, PatternEditorTool::Select, "{tool:?}");
+            assert_eq!(state.selected, Some(0), "{tool:?} keeps its selection");
+            assert!(state.pending_points.is_empty(), "{tool:?} drops its points");
+        }
+    }
+
+    #[test]
+    fn select_click_on_empty_space_deselects_inside_and_outside_the_tile() {
+        let ctx = egui::Context::default();
+        let mut state = plain_state();
+        draw_line(&mut state, (20.0, 80.0), (40.0, 80.0));
+        assert_eq!(state.selected, Some(0));
+        state.set_tool(PatternEditorTool::Select);
+        let canvas = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 500.0));
+        let tile_rect = fitted_tile_rect(
+            canvas,
+            state.tile.width,
+            state.tile.height,
+            state.tile_zoom,
+            state.tile_pan,
+        );
+        let inside = model_to_screen(
+            tile_rect,
+            state.tile.width,
+            state.tile.height,
+            Coordinate::new(80.0, 20.0),
+        );
+        let outside = egui::pos2(tile_rect.left() - 6.0, tile_rect.center().y);
+        assert!(canvas.contains(outside) && !tile_rect.contains(outside));
+        let mut time = 0.0;
+        canvas_click(&ctx, &mut state, canvas, inside, &mut time);
+        assert_eq!(state.selected, None);
+        let on_line = model_to_screen(
+            tile_rect,
+            state.tile.width,
+            state.tile.height,
+            Coordinate::new(30.0, 80.0),
+        );
+        canvas_click(&ctx, &mut state, canvas, on_line, &mut time);
+        assert_eq!(state.selected, Some(0), "the line is picked again");
+        let before = state.tile.clone();
+        canvas_click(&ctx, &mut state, canvas, outside, &mut time);
+        assert_eq!(state.selected, None);
+        assert_eq!(state.tile, before, "a Select click adds no geometry");
+    }
+
+    #[test]
+    fn the_canvas_cursor_is_crosshair_for_line_and_none_for_select() {
+        let ctx = egui::Context::default();
+        let canvas = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 500.0));
+        let at = canvas.center();
+        let mut state = plain_state();
+        state.set_tool(PatternEditorTool::Line);
+        assert_eq!(
+            canvas_cursor(&ctx, &mut state, canvas, at),
+            egui::CursorIcon::Crosshair
+        );
+        state.set_tool(PatternEditorTool::Select);
+        assert_eq!(
+            canvas_cursor(&ctx, &mut state, canvas, at),
+            egui::CursorIcon::None
+        );
     }
 }
 
