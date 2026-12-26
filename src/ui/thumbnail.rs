@@ -320,27 +320,6 @@ struct LibraryFamily<'a> {
     strokes: Vec<(f64, f64)>,
 }
 
-impl LibraryFamily<'_> {
-    fn normal_span(&self, [width, height]: [f64; 2]) -> f64 {
-        width * self.dir.1.abs() + height * self.dir.0.abs()
-    }
-
-    fn estimate(&self, size: [f64; 2]) -> f64 {
-        let span = self.normal_span(size);
-        let lines = span / self.step.abs() + 1.0;
-        lines * self.strokes_per_line(size, span)
-    }
-
-    fn strokes_per_line(&self, size: [f64; 2], span: f64) -> f64 {
-        if self.strokes.is_empty() {
-            1.0
-        } else {
-            // Area divided by projected width gives the mean chord length.
-            let chord = size[0] * size[1] / span;
-            (chord / self.cycle + 1.0) * self.strokes.len() as f64
-        }
-    }
-}
 
 impl<'a> LibraryGeometry<'a> {
     pub(super) fn new(def: &'a FillPatternDef) -> Self {
@@ -373,151 +352,155 @@ impl<'a> LibraryGeometry<'a> {
         Self { families, widest }
     }
 
-    fn estimate(&self, size: [f64; 2]) -> f64 {
-        self.families.iter().map(|family| family.estimate(size)).sum()
+    pub(super) fn widest_spacing(&self) -> f64 {
+        if self.widest > EPS_MM { self.widest } else { 4.0 }
     }
 
-    /// Five spacings for simple patterns, down to one for dense geometry.
-    pub(super) fn readable_height(&self, aspect: f64, budget: usize) -> f64 {
-        if self.widest <= EPS_MM {
-            return 20.0;
-        }
-        let fits = |height| self.estimate([height * aspect, height]) <= budget as f64;
-        let mut small = self.widest;
-        let mut large = 5.0 * self.widest;
-        if fits(large) {
-            return large;
-        }
-        for _ in 0..12 {
-            let mid = small + (large - small) / 2.0;
-            if fits(mid) {
-                small = mid;
-            } else {
-                large = mid;
-            }
-        }
-        small
-    }
-
+    /// Returns the real clipped geometry, or stops on the first segment that
+    /// would exceed the limit. Failed scale probes have no effect on the
+    /// strokes kept in a successful picture.
     pub(super) fn segments(
         &self,
         corner: Coordinate,
         size: [f64; 2],
         dot: f64,
-        budget: usize,
+        limit: usize,
+    ) -> Option<Vec<(Coordinate, Coordinate)>> {
+        let mut out = Vec::new();
+        for family in &self.families {
+            if !family.visit(corner, size, dot, |segment| {
+                if out.len() == limit {
+                    return false;
+                }
+                out.push(segment);
+                true
+            }) {
+                return None;
+            }
+        }
+        Some(out)
+    }
+
+    /// This is the last resort for a window that cannot fit even at the hard
+    /// ceiling. Count each family independently, then keep complete families
+    /// at evenly spaced positions in the list of families that reach the view.
+    pub(super) fn whole_families(
+        &self,
+        corner: Coordinate,
+        size: [f64; 2],
+        dot: f64,
+        ceiling: usize,
     ) -> Vec<(Coordinate, Coordinate)> {
-        if budget == 0 || size.iter().any(|v| !v.is_finite() || *v <= 0.0) {
+        let fitting: Vec<_> = self.families.iter().filter_map(|family| {
+            let mut count = 0;
+            let fits = family.visit(corner, size, dot, |_| {
+                count += 1;
+                count <= ceiling
+            });
+            (fits && count != 0).then_some((family, count))
+        }).collect();
+        if fitting.is_empty() {
             return Vec::new();
         }
-        let thinning = (self.estimate(size) / budget as f64).max(1.0);
-        let mut segments = Vec::new();
-        for (family_index, family) in self.families.iter().enumerate() {
-            let (cos, sin) = family.dir;
-            let origin = Coordinate::new(
-                family.line.origin.x() - corner.x(),
-                family.line.origin.y() - corner.y(),
-            );
-            let normal_x = -sin * size[0];
-            let normal_y = cos * size[1];
-            let min = normal_x.min(0.0) + normal_y.min(0.0);
-            let max = normal_x.max(0.0) + normal_y.max(0.0);
-            let base = -sin * origin.x() + cos * origin.y();
-            let a = (min + EPS_MM - base) / family.step;
-            let b = (max - EPS_MM - base) / family.step;
-            let first = a.min(b).ceil();
-            let count = a.max(b).floor() - first + 1.0;
-            if !count.is_finite() || count <= 0.0 {
+        let total = fitting.iter().map(|&(_, count)| count).sum::<usize>();
+        let mut keep = (fitting.len() * ceiling.min(total) / total).max(1);
+        let stride = |index: usize, count: usize| (2 * index + 1) * fitting.len() / (2 * count);
+        // A few unusually large families can land in the sample. Widen the
+        // spacing until the whole sample fits, before producing any geometry.
+        while (0..keep).map(|i| fitting[stride(i, keep)].1).sum::<usize>() > ceiling {
+            keep = (keep / 2).max(1);
+        }
+        let mut out = Vec::new();
+        for i in 0..keep {
+            let family = fitting[stride(i, keep)].0;
+            family.visit(corner, size, dot, |segment| {
+                out.push(segment);
+                true
+            });
+        }
+        out
+    }
+}
+
+impl LibraryFamily<'_> {
+    /// Visits every clipped segment exactly once. A probe can stop early
+    /// without walking the rest of the family's lines or dash repetitions.
+    fn visit(
+        &self,
+        corner: Coordinate,
+        size: [f64; 2],
+        dot: f64,
+        mut visit_segment: impl FnMut((Coordinate, Coordinate)) -> bool,
+    ) -> bool {
+        if size.iter().any(|v| !v.is_finite() || *v <= 0.0) {
+            return true;
+        }
+        let (cos, sin) = self.dir;
+        let origin = Coordinate::new(
+            self.line.origin.x() - corner.x(),
+            self.line.origin.y() - corner.y(),
+        );
+        let normal_x = -sin * size[0];
+        let normal_y = cos * size[1];
+        let min = normal_x.min(0.0) + normal_y.min(0.0);
+        let max = normal_x.max(0.0) + normal_y.max(0.0);
+        let base = -sin * origin.x() + cos * origin.y();
+        let a = (min + EPS_MM - base) / self.step;
+        let b = (max - EPS_MM - base) / self.step;
+        if !a.is_finite() || !b.is_finite() || max - min <= 2.0 * EPS_MM {
+            return true;
+        }
+        for k in (a.min(b).ceil() as i64)..=(a.max(b).floor() as i64) {
+            let k = k as f64;
+            let c = base + k * self.step;
+            if !(c > min + EPS_MM && c < max - EPS_MM) {
                 continue;
             }
-            let mean_strokes = family.strokes_per_line(size, max - min);
-            let allotment = (count * mean_strokes / thinning).clamp(1.0, budget as f64);
-            let lines = if thinning <= 1.0 {
-                sample_count(count, 1.0, budget)
-            } else if family.strokes.is_empty() {
-                sample_count(count, thinning, budget)
-            } else {
-                // Balance samples along and across the lines. Splitting a
-                // stride in half would collapse a very dashed family to one
-                // line when its dash count vastly exceeds its line count.
-                let across = allotment.sqrt().max(allotment / mean_strokes);
-                sample_count(count, count / across, budget)
+            let anchor = Coordinate::new(
+                origin.x() + k * self.line.offset.x(),
+                origin.y() + k * self.line.offset.y(),
+            );
+            let Some((start, end)) = clip_to_rectangle(anchor, self.dir, size) else {
+                continue;
             };
-            // Vary the sample phase between families so parallel families
-            // with the same repeat do not all skip the same part of it.
-            let phase = sample_phase(family_index);
-            for index in 0..lines {
-                let k = first + sample_index(index, count, lines, phase);
-                let anchor = Coordinate::new(
-                    origin.x() + k * family.line.offset.x(),
-                    origin.y() + k * family.line.offset.y(),
-                );
-                let Some((start, end)) = clip_to_rectangle(anchor, family.dir, size) else {
-                    continue;
+            let mut push = |from, to| {
+                let to_world = |t| {
+                    let p = along(anchor, self.dir, t);
+                    Coordinate::new(p.x() + corner.x(), p.y() + corner.y())
                 };
-                let mut push = |from, to| {
-                    let to_world = |t| {
-                        let p = along(anchor, family.dir, t);
-                        Coordinate::new(p.x() + corner.x(), p.y() + corner.y())
-                    };
-                    segments.push((to_world(from), to_world(to)));
-                };
-                if family.strokes.is_empty() {
-                    push(start, end);
+                visit_segment((to_world(from), to_world(to)))
+            };
+            if self.strokes.is_empty() {
+                if !push(start, end) {
+                    return false;
+                }
+                continue;
+            }
+            for &(offset, length) in &self.strokes {
+                // Find just the repetitions of this stroke that can reach
+                // the chord, even if most of its period is empty.
+                let lo = ((start - offset - length) / self.cycle).ceil();
+                let hi = ((end - offset) / self.cycle).floor();
+                if !lo.is_finite() || !hi.is_finite() {
                     continue;
                 }
-                let first_cycle = (start / family.cycle).floor();
-                let cycles = (end / family.cycle).ceil() - first_cycle;
-                let stroke_count = family.strokes.len();
-                let slots = cycles * stroke_count as f64;
-                if !slots.is_finite() || slots <= 0.0 {
-                    continue;
-                }
-                let limit = if thinning <= 1.0 {
-                    (budget / lines).max(1)
-                } else {
-                    (allotment / lines as f64).ceil() as usize
-                };
-                let kept = sample_count(slots, 1.0, limit);
-                for dash in 0..kept {
-                    let slot = sample_index(dash, slots, kept, sample_phase(family_index + index));
-                    let cycle = (slot / stroke_count as f64).floor();
-                    let stroke = (slot % stroke_count as f64) as usize;
-                    let (offset, length) = family.strokes[stroke];
-                    let at = (first_cycle + cycle) * family.cycle + offset;
+                for cycle in (lo as i64)..=(hi as i64) {
+                    let at = (cycle as f64).mul_add(self.cycle, offset);
                     if length == 0.0 && at < start {
                         continue;
                     }
                     let from = at.max(start);
                     let to = (at + if length == 0.0 { dot } else { length }).min(end);
-                    if to - from > EPS_MM {
-                        push(from, to);
+                    if to - from > EPS_MM && !push(from, to) {
+                        return false;
                     }
                 }
             }
         }
-        if segments.len() <= budget {
-            return segments;
-        }
-        // A conservative estimate is enough to bound the work. Apply the
-        // exact budget across the collected stream, including its last family.
-        let count = segments.len() as f64;
-        (0..budget)
-            .map(|i| segments[sample_index(i, count, budget, sample_phase(i)) as usize])
-            .collect()
+        true
     }
 }
 
-fn sample_count(count: f64, stride: f64, limit: usize) -> usize {
-    (count / stride.max(1.0)).ceil().clamp(1.0, limit as f64) as usize
-}
-
-fn sample_index(index: usize, count: f64, samples: usize, phase: f64) -> f64 {
-    ((index as f64 + phase) * count / samples as f64).floor().min(count - 1.0)
-}
-
-fn sample_phase(index: usize) -> f64 {
-    0.25 + 0.5 * (index as f64 * 0.618_033_988_75).fract()
-}
 
 #[cfg(test)]
 mod tests {

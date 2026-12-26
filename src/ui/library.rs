@@ -543,11 +543,11 @@ pub(super) fn paint_picture(ui: &Ui, rect: Rect, entry: &FillPatternDefData) {
         *last_used = used;
         picture.clone()
     } else {
-        let Some(picture) = queue_picture(ui, entry, view, TILE_BUDGET, 0.0) else {
+        let Some(picture) = queue_picture(ui, entry, view, TILE_BUDGET, TILE_CEILING, 0.0) else {
             return;
         };
         cache.entries.insert(key, (picture.clone(), used));
-        cache.trim(128, CACHE_SEGMENTS - 2 * DETAIL_BUDGET);
+        cache.trim(128, CACHE_SEGMENTS - 2 * DETAIL_CEILING);
         picture
     };
     drop(cache);
@@ -558,6 +558,8 @@ pub(super) fn paint_picture(ui: &Ui, rect: Rect, entry: &FillPatternDefData) {
 
 const TILE_BUDGET: usize = 6_000;
 const DETAIL_BUDGET: usize = 32_000;
+const TILE_CEILING: usize = 20_000;
+const DETAIL_CEILING: usize = 60_000;
 const CACHE_SEGMENTS: usize = 600_000;
 type Segments = Vec<[egui::Pos2; 2]>;
 // No value means pending. A completed failure is cached just like a picture.
@@ -597,7 +599,7 @@ impl Pictures {
     fn trim(&mut self, max_count: usize, max_segments: usize) {
         // Reserve the full result size for a job whose segments are pending.
         let cost = |picture: &Picture| match picture.get() {
-            None => TILE_BUDGET,
+            None => TILE_CEILING,
             Some(None) => 0,
             Some(Some(segments)) => segments.len(),
         };
@@ -668,7 +670,9 @@ fn paint_detail_picture(ui: &Ui, rect: Rect, entry: &FillPatternDefData, camera:
     let mut pictures: DetailPictures = ui.data(|data| data.get_temp(id)).unwrap_or_default();
     let view = PictureView { size: rect.size(), camera };
     let key = DetailKey { checksum: entry.content_checksum(), view };
-    let finished = pictures.update(key, || queue_picture(ui, entry, view, DETAIL_BUDGET, 0.35));
+    let finished = pictures.update(key, || {
+        queue_picture(ui, entry, view, DETAIL_BUDGET, DETAIL_CEILING, 0.35)
+    });
     ui.data_mut(|data| data.insert_temp(id, pictures));
     if let Some((previous, picture)) = finished {
         if let Some(Some(segments)) = picture.get() {
@@ -739,6 +743,7 @@ fn queue_picture(
     entry: &FillPatternDefData,
     view: PictureView,
     budget: usize,
+    ceiling: usize,
     margin: f32,
 ) -> Option<Picture> {
     let picture = Arc::new(OnceLock::new());
@@ -746,7 +751,7 @@ fn queue_picture(
     let job = viewport_picture_job(
         ui,
         picture.clone(),
-        move || build_picture(&def, view, budget, margin),
+        move || build_picture(&def, view, budget, ceiling, margin),
     );
     match worker().try_send(job) {
         Ok(()) => Some(picture),
@@ -765,29 +770,45 @@ fn build_picture(
     def: &crate::model::fill::FillPatternDef,
     view: PictureView,
     budget: usize,
+    ceiling: usize,
     margin_fraction: f32,
 ) -> Segments {
     let geometry = super::thumbnail::LibraryGeometry::new(def);
     let size = view.size;
     let origin = view.origin();
-    let base = geometry.readable_height(f64::from(size.x) / f64::from(size.y), budget);
-    let points_per_mm = f64::from(size.y * view.camera.zoom) / base;
     // Draw a border outside the visible rectangle so small pans and zooms can
     // reuse a finished picture while the next one is being prepared.
     let margin = size * margin_fraction;
-    let corner = Coordinate::new(
-        -f64::from(origin.x + margin.x) / points_per_mm,
-        f64::from(origin.y - size.y - margin.y) / points_per_mm,
-    );
     let extent = size + 2.0 * margin;
-    let window = [f64::from(extent.x) / points_per_mm, f64::from(extent.y) / points_per_mm];
+    let target = budget.min(ceiling);
+    let window_at = |repeats: f64| {
+        let scale = f64::from(size.y * view.camera.zoom) / (repeats * geometry.widest_spacing());
+        let corner = Coordinate::new(
+            -f64::from(origin.x + margin.x) / scale,
+            f64::from(origin.y - size.y - margin.y) / scale,
+        );
+        let window = [f64::from(extent.x) / scale, f64::from(extent.y) / scale];
+        (scale, corner, window)
+    };
+    let (points_per_mm, segments) = 'fit: {
+        for repeats in [5.0, 4.0, 3.0, 2.0, 1.0] {
+            let (scale, corner, window) = window_at(repeats);
+            if let Some(segments) = geometry.segments(corner, window, 1.5 / scale, target) {
+                break 'fit (scale, segments);
+            }
+        }
+        let (scale, corner, window) = window_at(1.0);
+        let dot = 1.5 / scale;
+        let segments = geometry.segments(corner, window, dot, ceiling)
+            .unwrap_or_else(|| geometry.whole_families(corner, window, dot, ceiling));
+        (scale, segments)
+    };
     let project = |p: Coordinate| {
         egui::Pos2::ZERO
             + origin
             + egui::vec2((p.x() * points_per_mm) as f32, -(p.y() * points_per_mm) as f32)
     };
-    geometry.segments(corner, window, 1.5 / points_per_mm, budget)
-        .into_iter()
+    segments.into_iter()
         .map(|(a, b)| [project(a), project(b)])
         .collect()
 }
@@ -1168,10 +1189,8 @@ mod tests {
             }).collect(),
         };
         let budget = 6000;
-        let geometry = super::super::thumbnail::LibraryGeometry::new(&def);
-        assert!((geometry.readable_height(1.0, budget) - 1.0).abs() < 0.01);
         let view = PictureView { size: Vec2::splat(100.0), camera: Camera::default() };
-        let picture = build_picture(&def, view, budget, 0.0);
+        let picture = build_picture(&def, view, budget, budget, 0.0);
         assert!(picture.len() <= budget);
         for row in 0..4 {
             for col in 0..4 {
@@ -1186,20 +1205,32 @@ mod tests {
     }
 
     #[test]
-    fn a_dense_dashed_family_is_sampled_along_and_across_its_lines() {
+    fn dense_dashed_families_cover_the_grid_without_partial_families() {
         use crate::model::fill::{FillPatternDef, FillPatternLine};
         let def = FillPatternDef {
-            lines: vec![FillPatternLine {
-                angle: 0.0,
-                origin: Coordinate::new(0.0, 0.01),
-                offset: Coordinate::new(0.0, 0.05),
-                dash_lengths: vec![0.000_03, -0.000_03],
-            }],
+            lines: (0..1024).map(|i| {
+                let cell = i / 64;
+                FillPatternLine {
+                    angle: 0.0,
+                    origin: Coordinate::new(
+                        f64::from(cell % 4) * 3.0 + 0.25,
+                        f64::from(cell / 4) * 3.0 + 0.25 + f64::from(i % 64) * 0.01,
+                    ),
+                    offset: Coordinate::new(0.0, 100.0),
+                    dash_lengths: vec![0.03, -0.02, 0.04, -10_000.0],
+                }
+            }).collect(),
         };
-        let picture = super::super::thumbnail::LibraryGeometry::new(&def).segments(
+        let picture = super::super::thumbnail::LibraryGeometry::new(&def).whole_families(
             Coordinate::new(0.0, 0.0), [12.0, 12.0], 0.000_01, 512,
         );
         assert!(picture.len() <= 512);
+        assert_eq!(picture.len(), 512);
+        for pair in picture.chunks_exact(2) {
+            assert!((pair[0].0.y() - pair[1].0.y()).abs() < 1e-9);
+            assert!((pair[0].1.x() - pair[0].0.x() - 0.03).abs() < 1e-9);
+            assert!((pair[1].1.x() - pair[1].0.x() - 0.04).abs() < 1e-9);
+        }
         for y in 0..4 {
             for x in 0..4 {
                 assert!(picture.iter().any(|(a, _)| {
@@ -1208,6 +1239,93 @@ mod tests {
                 }), "empty dash cell {x}, {y}");
             }
         }
+    }
+
+    #[test]
+    fn long_dash_cycles_keep_every_visible_stroke_at_the_widest_view() {
+        use crate::model::fill::{FillPatternDef, FillPatternLine};
+        let def = FillPatternDef {
+            lines: (0..64).map(|i| FillPatternLine {
+                angle: 0.0,
+                origin: Coordinate::new(1.0, 4.0 + f64::from(i) * 0.01),
+                offset: Coordinate::new(100.0, 1.0),
+                dash_lengths: vec![0.2, -9_999.8],
+            }).collect(),
+        };
+        let view = PictureView { size: Vec2::splat(100.0), camera: Camera::default() };
+        let picture = build_picture(&def, view, 65, TILE_CEILING, 0.0);
+        assert_eq!(picture.len(), 64);
+        for [a, b] in picture {
+            assert!((a.x - 20.0).abs() < 0.001);
+            assert!((b.x - 24.0).abs() < 0.001);
+        }
+    }
+
+    #[test]
+    fn geometry_one_segment_below_the_budget_is_not_thinned() {
+        use crate::model::fill::{FillPatternDef, FillPatternLine};
+        let def = FillPatternDef {
+            lines: (0..20).map(|i| FillPatternLine {
+                angle: 0.0,
+                origin: Coordinate::new(0.0, 0.25 + f64::from(i) * 0.01),
+                offset: Coordinate::new(0.0, 1.0),
+                dash_lengths: Vec::new(),
+            }).collect(),
+        };
+        let view = PictureView { size: Vec2::splat(100.0), camera: Camera::default() };
+        assert_eq!(build_picture(&def, view, 101, TILE_CEILING, 0.0).len(), 100);
+    }
+
+    #[test]
+    fn a_contour_of_short_one_dash_families_stays_closed_above_the_soft_budget() {
+        use crate::model::fill::{FillPatternDef, FillPatternLine};
+        let count = 300;
+        let point = |i| {
+            let angle = std::f64::consts::TAU * f64::from(i) / f64::from(count);
+            Coordinate::new(0.5 + 0.3 * angle.cos(), 0.5 + 0.3 * angle.sin())
+        };
+        let def = FillPatternDef {
+            lines: (0..count).map(|i| {
+                let a = point(i);
+                let b = point((i + 1) % count);
+                let dx = b.x() - a.x();
+                let dy = b.y() - a.y();
+                let angle = dy.atan2(dx);
+                let (sin, cos) = angle.sin_cos();
+                let length = dx.hypot(dy);
+                FillPatternLine {
+                    angle,
+                    origin: a,
+                    offset: Coordinate::new(1_000.0 * cos - sin, 1_000.0 * sin + cos),
+                    dash_lengths: vec![length, -(10_000.0 - length)],
+                }
+            }).collect(),
+        };
+        let view = PictureView { size: Vec2::splat(100.0), camera: Camera::default() };
+        let picture = build_picture(&def, view, 299, 300, 0.0);
+        assert_eq!(picture.len(), count as usize);
+        for (i, segment) in picture.iter().enumerate() {
+            assert!((segment[1] - picture[(i + 1) % picture.len()][0]).length() < 0.001);
+        }
+    }
+
+    #[test]
+    fn detail_border_is_counted_when_choosing_the_scale() {
+        use crate::model::fill::{FillPatternDef, FillPatternLine};
+        let def = FillPatternDef {
+            lines: vec![FillPatternLine {
+                angle: 0.0,
+                origin: Coordinate::new(0.0, 0.0),
+                offset: Coordinate::new(0.0, 1.0),
+                dash_lengths: Vec::new(),
+            }],
+        };
+        let view = PictureView { size: Vec2::splat(100.0), camera: Camera::default() };
+        let plain = build_picture(&def, view, 6, DETAIL_CEILING, 0.0);
+        assert_eq!(plain.len(), 4);
+        let bordered = build_picture(&def, view, 6, DETAIL_CEILING, 0.35);
+        assert_eq!(bordered.len(), 6);
+        assert!((bordered[0][0].y - bordered[1][0].y - 100.0 / 3.0).abs() < 0.001);
     }
 
     #[test]
@@ -1298,7 +1416,7 @@ mod tests {
         cache.entries.insert(old, (completed(), 1));
         cache.entries.insert(newer, (completed(), 2));
         cache.entries.insert(pending, (Arc::new(OnceLock::new()), 3));
-        cache.trim(128, TILE_BUDGET + 100);
+        cache.trim(128, TILE_CEILING + 100);
         assert!(!cache.entries.contains_key(&old));
         assert!(cache.entries.contains_key(&newer));
         assert!(cache.entries.contains_key(&pending));
