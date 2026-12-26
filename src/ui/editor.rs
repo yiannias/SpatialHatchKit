@@ -5309,6 +5309,14 @@ fn render_viewport_impl(
                     source.matches(req)
                         || (source.copy == req.copy && source.previous_key == request_key)
                 })
+                // A new pattern that was applied and then renamed: the host
+                // now names it, so keep the unsaved edits.
+                || (!req.copy
+                    && state.document_name.as_deref().is_some_and(|open| {
+                        req.editing
+                            .as_deref()
+                            .is_some_and(|name| name.eq_ignore_ascii_case(open))
+                    }))
         })
         .map(|(_, state)| state)
         .unwrap_or_else(|| {
@@ -9384,6 +9392,47 @@ mod existing_pattern_tests {
                 assert_eq!(current.is_dirty(), dirty);
             }
         }
+    }
+
+    #[test]
+    fn applied_new_pattern_keeps_unsaved_edits_when_renamed_and_named_by_the_host() {
+        let ctx = egui::Context::default();
+        let mut library = TestCatalog {
+            patterns: Vec::new(),
+            drawing: None,
+        };
+        let mut time = 0.0;
+        let new_req = request_for(None, false);
+        for _ in 0..3 {
+            frame_with(&ctx, &new_req, &library, &mut time, Vec::new());
+        }
+        let session = state(&ctx).session_id();
+        // Apply the new pattern, then keep editing it.
+        let brick = PatternTile::new_square(32.0);
+        library.patterns.push(FillPatternDefData {
+            name: "Brick".into(),
+            def: crate::model::editor::to_fill_pattern_def(&brick, 0.05),
+            source_tile: Some(brick),
+            solid: false,
+            meta: Default::default(),
+        });
+        edit_open_state(&ctx, |state| {
+            state.name = "Brick".into();
+            state.document_name = Some("Brick".into());
+            state.mark_saved();
+            state.tile = PatternTile::new_square(48.0);
+        });
+        frame_with(&ctx, &request_for(Some("Brick"), false), &library, &mut time, Vec::new());
+        // Rename it, then the host sets its open request to the new name.
+        library.patterns[0].name = "Brick Two".into();
+        edit_open_state(&ctx, |state| state.follow_saved_rename("Brick", "Brick Two"));
+        let renamed_req = request_for(Some("Brick Two"), false);
+        frame_with(&ctx, &renamed_req, &library, &mut time, Vec::new());
+        let after = state(&ctx);
+        assert_eq!(after.session_id(), session, "the session was rebuilt");
+        assert_eq!(after.tile, PatternTile::new_square(48.0), "the edits were lost");
+        assert!(after.is_dirty());
+        assert_eq!(after.document_name.as_deref(), Some("Brick Two"));
     }
 
     fn rename_source_from_row(
