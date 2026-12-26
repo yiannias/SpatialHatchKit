@@ -5116,6 +5116,7 @@ fn render_viewport_impl(
         egui::Id::unique("hatch_pattern_editor_window"),
         saved_zoom,
     )
+    .even_margins(host.even_margins())
     .footer(spatial_ui_kit::manager_window::Footer {
         leading: None,
         close: "Close",
@@ -5157,8 +5158,19 @@ fn render_viewport_impl(
             } else {
                 list_notice.as_ref()
             };
-            let save = body.side(ui, |ui| {
+            let (save, _pane) = body.side(ui, |ui| {
                 drawing_patterns::large_view(ui, entry, surface, notice, pane_border)
+            });
+            #[cfg(test)]
+            ui.data_mut(|d| {
+                d.insert_temp(
+                    drawn_layout_id(),
+                    DrawnLayout {
+                        parts: body.parts(),
+                        preview: egui::Rect::ZERO,
+                        canvas: _pane,
+                    },
+                )
             });
             if save {
                 let name = entry.name.clone();
@@ -6270,11 +6282,15 @@ mod existing_pattern_tests {
     #[derive(Clone, Debug, PartialEq, Default)]
     struct TestCatalog {
         patterns: Vec<FillPatternDefData>,
+        drawing: Option<Vec<FillPatternDefData>>,
     }
 
     impl PatternCatalog for TestCatalog {
         fn patterns(&self) -> &[FillPatternDefData] {
             &self.patterns
+        }
+        fn drawing_patterns(&self) -> Option<&[FillPatternDefData]> {
+            self.drawing.as_deref()
         }
     }
 
@@ -6679,6 +6695,35 @@ mod existing_pattern_tests {
         }
         fn pane_borders(&self) -> bool {
             true
+        }
+    }
+
+    /// A host that asks for the window's even 14-point margins.
+    struct EvenMarginsHost {
+        lines: Vec<LinePattern>,
+    }
+
+    impl HatchHost for EvenMarginsHost {
+        fn theme(&self) -> HatchTheme {
+            test_host(false).theme()
+        }
+        fn line_patterns(&self) -> &[LinePattern] {
+            &self.lines
+        }
+        fn pattern_unit(&self) -> PatternUnit {
+            PatternUnit::Millimeters
+        }
+        fn pat_description(&self) -> &str {
+            "test host"
+        }
+        fn even_margins(&self) -> bool {
+            true
+        }
+    }
+
+    fn even_margins_host() -> EvenMarginsHost {
+        EvenMarginsHost {
+            lines: test_lines(),
         }
     }
 
@@ -7317,6 +7362,7 @@ mod existing_pattern_tests {
                 solid: true,
                 meta: Default::default(),
             }],
+            drawing: None,
         };
         let req = request_for(Some("Solid Fill"), false);
         let host = footer_host(false);
@@ -8123,6 +8169,7 @@ mod existing_pattern_tests {
                 solid: true,
                 meta: Default::default(),
             }],
+            drawing: None,
         };
         let before = library.clone();
         let output = render(&ctx, Some("Solid"), &library);
@@ -8236,6 +8283,7 @@ mod existing_pattern_tests {
                 solid: false,
                 meta: Default::default(),
             }],
+            drawing: None,
         }
     }
 
@@ -8278,17 +8326,35 @@ mod existing_pattern_tests {
         frames: usize,
         screen_size: egui::Vec2,
     ) -> egui::FullOutput {
+        run_frames_at(ctx, request, library, host, frames, screen_size, &[])
+    }
+
+    /// Runs the editor viewport for `frames` frames with the chosen host and
+    /// screen, feeding `events[frame]` on the matching frame. Returns the last
+    /// frame's output; earlier frames are dropped without applying deltas.
+    fn run_frames_at(
+        ctx: &egui::Context,
+        request: &HatchEditorRequest,
+        library: &TestCatalog,
+        host: &dyn HatchHost,
+        frames: usize,
+        screen_size: egui::Vec2,
+        events: &[Vec<egui::Event>],
+    ) -> egui::FullOutput {
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, screen_size);
         spatial_ui_kit::theme::apply_text_scale(ctx, spatial_ui_kit::theme::TextScale::default());
         // Later than any earlier frame: input time must not go back.
         let start = ctx.input(|input| input.time);
-        let mut out = None;
+        let mut out: Option<egui::FullOutput> = None;
         for frame in 0..frames {
-            drop(out.take());
+            if let Some(previous) = out.take() {
+                previous.drop_without_applying_deltas();
+            }
             out = Some(spatial_ui_kit::layout_output(ctx.run_ui(
                 egui::RawInput {
                     time: Some(start + (frame as f64 + 1.0) / 60.0),
                     screen_rect: Some(screen),
+                    events: events.get(frame).cloned().unwrap_or_default(),
                     ..Default::default()
                 },
                 |ui| {
@@ -8830,6 +8896,7 @@ mod existing_pattern_tests {
         // takes, which has no drawn source to reopen.
         let library = TestCatalog {
             patterns: vec![hatch_entry("Brick")],
+            drawing: None,
         };
         let before = library.clone();
         let output = render(&ctx, Some("Brick"), &library);
@@ -8858,6 +8925,7 @@ mod existing_pattern_tests {
         let ctx = egui::Context::default();
         let mut library = TestCatalog {
             patterns: vec![hatch_entry("Brick")],
+            drawing: None,
         };
         library.patterns.push(hatch_entry("Brick copy"));
         render(&ctx, Some("Brick"), &library);
@@ -9090,6 +9158,99 @@ mod existing_pattern_tests {
             parts.footer,
             egui::Rect::from_min_max(egui::pos2(0.0, 644.0), egui::pos2(1100.0, 700.0)),
             "the footer is the window's bottom 56"
+        );
+    }
+
+    /// With even margins on, the two frames and the last footer button sit 14
+    /// from the window's edges, and the footer is 62 high.
+    fn assert_even_window_edges(layout: &DrawnLayout, output: &egui::FullOutput) {
+        let parts = layout.parts;
+        assert!(
+            (parts.list.left() - 14.0).abs() < 0.5,
+            "the left frame is 14 from the window's left edge: {:?}",
+            parts.list
+        );
+        assert!(
+            (parts.side.right() - (MOCK_SCREEN.x - 14.0)).abs() < 0.5,
+            "the right frame is 14 from the window's right edge: {:?}",
+            parts.side
+        );
+        assert!(
+            (parts.footer.top() - (MOCK_SCREEN.y - 62.0)).abs() < 0.5,
+            "the footer is 62 high: {:?}",
+            parts.footer
+        );
+        let rows = text_rows(output);
+        let apply = text_named(&rows, "Apply");
+        assert!(
+            (apply.center().x - (MOCK_SCREEN.x - 14.0 - 60.0)).abs() < 1.0,
+            "Apply's right edge is 14 from the right: {apply:?}"
+        );
+        assert!(
+            (apply.center().y - (MOCK_SCREEN.y - 14.0 - 17.0)).abs() < 1.0,
+            "Apply's bottom edge is 14 from the bottom: {apply:?}"
+        );
+    }
+
+    #[test]
+    fn even_margins_put_the_frames_and_the_panes_evenly_inside_the_window() {
+        let ctx = egui::Context::default();
+        ctx.set_pixels_per_point(1.0);
+        let library = library_with_tile();
+        let host = even_margins_host();
+        let out = run_footer_frames(
+            &ctx,
+            &request_for(Some("Drawn Tile"), false),
+            &library,
+            &host,
+            3,
+        );
+        let layout = drawn(&ctx);
+        assert_even_window_edges(&layout, &out);
+        out.drop_without_applying_deltas();
+        let side = layout.parts.side;
+        let left_gap = layout.preview.left() - side.left();
+        let right_gap = side.right() - layout.canvas.right();
+        assert!(
+            (left_gap - right_gap).abs() < 0.5,
+            "the drawing panes sit {left_gap} from the side frame at the left and {right_gap} at the right: {:?} in {side:?}",
+            layout.canvas
+        );
+    }
+
+    #[test]
+    fn even_margins_keep_the_large_view_drawing_pane_even_in_the_side() {
+        let ctx = egui::Context::default();
+        ctx.set_pixels_per_point(1.0);
+        let mut library = library_with_tile();
+        library.drawing = Some(vec![hatch_entry("ANSI31")]);
+        let host = even_margins_host();
+        let req = request_for(Some("Drawn Tile"), false);
+        let setup = run_frames_at(&ctx, &req, &library, &host, 3, MOCK_SCREEN, &[]);
+        let at = text_named(&text_rows(&setup), "ANSI31").center();
+        setup.drop_without_applying_deltas();
+        let click = [
+            vec![egui::Event::PointerMoved(at)],
+            vec![pointer_button(at, true)],
+            vec![pointer_button(at, false)],
+        ];
+        let clicked = run_frames_at(&ctx, &req, &library, &host, 3, MOCK_SCREEN, &click);
+        clicked.drop_without_applying_deltas();
+        let out = run_frames_at(&ctx, &req, &library, &host, 3, MOCK_SCREEN, &[]);
+        assert!(
+            visible_text(&out).contains("From this drawing. Look only."),
+            "the drawing's pattern opens large"
+        );
+        let layout = drawn(&ctx);
+        assert_even_window_edges(&layout, &out);
+        out.drop_without_applying_deltas();
+        let side = layout.parts.side;
+        let left_gap = layout.canvas.left() - side.left();
+        let right_gap = side.right() - layout.canvas.right();
+        assert!(
+            (left_gap - right_gap).abs() < 0.5,
+            "the large drawing pane sits {left_gap} from the side frame at the left and {right_gap} at the right: {:?} in {side:?}",
+            layout.canvas
         );
     }
 
