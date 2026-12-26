@@ -758,8 +758,10 @@ impl PatternEditorState {
         let width = HELP_WIDTH.min((right - x).max(2.0 * HELP_MARGIN + 40.0));
         let inner_width = (width - 2.0 * HELP_MARGIN).max(20.0);
         let pos = egui::pos2(x, anchor.top());
+        // Text only, so it lets clicks and hover pass through to the drawing.
         egui::Area::new(egui::Id::unique(HELP_ID))
             .order(spatial_ui_kit::layers::Layer::Floating.order())
+            .interactable(false)
             .fixed_pos(pos)
             .constrain(false)
             .show(ctx, |ui| {

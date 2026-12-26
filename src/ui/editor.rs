@@ -3139,8 +3139,12 @@ impl PatternEditorState {
         let paste_question = self.paste_size_question(units);
         let mut paste_choice = None;
         let visuals = ctx.global_style().visuals.clone();
+        // Only a prompt with buttons takes the pointer. A text-only prompt
+        // lets clicks and hover pass through to the drawing beneath it.
+        let has_buttons = paste_question.is_some() || asking || line_close || line_undo;
         egui::Area::new(egui::Id::unique("pattern_editor_command_prompt"))
             .order(spatial_ui_kit::layers::Layer::Floating.order())
+            .interactable(has_buttons)
             .pivot(egui::Align2::LEFT_BOTTOM)
             .fixed_pos(canvas.left_bottom() + egui::vec2(14.0, -10.0))
             .show(ctx, |ui| {
@@ -11110,6 +11114,63 @@ mod existing_pattern_tests {
             assert!(draft.undo());
             assert!(draft.tile.elements().is_empty());
             assert!(!draft.can_undo());
+        });
+    }
+
+    #[test]
+    fn a_click_on_the_placing_note_places_the_shapes() {
+        let ctx = egui::Context::default();
+        let mut host = ClipboardTestHost {
+            shapes: Some(vec![paste_line(0.0, 0.0, 50.0, 0.0)]),
+            ..Default::default()
+        };
+        let svg = r#"<svg width="96" height="96"><line x2="96"/></svg>"#;
+        clipboard_frame(
+            &ctx,
+            &mut host,
+            1.0,
+            vec![egui::Event::Paste(svg.to_owned())],
+        )
+        .drop_without_applying_deltas();
+        clipboard_frame(&ctx, &mut host, 1.02, Vec::new()).drop_without_applying_deltas();
+        let waiting = clipboard_frame(&ctx, &mut host, 1.04, Vec::new());
+        let at = text_center(&waiting, "Click to place the shapes. Press Esc to cancel.");
+        waiting.drop_without_applying_deltas();
+        clipboard_frame(
+            &ctx,
+            &mut host,
+            1.06,
+            vec![egui::Event::PointerMoved(at)],
+        )
+        .drop_without_applying_deltas();
+        clipboard_frame(
+            &ctx,
+            &mut host,
+            1.08,
+            vec![egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        )
+        .drop_without_applying_deltas();
+        clipboard_frame(
+            &ctx,
+            &mut host,
+            1.10,
+            vec![egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        )
+        .drop_without_applying_deltas();
+        clipboard_frame(&ctx, &mut host, 1.12, Vec::new()).drop_without_applying_deltas();
+        edit_open_state(&ctx, |draft| {
+            assert!(draft.paste.is_none(), "the click should end the placing");
+            assert_eq!(draft.tile.elements().len(), 1, "the click should place the shapes");
         });
     }
 
