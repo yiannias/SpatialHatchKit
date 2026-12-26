@@ -31,11 +31,13 @@ use crate::session::{GuardStep, ImportSession, SwitchChoice, SwitchGuard, Switch
 /// Draft-name helpers the list shares with the session module.
 pub(super) use crate::session::{copy_draft_name, new_draft_name};
 use crate::ui::drawing_patterns;
+use crate::ui::library::{self, Query, Selection};
 use crate::ui::thumbnail::paint_builtin_thumbnail;
 use crate::ui::{DwgImportOutcome, HatchEditorRequest, HatchEvent, HatchHost};
 use spatial_ui_kit::manager_window::{ListButton, ListColumn, ManagerBody, equal_buttons};
 use spatial_ui_kit::sketch::StyleListMode;
 use spatial_ui_kit::style_list::{self as kit, ListEvent, ListRow, StyleList};
+use spatial_ui_kit::tooltips::ResponseTooltipExt;
 
 /// The scale the old sketch-drawn list used, kept for hosts that paint their
 /// own thumbnails with the list's corner radius (SDB's `thumbnail_corner`).
@@ -70,6 +72,9 @@ struct ListState {
     /// The drawing's pattern shown large in place of the editor. The editor's
     /// session, and any draft in it, waits underneath.
     looking_at: Option<String>,
+    library: library::State,
+    /// The source folder of the copy currently waiting on the switch guard.
+    library_copy_folder: Option<library::FolderPath>,
 }
 
 fn load(ctx: &egui::Context) -> ListState {
@@ -115,12 +120,59 @@ pub(super) fn ask_to_save_copy(
     name: String,
     dirty: bool,
 ) -> Option<HatchEvent> {
+    ask_to_save(ctx, None, name, dirty)
+}
+
+pub(super) fn ask_to_save_library_copy(
+    ctx: &egui::Context,
+    folder: library::FolderPath,
+    name: String,
+    dirty: bool,
+) -> Option<HatchEvent> {
+    ask_to_save(ctx, Some(folder), name, dirty)
+}
+
+fn ask_to_save(
+    ctx: &egui::Context,
+    folder: Option<library::FolderPath>,
+    name: String,
+    dirty: bool,
+) -> Option<HatchEvent> {
     let mut state = load(ctx);
     state.notice = None;
-    let go = state.guard.request(SwitchTarget::SaveCopy(name), dirty);
+    let event = if state.guard.asking().is_some() || state.guard.awaiting_apply() {
+        None
+    } else {
+        state.library_copy_folder = folder;
+        state
+            .guard
+            .request(SwitchTarget::SaveCopy(name), dirty)
+            .map(|target| guarded_event(&mut state, target))
+    };
     store(ctx, state);
     ctx.request_repaint();
-    go.map(open_event)
+    event
+}
+
+pub(super) fn library_selection(ctx: &egui::Context) -> Option<Selection> {
+    load(ctx).library.selection
+}
+
+#[cfg(test)]
+pub(super) fn set_library_state(ctx: &egui::Context, library: library::State) {
+    let mut state = load(ctx);
+    state.library = library;
+    store(ctx, state);
+}
+
+pub(super) fn select_library(ctx: &egui::Context, selection: Selection) {
+    let mut state = load(ctx);
+    state.looking_at = None;
+    state.notice = None;
+    state.library.selection = Some(selection);
+    kit::cancel_rename(ctx, RENAME_KEY);
+    store(ctx, state);
+    ctx.request_repaint();
 }
 
 /// The drawing's pattern being looked at, if any. A host that takes a while to
@@ -190,6 +242,13 @@ fn open_event(target: SwitchTarget) -> HatchEvent {
     })
 }
 
+fn guarded_event(st: &mut ListState, target: SwitchTarget) -> HatchEvent {
+    match (st.library_copy_folder.take(), target) {
+        (Some(folder), SwitchTarget::SaveCopy(name)) => HatchEvent::SaveLibraryCopy { folder, name },
+        (_, target) => open_event(target),
+    }
+}
+
 /// Starts a switch to `target` for a list action: a New/Copy draft is
 /// remembered so its row starts renaming once it opens, and the switch guard
 /// decides whether it opens now (clean) or after a prompt (dirty).
@@ -203,6 +262,7 @@ fn request(
 ) {
     st.notice = None;
     st.looking_at = None;
+    st.library.selection = None;
     if matches!(target, SwitchTarget::New | SwitchTarget::Copy(_)) {
         st.rename_after_open = Some((session, now));
     }
@@ -258,9 +318,13 @@ pub(super) fn show(
     // The app answered an Apply that a switch was waiting on.
     if st.guard.awaiting_apply() && !editor.apply_in_flight() {
         match st.guard.apply_finished(!editor.has_error() && !editor.is_dirty()) {
-            Some(target) => events.push(open_event(target)),
+            Some(target) => events.push(guarded_event(&mut st, target)),
             // The draft was not saved: show it, with the reason.
-            None => st.looking_at = None,
+            None => {
+                st.looking_at = None;
+                st.library.selection = None;
+                st.library_copy_folder = None;
+            }
         }
     }
 
@@ -270,7 +334,25 @@ pub(super) fn show(
         .looking_at
         .take()
         .filter(|name| drawing_patterns::find(catalog, name).is_some());
-    let looking = st.looking_at.is_some();
+    let folders = catalog.library();
+    st.library.validate(catalog);
+    let library_selected = st.library.selection.is_some();
+    let looking = st.looking_at.is_some() || library_selected;
+    let mut search = st.library.search.clone();
+    let query = Query::new(if folders.is_some() { &search } else { "" });
+    let (drawing_height, library_height) = library::section_heights(
+        body.parts().list.height(),
+        spatial_ui_kit::theme::current_text_scale(ui),
+    );
+    let drawing_hits: Vec<_> = if folders.is_some() {
+        drawing
+            .into_iter()
+            .flatten()
+            .filter(|entry| query.name(&entry.name))
+            .collect()
+    } else {
+        Vec::new()
+    };
 
     let mut mode = st.mode;
 
@@ -280,9 +362,13 @@ pub(super) fn show(
     // editor. Only the draft renames in place.
     let entries = catalog.patterns();
     let names: Vec<&str> = entries.iter().map(|p| p.name.as_str()).collect();
+    // Select events index the displayed rows, including the draft at the end.
+    // Keep the full set of names for rename validation and the host cache.
+    let visible_names: Vec<&str> = names.iter().copied().filter(|name| query.name(name)).collect();
     let thumbnails = mode == StyleListMode::Thumbnails;
     let mut rows: Vec<ListRow<'_>> = entries
         .iter()
+        .filter(|entry| query.name(&entry.name))
         .map(|entry| {
             let name = entry.name.as_str();
             let row = ListRow::style(name)
@@ -293,6 +379,10 @@ pub(super) fn show(
                     // A host that paints nothing gets the kit's own preview, in
                     // the list's text colour.
                     if !host.paint_thumbnail(ui.painter(), rect, entry) {
+                        if folders.is_some() {
+                            library::paint_picture(ui, rect, entry);
+                            return;
+                        }
                         // Beside the drawing's pictures, at their scale.
                         let paint = if drawing.is_some() {
                             drawing_patterns::paint_picture
@@ -318,7 +408,7 @@ pub(super) fn show(
     } else {
         input
             .selected
-            .and_then(|sel| names.iter().position(|n| n.eq_ignore_ascii_case(sel)))
+            .and_then(|sel| visible_names.iter().position(|n| n.eq_ignore_ascii_case(sel)))
     };
 
     let selected_name: Option<String> = input.selected.map(str::to_owned);
@@ -328,7 +418,10 @@ pub(super) fn show(
     if let Some((from, at)) = st.rename_after_open {
         if now - at > RENAME_AFTER_OPEN_SECS {
             st.rename_after_open = None;
-        } else if from != session {
+        } else if from != session
+            && !library_selected
+            && (folders.is_none() || !ctx.text_edit_focused())
+        {
             st.rename_after_open = None;
             if let Some(draft) = input.draft {
                 kit::start_rename(&ctx, RENAME_KEY, draft);
@@ -389,15 +482,27 @@ pub(super) fn show(
         && input.draft.is_none()
         && !looking;
     let look_at = std::cell::RefCell::new(None::<String>);
+    let mut library_click = None;
+    let empty_message = query.empty_message(
+        &search,
+        !visible_names.is_empty()
+            || input.draft.is_some_and(|name| query.name(name))
+            || !drawing_hits.is_empty()
+            || folders.is_some_and(|folders| folders.iter().any(|folder| query.folder(folder))),
+    );
     let list = body.style_list(
         ui,
         ListColumn {
-            heading: if drawing.is_some() {
+            heading: if drawing.is_some() || folders.is_some() {
                 "My Patterns"
             } else {
                 "Hatch Patterns"
             },
-            search: None,
+            search: if folders.is_some() {
+                Some((&mut search, "Search all patterns"))
+            } else {
+                None
+            },
             // The one List / Thumbnails switch (SDB TASK-488 step 6).
             view: Some(&mut mode),
             // New / Edit / Copy / Delete, then Import / Export.
@@ -439,13 +544,42 @@ pub(super) fn show(
                         .inner;
                     export_at.replace((!looking).then_some(export));
                 });
-                if let Some(patterns) = drawing {
+                if let Some(folders) = folders {
+                    if let Some(message) = &empty_message {
+                        ui.add(egui::Label::new(message).truncate().selectable(false))
+                            .hover_hint(message);
+                    }
+                    if drawing.is_some() {
+                        look_at.replace(library::drawing_section(
+                            ui,
+                            drawing_height,
+                            &drawing_hits,
+                            st.looking_at.as_deref(),
+                        ));
+                    }
+                    library_click = library::section(
+                        ui,
+                        library_height,
+                        &mut st.library,
+                        folders,
+                        &query,
+                        st.mode,
+                    );
+                } else if let Some(patterns) = drawing {
                     let clicked = drawing_patterns::section(ui, patterns, st.looking_at.as_deref());
                     look_at.replace(clicked);
                 }
             });
         },
     );
+    let search_changed = search != st.library.search;
+    if search_changed {
+        st.library.search = search;
+        ctx.request_repaint();
+    }
+    if mode != st.mode {
+        ctx.request_repaint();
+    }
     // Lets the host drop what it cached for patterns that are gone.
     host.end_frame(&names);
 
@@ -459,22 +593,26 @@ pub(super) fn show(
     };
     for event in list.events {
         match event {
-            // Back from looking at the drawing: the editor is still on it.
+            // The editor is still on this row after browsing another source.
             ListEvent::Select(index)
                 if looking
-                    && (index >= names.len()
+                    && (index == visible_names.len() && draft.is_some()
                         || input.draft.is_none()
-                            && selected_name
-                                .as_deref()
-                                .is_some_and(|n| n.eq_ignore_ascii_case(names[index]))) =>
+                            && visible_names.get(index).is_some_and(|name| {
+                                selected_name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(name))
+                            })) =>
             {
                 st.looking_at = None;
+                st.library.selection = None;
             }
             ListEvent::Select(index) => {
-                if index < names.len() && selected_index != Some(index) {
+                if let Some(name) = visible_names
+                    .get(index)
+                    .filter(|_| selected_index != Some(index))
+                {
                     request(
                         &mut st,
-                        SwitchTarget::Existing(names[index].to_owned()),
+                        SwitchTarget::Existing((*name).to_owned()),
                         dirty,
                         session,
                         now,
@@ -483,7 +621,12 @@ pub(super) fn show(
                 }
             }
             ListEvent::RenameRequested(old, new) => {
-                if old == editor.draft_name() {
+                let searching = folders.is_some() && (search_changed || ctx.text_edit_focused());
+                if !searching
+                    && !library_selected
+                    && library_click.is_none()
+                    && old == editor.draft_name()
+                {
                     editor.name = new;
                 }
             }
@@ -511,6 +654,14 @@ pub(super) fn show(
         st.notice = None;
         events.push(HatchEvent::Look { name: name.clone() });
         st.looking_at = Some(name);
+        st.library.selection = None;
+    }
+    if let Some(selection) = library_click {
+        st.notice = None;
+        st.looking_at = None;
+        st.library.selection = Some(selection);
+        kit::cancel_rename(&ctx, RENAME_KEY);
+        ctx.request_repaint();
     }
 
     match ask.get() {
@@ -720,13 +871,15 @@ fn prompts(
             if matches!(choice, SwitchChoice::Cancel) {
                 st.rename_after_open = None;
                 if matches!(target, SwitchTarget::SaveCopy(_)) {
-                    // "Keep editing" means the draft, not the drawing.
+                    // "Keep Editing" returns to the draft.
                     st.looking_at = None;
+                    st.library.selection = None;
+                    st.library_copy_folder = None;
                 }
             }
             match st.guard.choose(choice) {
                 GuardStep::StartApply => events.extend(editor.try_begin_apply()),
-                GuardStep::Go(go) => events.push(open_event(go)),
+                GuardStep::Go(go) => events.push(guarded_event(st, go)),
                 GuardStep::Idle => {}
             }
         }

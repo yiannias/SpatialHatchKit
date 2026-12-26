@@ -35,7 +35,7 @@ const LARGE_SEGMENTS: usize = 4000;
 /// The side of a square that shows `def` at a size the eye can read: a few of
 /// its widest line spacings. A brick pattern and a fine diagonal both fill
 /// their picture, which one fixed size cannot do.
-fn readable_size_mm(def: &FillPatternDef) -> f64 {
+pub(super) fn readable_size_mm(def: &FillPatternDef) -> f64 {
     let widest = def
         .lines
         .iter()

@@ -5371,6 +5371,7 @@ fn render_viewport_impl(
     };
     let mut areas = (egui::Rect::ZERO, egui::Rect::ZERO);
     let mut looking = false;
+    let mut looking_at_library = false;
     let output = spatial_ui_kit::manager_window::ManagerWindow::new(
         egui::Id::unique("hatch_pattern_editor_window"),
         saved_zoom,
@@ -5401,6 +5402,43 @@ fn render_viewport_impl(
             state,
             &mut events,
         );
+        if let Some(selection) = super::list::library_selection(&ctx) {
+            looking = true;
+            looking_at_library = true;
+            let border = pane_border_for(ui, host);
+            let notice = if footer_messages {
+                None
+            } else {
+                list_notice.as_ref()
+            };
+            match super::library::show_view(
+                ui,
+                body,
+                catalog,
+                selection,
+                host.theme().surface,
+                border,
+                notice,
+            ) {
+                Some(super::library::ViewAction::Select(selection)) => {
+                    super::list::select_library(&ctx, selection);
+                }
+                Some(super::library::ViewAction::Save(folder, name)) => {
+                    events.extend(super::list::ask_to_save_library_copy(
+                        &ctx,
+                        folder,
+                        name,
+                        state.is_dirty(),
+                    ));
+                }
+                None => {}
+            }
+            return spatial_ui_kit::manager_window::BodyState {
+                ready: false,
+                not_ready_hint: "Save it to My Patterns first, and change the copy.".into(),
+                unsaved: state.is_dirty(),
+            };
+        }
         // One of the drawing's patterns, to look at. The editor and its draft
         // wait, and take no keys meanwhile.
         let looking_at = super::list::looking_at(&ctx);
@@ -5489,6 +5527,8 @@ fn render_viewport_impl(
     if output.close {
         if state.is_dirty() {
             super::list::ask_to_close(&ctx);
+        } else if looking_at_library && !state.apply_in_flight() {
+            events.push(HatchEvent::Close);
         } else {
             events.extend(state.press_ok());
         }

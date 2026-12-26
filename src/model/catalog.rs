@@ -41,6 +41,32 @@ pub struct FillPatternDefData {
     pub meta: PatternMeta,
 }
 
+/// A read-only pattern entry supplied by a host's pattern library.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LibraryPattern {
+    /// The pattern name and hatch definition.
+    pub data: FillPatternDefData,
+    /// A person-facing title.
+    pub title: String,
+    /// The pattern's physical size.
+    pub size: String,
+    /// A short description of the pattern.
+    pub note: String,
+    /// A word describing the pattern's scale, or an empty string.
+    pub scale: String,
+}
+
+/// A named library folder, which may contain nested folders and patterns.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LibraryFolder {
+    /// The folder name.
+    pub name: String,
+    /// Child folders.
+    pub folders: Vec<LibraryFolder>,
+    /// Patterns directly in this folder.
+    pub patterns: Vec<LibraryPattern>,
+}
+
 impl FillPatternDefData {
     /// A checksum of what the pattern draws: its hatch lines and the solid
     /// flag. Not the name (a rename is not an edit), not the editable source
@@ -100,6 +126,11 @@ pub trait PatternCatalog {
     /// and copy, and [`patterns`](Self::patterns), to edit. `None`, the
     /// default, shows the one list. A pattern may be in both.
     fn drawing_patterns(&self) -> Option<&[FillPatternDefData]> {
+        None
+    }
+
+    /// The optional, read-only pattern library shown by hosts that opt in.
+    fn library(&self) -> Option<&[LibraryFolder]> {
         None
     }
 

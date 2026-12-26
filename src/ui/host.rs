@@ -96,6 +96,16 @@ pub enum HatchEvent {
         /// The drawing's pattern, matched by name.
         name: String,
     },
+    /// Copy a read-only library pattern into My Patterns under a free name.
+    /// Resolve the source with `ui::library::find`. An unsaved draft was
+    /// asked about first. Before opening a delayed copy, check
+    /// `ui::library::looking_at` to see whether the source is still selected.
+    SaveLibraryCopy {
+        /// The full source folder path within the catalog's library.
+        folder: Vec<String>,
+        /// The source pattern name within the folder.
+        name: String,
+    },
     /// Add patterns read from a `.pat` file, each with its clash choice.
     Import {
         /// Each parsed pattern paired with how to resolve a name clash.
