@@ -3,6 +3,8 @@ use crate::model::Coordinate;
 use std::f64::consts::{FRAC_PI_2, TAU};
 use std::ops::{Add, Mul, Sub};
 
+const LINE_EPSILON_MM: f64 = 1e-9;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct P {
     pub x: f64,
@@ -120,6 +122,15 @@ impl Geometry {
         self.elements.len()
     }
 
+    pub fn checkpoint(&self) -> (usize, Option<(P, P)>) {
+        (self.len(), self.bounds)
+    }
+
+    pub fn rollback(&mut self, (len, bounds): (usize, Option<(P, P)>)) {
+        self.elements.truncate(len);
+        self.bounds = bounds;
+    }
+
     fn push(&mut self, element: TileElement) -> Result<()> {
         if self.len() >= MAX_ELEMENTS {
             return Err(SvgReadError::TooManyElements);
@@ -166,7 +177,7 @@ impl Geometry {
 
     pub fn line(&mut self, map: Affine, start: P, end: P) -> Result<()> {
         let (start, end) = (map.point(start)?, map.point(end)?);
-        if start != end {
+        if (end - start).norm() > LINE_EPSILON_MM {
             self.push(TileElement::Line { p0: start.coordinate(), p1: end.coordinate() })?;
         }
         Ok(())

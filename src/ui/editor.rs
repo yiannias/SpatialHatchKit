@@ -21,6 +21,7 @@ use spatial_ui_kit::mini_ribbon::{
     MiniFlyoutItem, MiniRibbonGroup, MiniRibbonItem, MiniRibbonStyle,
 };
 use spatial_ui_kit::undo_history::{OpenEdit, UndoHistory};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -3323,7 +3324,7 @@ impl PatternEditorState {
         host: &dyn HatchHost,
         units: TileUnitPreference,
     ) -> (egui::Rect, egui::Rect) {
-        if let Some(shapes) = paste::take_request(ui.ctx()) {
+        if let Some(shapes) = paste::take_request(ui.ctx(), self.session_id) {
             self.begin_paste(shapes);
         }
         let footer_messages = host.footer_messages();
@@ -3393,7 +3394,14 @@ impl PatternEditorState {
                 && !ui.ctx().any_popup_open()
                 && !spatial_ui_kit::dropdown::dropdown_owns_escape(ui.ctx())
                 && ui.ctx().memory(|memory| memory.top_modal_layer().is_none())
-                && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+                && ui.input_mut(|input| {
+                    let redo = input.consume_key(
+                        egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                        egui::Key::Z,
+                    );
+                    let undo = !redo && input.consume_key(egui::Modifiers::COMMAND, egui::Key::Z);
+                    undo || input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
+                })
             {
                 self.cancel_paste();
             }
@@ -3677,20 +3685,21 @@ impl PatternEditorState {
         let painter = ui.painter().with_clip_rect(rect);
         painter.rect_filled(rect, PANE_RADIUS, surface);
         let fit_base = self.resize_origin.as_ref().unwrap_or(&self.tile);
+        let (fit_width, fit_height) = (fit_base.width, fit_base.height);
         // Fit below the floating mini-ribbon (when there is one), so it never
         // covers the tile; the canvas itself still runs under the ribbon.
         let mut fit_bounds = rect;
         fit_bounds.min.y = (rect.min.y + self.tile_fit_top_inset).min(rect.max.y - 40.0);
         let fit_rect = fitted_tile_rect(
             fit_bounds,
-            fit_base.width,
-            fit_base.height,
+            fit_width,
+            fit_height,
             self.tile_zoom,
             self.tile_pan,
         );
-        let growth = self.paste_growth_view(fit_bounds, fit_rect);
-        let fit_rect = growth.map_or(fit_rect, |view| view.tile_rect);
-        self.mm_per_px = fit_base.width / f64::from(tile_pitch(fit_rect).x);
+        let fit_rect = self.fit_paste_growth(fit_bounds, fit_rect);
+        let growth = self.paste_growth_outline(fit_rect);
+        self.mm_per_px = fit_width / f64::from(tile_pitch(fit_rect).x);
         let cursor_look = host.cursor_look();
         self.cursor_pick_reach_mm =
             cursor_look.map(|look| (look.pick_box.max(0.0) as f64 + 0.5) * self.mm_per_px);
@@ -3726,8 +3735,8 @@ impl PatternEditorState {
         }
         let border_scale = if growth.is_some() { 0.55 } else { 1.0 };
         tile_border(&painter, tile_rect, border_scale, self.paste.is_none());
-        if let Some(view) = growth {
-            tile_border(&painter, view.outline, 1.0, false);
+        if let Some(outline) = growth {
+            tile_border(&painter, outline, 1.0, false);
         }
         if self.paste.is_none()
             && let Some(pos) = response.hover_pos().filter(|_| response.hovered())
@@ -3761,6 +3770,8 @@ impl PatternEditorState {
         let fade_originals = modify_preview
             .as_ref()
             .is_some_and(|preview| preview.fade_originals);
+        let selected: HashSet<_> = self.selected.iter().copied().collect();
+        let sel_style = selection_style(ui.ctx());
         for index in 0..self.tile.elements().len() {
             // The element being dragged by a grip is shown as its preview.
             if self
@@ -3772,7 +3783,9 @@ impl PatternEditorState {
             }
             // Color only for state: an invalid line. Selection is the shared
             // glow/dash effect drawn over the line's own colour.
-            let color = if self.resize_invalid_lines.contains(&index) {
+            let invalid = self.resize_invalid_lines.contains(&index);
+            let is_selected = selected.contains(&index);
+            let color = if invalid {
                 let waiting = ui.visuals().warn_fg_color;
                 let cannot_turn = if self.hatch_angles.is_some() {
                     hatch_angles::error_ink(ui)
@@ -3780,26 +3793,24 @@ impl PatternEditorState {
                     ui.visuals().error_fg_color
                 };
                 self.line_color(index, waiting, cannot_turn)
-            } else if fade_originals && self.selected.contains(&index) {
+            } else if fade_originals && is_selected {
                 geometry_tone(ui, surface, 0.3)
             } else {
                 geometry_color(ui, surface)
             };
             draw_styled_element(host, &painter, tile_rect, &self.tile, index, color);
-            if self.selected.contains(&index)
-                && !(fade_originals && !self.resize_invalid_lines.contains(&index))
-            {
+            if is_selected && (!fade_originals || invalid) {
                 draw_selected_element(
                     host,
                     &painter,
                     tile_rect,
                     &self.tile,
                     index,
-                    &selection_style(ui.ctx()),
+                    &sel_style,
                 );
                 // Selected and red: the highlight stays, around a red core.
-                if self.hatch_angles.is_some() && self.resize_invalid_lines.contains(&index) {
-                    let highlight = selection_style(ui.ctx()).highlight_color;
+                if self.hatch_angles.is_some() && invalid {
+                    let highlight = sel_style.highlight_color;
                     for (a, b) in host.stroke_segments(&self.tile, index, 0.05) {
                         let at =
                             |p| model_to_screen(tile_rect, self.tile.width, self.tile.height, p);
@@ -3832,7 +3843,6 @@ impl PatternEditorState {
             }
         }
         // Grips of the selected elements, or the live preview of one being moved.
-        let sel_style = selection_style(ui.ctx());
         let grip_colour = rgb_to_color32(sel_style.highlight_color, 1.0);
         if let Some(drag) = &self.grip_drag {
             if let Some(element) = apply_grip(
@@ -4163,7 +4173,7 @@ impl PatternEditorState {
             self.draw_paste(
                 &painter,
                 tile_rect,
-                growth.map_or(tile_rect, |view| view.outline),
+                growth.unwrap_or(tile_rect),
                 hover,
                 geometry_color(ui, surface),
             );
@@ -4203,7 +4213,12 @@ impl PatternEditorState {
         if response.hovered() {
             let scroll = ui.input(|input| input.smooth_scroll_delta.y);
             if scroll.abs() > 0.0 {
-                self.tile_zoom = (self.tile_zoom * (1.0 + scroll * 0.001)).clamp(0.25, 8.0);
+                let fit_ratio = self.paste_growth_size().map_or(1.0, |(width, height)| {
+                    tile_fit_scale(fit_bounds, width, height)
+                        / tile_fit_scale(fit_bounds, fit_width, fit_height)
+                });
+                self.tile_zoom = (self.tile_zoom * (1.0 + scroll * 0.001))
+                    .clamp(0.25 * fit_ratio, 8.0 * fit_ratio);
             }
         }
         if self.paste.is_some() {
@@ -4213,10 +4228,9 @@ impl PatternEditorState {
             {
                 self.click_tile(screen_to_model(tile_rect, self.tile.width, self.tile.height, pos));
                 if self.paste.is_none()
-                    && let Some(view) = growth
+                    && let Some(outline) = growth
                 {
-                    self.tile_zoom = view.zoom;
-                    self.tile_pan = view.pan;
+                    self.rebase_paste_view(fit_bounds, outline);
                 }
                 ui.ctx().request_repaint();
             }
@@ -5415,7 +5429,6 @@ fn render_viewport_impl(
     saved_zoom: f32,
 ) -> HatchViewportOutput {
     let ctx = ui.ctx().clone();
-    let mut paste_request = paste::take_request(&ctx);
     let request_key = editor_session_key(req.editing.as_deref(), req.copy);
     let existing = req.editing.as_deref().and_then(|name| catalog.find(name));
     let source_tile = existing.and_then(|pattern| pattern.source_tile.as_ref());
@@ -5524,6 +5537,7 @@ fn render_viewport_impl(
     {
         state.renamed_source = None;
     }
+    let mut paste_request = paste::take_request(&ctx, state.session_id);
     let mut events: Vec<HatchEvent> = Vec::new();
     events.extend(state.finish_ok());
     let result_id = pat_export_result_id(state.session_id);
@@ -6130,9 +6144,10 @@ pub fn select_element_in_session(ctx: &egui::Context, index: usize) {
     });
 }
 
-/// Clears the editor session and its pending PAT export result from this egui context.
+/// Clears the editor session, pending paste, and PAT export result from this egui context.
 pub fn reset(ctx: &egui::Context) {
     super::list::reset(ctx);
+    paste::clear_request(ctx);
     ctx.data_mut(|data| {
         let session = data.get_temp::<(String, PatternEditorState)>(egui::Id::unique(SESSION_ID));
         if let Some((_, state)) = session {
@@ -6317,14 +6332,17 @@ fn fitted_tile_rect(
     zoom: f32,
     pan: egui::Vec2,
 ) -> egui::Rect {
-    let scale = ((bounds.width() - 28.0) / width as f32)
-        .min((bounds.height() - 28.0) / height as f32)
-        .max(f32::EPSILON)
-        * zoom;
+    let scale = tile_fit_scale(bounds, width, height) * zoom;
     egui::Rect::from_center_size(
         bounds.center() + pan,
         egui::vec2(width as f32 * scale, height as f32 * scale),
     )
+}
+
+fn tile_fit_scale(bounds: egui::Rect, width: f64, height: f64) -> f32 {
+    ((bounds.width() - 28.0) / width as f32)
+        .min((bounds.height() - 28.0) / height as f32)
+        .max(f32::EPSILON)
 }
 
 fn tile_pitch(rect: egui::Rect) -> egui::Vec2 {
@@ -10924,6 +10942,7 @@ mod existing_pattern_tests {
                     crate::ui::paste_into_tile(&self.ctx, vec![paste_line(0.0, 0.0, 4.0, 0.0)]);
                     crate::ui::paste_into_tile(&self.ctx, vec![paste_line(0.0, 0.0, 8.0, 0.0)]);
                     crate::ui::paste_into_tile(&self.ctx, Vec::new());
+                    self.ctx.request_discard("exercise paste through an extra layout pass");
                 }
                 test_host(false).theme()
             }
@@ -10959,6 +10978,59 @@ mod existing_pattern_tests {
         draft.assists.object_snap = false;
         draft.click_tile(Coordinate::new(10.0, 10.0));
         assert_eq!(draft.tile.elements(), &[paste_line(10.0, 10.0, 18.0, 10.0)]);
+    }
+
+    #[test]
+    fn reset_clears_a_queued_paste_before_any_editor_takes_it() {
+        let ctx = egui::Context::default();
+        let catalog = library_with_tile();
+        paste_into_tile(&ctx, vec![paste_line(0.0, 0.0, 8.0, 0.0)]);
+        reset(&ctx);
+        render(&ctx, Some("Drawn Tile"), &catalog).drop_without_applying_deltas();
+        assert!(state(&ctx).paste.is_none());
+    }
+
+    #[test]
+    fn unclaimed_paste_expires_after_two_rendered_passes() {
+        let catalog = library_with_tile();
+        for (passes, should_arrive) in [(1, true), (2, false)] {
+            let ctx = egui::Context::default();
+            paste_into_tile(&ctx, vec![paste_line(0.0, 0.0, 8.0, 0.0)]);
+            for _ in 0..passes {
+                ctx.run_ui(egui::RawInput::default(), |_| {}).drop_without_applying_deltas();
+            }
+            render(&ctx, Some("Drawn Tile"), &catalog).drop_without_applying_deltas();
+            assert_eq!(state(&ctx).paste.is_some(), should_arrive, "after {passes} passes");
+        }
+    }
+
+    #[test]
+    fn switching_patterns_drops_a_paste_queued_for_the_previous_session() {
+        let ctx = egui::Context::default();
+        let catalog = library_with_tile();
+        render(&ctx, Some("Drawn Tile"), &catalog).drop_without_applying_deltas();
+        let old_session = state(&ctx).session_id;
+        paste_into_tile(&ctx, vec![paste_line(0.0, 0.0, 8.0, 0.0)]);
+        render(&ctx, None, &catalog).drop_without_applying_deltas();
+        assert_ne!(state(&ctx).session_id, old_session);
+        assert!(state(&ctx).paste.is_none());
+    }
+
+    #[test]
+    fn queuing_paste_wakes_an_idle_viewport() {
+        let ctx = egui::Context::default();
+        for _ in 0..3 {
+            ctx.run_ui(egui::RawInput::default(), |_| {}).drop_without_applying_deltas();
+        }
+        let wakeups = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let called = wakeups.clone();
+        ctx.set_request_repaint_callback(move |_| {
+            called.fetch_add(1, Ordering::Relaxed);
+        });
+        paste_into_tile(&ctx, Vec::new());
+        assert_eq!(wakeups.load(Ordering::Relaxed), 0);
+        paste_into_tile(&ctx, vec![paste_line(0.0, 0.0, 8.0, 0.0)]);
+        assert!(wakeups.load(Ordering::Relaxed) > 0);
     }
 
     #[test]
@@ -11043,6 +11115,23 @@ mod existing_pattern_tests {
             assert_eq!(draft.tile, before);
             assert!(!draft.can_undo());
         }
+    }
+
+    #[test]
+    fn ctrl_z_cancels_placement_before_touching_history() {
+        let ctx = egui::Context::default();
+        let mut draft = plain_state();
+        draw_line(&mut draft, (5.0, 6.0), (15.0, 6.0));
+        let before = draft.tile.clone();
+        draft.begin_paste(std::sync::Arc::new(vec![paste_line(0.0, 0.0, 150.0, 0.0)]));
+        draft.answer_paste_size(paste::ResizeChoice::Tile, TileUnitPreference::Centimeters);
+        editor_shortcut(&ctx, &mut draft, egui::Key::Z, egui::Modifiers::COMMAND | egui::Modifiers::SHIFT);
+        assert!(draft.paste.is_some(), "the redo shortcut must leave placement active");
+        editor_shortcut(&ctx, &mut draft, egui::Key::Z, egui::Modifiers::COMMAND);
+        assert!(draft.paste.is_none());
+        assert_eq!(draft.tile, before);
+        editor_shortcut(&ctx, &mut draft, egui::Key::Z, egui::Modifiers::COMMAND);
+        assert!(draft.tile.elements().is_empty());
     }
 
     #[test]
@@ -11154,16 +11243,62 @@ mod existing_pattern_tests {
         command_click(&ctx, &mut draft, &mut time, button);
         assert_eq!(draft.paste_growth_size(), Some((130.0, 103.0)));
         let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 400.0));
-        let current = fitted_tile_rect(bounds, 100.0, 103.0, 2.0, egui::Vec2::ZERO);
-        let view = draft.paste_growth_view(bounds, current).unwrap();
-        assert!(view.outline.width() > view.tile_rect.width());
-        assert!(bounds.contains_rect(view.outline));
-        assert_eq!(view.tile_rect.left_bottom(), view.outline.left_bottom());
+        let current = fitted_tile_rect(bounds, 100.0, 103.0, draft.tile_zoom, draft.tile_pan);
+        let outline = draft.paste_growth_outline(current).unwrap();
+        assert!(outline.width() > current.width());
+        assert_eq!(current.left_bottom(), outline.left_bottom());
         assert_eq!(draft.tile, before);
         command_key(&ctx, &mut draft, &mut time, egui::Key::Escape);
         assert!(draft.paste.is_none());
         assert_eq!(draft.tile, before);
         assert!(!draft.can_undo());
+    }
+
+    #[test]
+    fn resize_tile_fits_once_and_keeps_wheel_zoom_and_middle_pan() {
+        let ctx = egui::Context::default();
+        let mut draft = plain_state();
+        let canvas = egui::Rect::from_min_size(egui::pos2(20.0, 40.0), egui::vec2(700.0, 480.0));
+        draft.tile_zoom = 2.0;
+        draft.begin_paste(std::sync::Arc::new(vec![paste_line(0.0, 0.0, 320.0, 0.0)]));
+        draft.answer_paste_size(paste::ResizeChoice::Tile, TileUnitPreference::Centimeters);
+        let middle = canvas.center();
+        let mut time = 0.0;
+        let mut frame = |draft: &mut PatternEditorState, events| {
+            time += 1.0 / 60.0;
+            canvas_frame(&ctx, draft, canvas, time, events).drop_without_applying_deltas();
+        };
+        frame(&mut draft, vec![egui::Event::PointerMoved(middle)]);
+        let base = fitted_tile_rect(canvas, 100.0, 100.0, draft.tile_zoom, draft.tile_pan);
+        assert!(canvas.contains_rect(draft.paste_growth_outline(base).unwrap()));
+        let fitted_scale = draft.mm_per_px;
+        frame(&mut draft, vec![egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, 1_200.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        for _ in 0..8 {
+            frame(&mut draft, Vec::new());
+        }
+        assert!(draft.mm_per_px < fitted_scale * 0.9, "the actual drawing stays zoomed in");
+        let pan_before = draft.tile_pan;
+        let dragged = middle + egui::vec2(130.0, 35.0);
+        for (pos, pressed) in [(middle, true), (dragged, false)] {
+            frame(&mut draft, vec![egui::Event::PointerMoved(pos)]);
+            frame(&mut draft, vec![egui::Event::PointerButton {
+                pos, pressed, button: egui::PointerButton::Middle, modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+        assert!(draft.tile_pan.x > pan_before.x + 40.0);
+        let panned = fitted_tile_rect(canvas, 100.0, 100.0, draft.tile_zoom, draft.tile_pan);
+        assert!(!canvas.contains_rect(draft.paste_growth_outline(panned).unwrap()));
+        frame(&mut draft, vec![egui::Event::PointerMoved(middle)]);
+        let expected = screen_to_model(panned, 100.0, 100.0, middle);
+        assert!(draft.hover_point.unwrap().distance_to(&expected) < 1e-5, "the canvas uses the panned view");
+        assert!(draft.paste.is_some());
+        assert!(draft.tile.elements().is_empty());
     }
 
     #[test]
@@ -11230,6 +11365,29 @@ mod existing_pattern_tests {
         assert!(draft.undo());
         assert!(draft.tile.elements().is_empty());
         assert!(!draft.can_undo());
+    }
+
+    #[test]
+    fn canvas_paints_highlights_for_all_five_thousand_pasted_lines() {
+        let ctx = egui::Context::default();
+        let mut draft = plain_state();
+        draft.begin_paste(std::sync::Arc::new(
+            (0..5_000).map(|i| {
+                let y = 10.0 + f64::from(i) / 100.0;
+                paste_line(10.0, y, 20.0, y)
+            }).collect(),
+        ));
+        draft.click_tile(Coordinate::new(0.0, 0.0));
+        draft.selected.reverse();
+        let canvas = egui::Rect::from_min_size(egui::pos2(20.0, 40.0), egui::vec2(700.0, 480.0));
+        let out = canvas_frame(&ctx, &mut draft, canvas, 0.0, Vec::new());
+        let highlights = flat_shapes(&out).iter().filter(|shape| match shape {
+            egui::Shape::Path(path) => path.stroke.width == LINE_WIDTH + 0.5,
+            egui::Shape::LineSegment { stroke, .. } => stroke.width == LINE_WIDTH + 0.5,
+            _ => false,
+        }).count();
+        assert_eq!(highlights, 5_000);
+        out.drop_without_applying_deltas();
     }
 
     // ---- Undo and redo of the tile ----

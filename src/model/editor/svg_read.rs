@@ -2,12 +2,14 @@
 
 mod geometry;
 mod path;
+mod style;
 
 use super::svg_export::{MARGIN_MM, POINT_RADIUS_MM, STROKE_WIDTH_MM};
 use super::tile::TileElement;
 use geometry::{Affine, Geometry, P};
-use roxmltree::{Document, Node, NodeId};
+use roxmltree::{Document, Node, NodeId, ParsingOptions};
 use std::{collections::HashMap, fmt};
+use style::{Paint, Styles};
 
 const SVG_NS: &str = "http://www.w3.org/2000/svg";
 const XLINK_NS: &str = "http://www.w3.org/1999/xlink";
@@ -16,6 +18,8 @@ const MAX_BYTES: usize = 5_000_000;
 const MAX_ELEMENTS: usize = 20_000;
 const MAX_DEPTH: usize = 128;
 const MAX_VISITS: usize = 1_000_000;
+const MAX_PATH_BYTES: usize = 20_000_000;
+const MAX_EXPANDED_ENTITY_BYTES: usize = 16_000_000;
 // The exporter rounds repeat sizes and padded sizes independently.
 const EXPORT_ROUNDING_MM: f64 = 0.000_100_01;
 
@@ -65,19 +69,24 @@ pub struct SvgShapes {
     pub assumed_units: bool,
     /// Counts of visible content whose original appearance was omitted.
     pub skipped: SvgSkipped,
+    /// Whether a visible outline had an SVG clip that was not applied.
+    pub clipping_ignored: bool,
 }
 
 impl SvgShapes {
     /// A short summary of omitted content and any scale assumption, if any.
     pub fn message(&self) -> Option<String> {
-        let mut message = self.skipped.message().unwrap_or_default();
-        if self.assumed_units {
-            if !message.is_empty() {
-                message.push(' ');
-            }
-            message.push_str("Sizes assumed at 96 units per inch.");
+        let mut messages = Vec::new();
+        if let Some(skipped) = self.skipped.message() {
+            messages.push(skipped);
         }
-        (!message.is_empty()).then_some(message)
+        if self.assumed_units {
+            messages.push("Sizes assumed at 96 units per inch.".into());
+        }
+        if self.clipping_ignored {
+            messages.push("Clipping was ignored.".into());
+        }
+        (!messages.is_empty()).then(|| messages.join(" "))
     }
 }
 
@@ -100,6 +109,10 @@ pub enum SvgReadError {
     ReferenceLoop,
     /// Nesting or reference expansion exceeds the traversal limit.
     TraversalLimit,
+    /// Total path data after following references exceeds the parsing limit.
+    PathWorkLimit,
+    /// The estimated size of XML entity replacement exceeds the parsing limit.
+    EntityExpansionLimit,
 }
 
 impl fmt::Display for SvgReadError {
@@ -113,6 +126,8 @@ impl fmt::Display for SvgReadError {
             Self::Invalid(item) => write!(f, "Invalid SVG {item}."),
             Self::ReferenceLoop => f.write_str("The SVG contains a circular use reference."),
             Self::TraversalLimit => f.write_str("The SVG exceeds the nesting or reference limit."),
+            Self::PathWorkLimit => f.write_str("The SVG contains too much path data after expanding references."),
+            Self::EntityExpansionLimit => f.write_str("The SVG exceeds the XML entity expansion limit."),
         }
     }
 }
@@ -126,7 +141,12 @@ pub fn read_svg(text: &str) -> std::result::Result<SvgShapes, SvgReadError> {
     if text.len() > MAX_BYTES {
         return Err(SvgReadError::FileTooLarge);
     }
-    let document = Document::parse(text).map_err(|error| SvgReadError::Xml(error.to_string()))?;
+    check_entity_budget(text)?;
+    let document = Document::parse_with_options(
+        text,
+        ParsingOptions { allow_dtd: true, nodes_limit: MAX_VISITS as u32, ..ParsingOptions::default() },
+    )
+    .map_err(|error| SvgReadError::Xml(error.to_string()))?;
     let root = document.root_element();
     if !is_svg(root) || root.tag_name().name() != "svg" {
         return Err(SvgReadError::NotSvg);
@@ -158,20 +178,29 @@ pub fn read_svg(text: &str) -> std::result::Result<SvgShapes, SvgReadError> {
             .then(viewport)?
     };
     let mut ids = HashMap::new();
+    let mut styles = Styles::default();
     for node in root.descendants().filter(|node| is_svg(*node)) {
         if let Some(id) = node.attribute("id") {
             ids.entry(id).or_insert(node);
         }
+        if node.tag_name().name() == "style" {
+            for text in node.children().filter(|node| node.is_text()).filter_map(|node| node.text()) {
+                styles.add_sheet(text);
+            }
+        }
     }
     let mut reader = Reader {
         ids,
+        styles,
         geometry: Geometry::default(),
         skipped: SvgSkipped::default(),
+        clipping_ignored: false,
         tile,
         active: vec![root.id()],
         visits: 0,
+        path_bytes: 0,
     };
-    let paint = Paint::default().for_node(root);
+    let paint = reader.styles.paint(root, Paint::default());
     if !paint.display_none && size.x > 0.0 && size.y > 0.0
         && view_box.is_none_or(|view_box| view_box.size.x > 0.0 && view_box.size.y > 0.0)
     {
@@ -182,7 +211,75 @@ pub fn read_svg(text: &str) -> std::result::Result<SvgShapes, SvgReadError> {
         tile: tile.map(|tile| (tile.size.x, tile.size.y)),
         assumed_units,
         skipped: reader.skipped,
+        clipping_ignored: reader.clipping_ignored,
     })
+}
+
+fn check_entity_budget(text: &str) -> Result<()> {
+    let mut prolog = text.trim_start_matches('\u{feff}').trim_start();
+    loop {
+        let end = if prolog.starts_with("<!--") {
+            "-->"
+        } else if prolog.starts_with("<?") {
+            "?>"
+        } else {
+            break;
+        };
+        prolog = prolog.split_once(end).map_or("", |(_, tail)| tail.trim_start());
+    }
+    let Some(mut rest) = prolog.strip_prefix("<!DOCTYPE") else {
+        return Ok(());
+    };
+    // roxmltree bounds references in each expansion. A document can still
+    // repeat a large, valid replacement many times, especially in attributes.
+    let mut longest = 0;
+    let mut nested = false;
+    let mut subset = false;
+    let mut entity_value = false;
+    while let Some(index) = rest.find(['<', '\'', '"', '[', ']', '>']) {
+        rest = &rest[index..];
+        if let Some(comment) = rest.strip_prefix("<!--") {
+            rest = comment.split_once("-->").map_or("", |(_, tail)| tail);
+        } else if let Some(instruction) = rest.strip_prefix("<?") {
+            rest = instruction.split_once("?>").map_or("", |(_, tail)| tail);
+        } else if let Some(declaration) = rest.strip_prefix("<!ENTITY") {
+            entity_value = true;
+            rest = declaration;
+        } else {
+            let token = rest.as_bytes()[0] as char;
+            rest = &rest[1..];
+            match token {
+                '\'' | '"' => {
+                    let Some((value, tail)) = rest.split_once(token) else { break };
+                    if entity_value {
+                        longest = longest.max(value.len());
+                        nested |= value.contains('&') || value.contains('%');
+                        entity_value = false;
+                    }
+                    rest = tail;
+                }
+                '[' => subset = true,
+                ']' => break,
+                '>' if !subset => break,
+                '>' => entity_value = false,
+                _ => {}
+            }
+        }
+    }
+    if longest == 0 {
+        return Ok(());
+    }
+    let references = text.match_indices('&').filter(|&(i, _)| {
+        let reference = &text[i + 1..];
+        !["#", "amp;", "lt;", "gt;", "apos;", "quot;"]
+            .iter().any(|prefix| reference.starts_with(*prefix))
+    }).count();
+    // The parser's per-expansion reference limit is 255 nested references.
+    let per_reference = if nested { longest.saturating_mul(256) } else { longest };
+    if references.saturating_mul(per_reference) > MAX_EXPANDED_ENTITY_BYTES {
+        return Err(SvgReadError::EntityExpansionLimit);
+    }
+    Ok(())
 }
 
 fn is_svg(node: Node<'_, '_>) -> bool {
@@ -232,9 +329,9 @@ fn exported_tile(root: Node<'_, '_>, view_box: Option<ViewBox>) -> Result<Option
             {
                 continue;
             }
-            let (Some(Length::Number(width)), Some(Length::Number(height))) = (
-                rect.attribute("width").map(length).transpose()?,
-                rect.attribute("height").map(length).transpose()?,
+            let (Some(Ok(Length::Number(width))), Some(Ok(Length::Number(height)))) = (
+                rect.attribute("width").map(length),
+                rect.attribute("height").map(length),
             ) else {
                 continue;
             };
@@ -257,53 +354,6 @@ fn exported_tile(root: Node<'_, '_>, view_box: Option<ViewBox>) -> Result<Option
     Ok(None)
 }
 
-#[derive(Clone, Copy, Default)]
-struct Paint {
-    display_none: bool,
-    hidden: bool,
-    explicit_fill: bool,
-}
-
-impl Paint {
-    fn for_node(self, node: Node<'_, '_>) -> Self {
-        let mut fill = node.attribute("fill");
-        let mut display = node.attribute("display");
-        let mut visibility = node.attribute("visibility");
-        let mut priorities = [false; 3];
-        if let Some(style) = node.attribute("style") {
-            for (property, value) in style.split(';').filter_map(|item| item.split_once(':')) {
-                let (target, priority) = match property.trim() {
-                    "fill" => (&mut fill, &mut priorities[0]),
-                    "display" => (&mut display, &mut priorities[1]),
-                    "visibility" => (&mut visibility, &mut priorities[2]),
-                    _ => continue,
-                };
-                let (value, important) = match value.split_once('!') {
-                    Some((value, flag)) if flag.trim() == "important" => (value.trim(), true),
-                    _ => (value.trim(), false),
-                };
-                if important || !*priority {
-                    *target = Some(value);
-                    *priority = important;
-                }
-            }
-        }
-        Self {
-            display_none: display.map(str::trim) == Some("none"),
-            hidden: match visibility.map(str::trim) {
-                Some("hidden" | "collapse") => true,
-                Some("visible") => false,
-                _ => self.hidden,
-            },
-            explicit_fill: match fill.map(str::trim) {
-                Some("none" | "") => false,
-                Some("inherit" | "unset") | None => self.explicit_fill,
-                Some(_) => true,
-            },
-        }
-    }
-}
-
 #[derive(Clone, Copy)]
 struct Frame {
     map: Affine,
@@ -313,11 +363,14 @@ struct Frame {
 
 struct Reader<'a, 'input> {
     ids: HashMap<&'a str, Node<'a, 'input>>,
+    styles: Styles,
     geometry: Geometry,
     skipped: SvgSkipped,
+    clipping_ignored: bool,
     tile: Option<ExportedTile>,
     active: Vec<NodeId>,
     visits: usize,
+    path_bytes: usize,
 }
 
 impl<'a, 'input> Reader<'a, 'input> {
@@ -329,6 +382,9 @@ impl<'a, 'input> Reader<'a, 'input> {
     }
 
     fn visit(&mut self, node: Node<'a, 'input>, frame: Frame, instance: Option<Node<'a, 'input>>) -> Result<()> {
+        if !is_svg(node) {
+            return Ok(());
+        }
         self.visits += 1;
         if self.visits > MAX_VISITS || self.active.len() >= MAX_DEPTH {
             return Err(SvgReadError::TraversalLimit);
@@ -340,12 +396,8 @@ impl<'a, 'input> Reader<'a, 'input> {
     }
 
     fn draw(&mut self, node: Node<'a, 'input>, frame: Frame, instance: Option<Node<'a, 'input>>) -> Result<()> {
-        let paint = frame.paint.for_node(node);
+        let paint = self.styles.paint(node, frame.paint);
         if paint.display_none || self.tile.is_some_and(|tile| tile.boundary == node.id()) {
-            return Ok(());
-        }
-        if !is_svg(node) {
-            self.skipped.other += (!paint.hidden) as usize;
             return Ok(());
         }
         let frame = Frame { paint, ..frame };
@@ -373,11 +425,29 @@ impl<'a, 'input> Reader<'a, 'input> {
                 }
             }
             "g" | "a" => self.children(node, node_transform(node, frame)?)?,
+            "switch" => {
+                let child = node.children().find(|child| {
+                    is_svg(*child) && matches!(child.tag_name().name(),
+                        "g" | "a" | "svg" | "switch" | "use" | "line" | "polyline" | "polygon"
+                        | "rect" | "circle" | "ellipse" | "path")
+                        && child.attribute("requiredExtensions").is_none_or(|value| value.trim().is_empty())
+                });
+                if let Some(child) = child {
+                    self.visit(child, node_transform(node, frame)?, None)?;
+                }
+            }
             "use" => self.follow_use(node, frame)?,
             _ if paint.hidden => {}
             "line" | "polyline" | "polygon" | "rect" | "circle" | "ellipse" | "path" => {
-                let frame = node_transform(node, frame)?;
-                self.shape(node, name, frame)?;
+                let checkpoint = self.geometry.checkpoint();
+                match node_transform(node, frame).and_then(|frame| self.shape(node, name, frame)) {
+                    Ok(()) => self.clipping_ignored |= paint.clipped && self.geometry.len() > checkpoint.0,
+                    Err(SvgReadError::Invalid(_)) => {
+                        self.geometry.rollback(checkpoint);
+                        self.skipped.other += 1;
+                    }
+                    Err(error) => return Err(error),
+                }
             }
             _ => self.skipped.other += 1,
         }
@@ -439,7 +509,14 @@ impl<'a, 'input> Reader<'a, 'input> {
                 }
                 self.geometry.ellipse(map, center, radius)?;
             }
-            "path" => path::read(node.attribute("d").unwrap_or(""), map, &mut self.geometry)?,
+            "path" => {
+                let data = node.attribute("d").unwrap_or("");
+                self.path_bytes += data.len();
+                if self.path_bytes > MAX_PATH_BYTES {
+                    return Err(SvgReadError::PathWorkLimit);
+                }
+                path::read(data, map, &mut self.geometry)?;
+            }
             _ => return Err(SvgReadError::Invalid("shape")),
         }
         if paint.explicit_fill && name != "line" && self.geometry.len() > before {
@@ -522,6 +599,8 @@ fn length(text: &str) -> Result<Length> {
     let factor = match number.rest {
         "" => return Ok(Length::Number(value)),
         "px" => return Ok(Length::Px(value)),
+        "em" => return Ok(Length::Px(finite(value * 16.0)?)),
+        "ex" => return Ok(Length::Px(finite(value * 8.0)?)),
         "%" => return Ok(Length::Percent(value / 100.0)),
         "mm" => 1.0 / MM_PER_PX,
         "cm" => 10.0 / MM_PER_PX,
@@ -542,8 +621,9 @@ fn resolve_length(value: Option<&str>, basis: f64, default: f64) -> Result<f64> 
 }
 
 fn root_size(width: Option<Length>, height: Option<Length>, view_box: Option<ViewBox>) -> Result<P> {
-    let mut width = width.map(|length| length.resolve(300.0)).transpose()?;
-    let mut height = height.map(|length| length.resolve(150.0)).transpose()?;
+    let specified = |value: &Length| view_box.is_none() || !matches!(value, Length::Percent(_));
+    let mut width = width.filter(specified).map(|length| length.resolve(300.0)).transpose()?;
+    let mut height = height.filter(specified).map(|length| length.resolve(150.0)).transpose()?;
     if let Some(view_box) = view_box {
         let size = view_box.size;
         if size.x > 0.0 && size.y > 0.0 {
@@ -736,7 +816,9 @@ impl<'a> Numbers<'a> {
             }
             return Err(SvgReadError::Invalid("number"));
         }
-        if matches!(bytes.get(end), Some(b'e' | b'E')) {
+        if matches!(bytes.get(end), Some(b'e' | b'E'))
+            && !matches!(bytes.get(end + 1), Some(b'm' | b'x'))
+        {
             end += 1;
             end += matches!(bytes.get(end), Some(b'+' | b'-')) as usize;
             let start = end;

@@ -335,16 +335,7 @@ fn malformed_and_nonfinite_input_has_an_error() {
     for bad in [
         "<svg><g></svg>",
         "<html/>",
-        "<!DOCTYPE svg [<!ENTITY e '1'>]><svg><line x2='&e;'/></svg>",
-        "<svg><path d='L0 0'/></svg>",
-        "<svg><path d='M0 0 L1'/></svg>",
-        "<svg><path d='M0 0 Z 1 2'/></svg>",
-        "<svg><path d='M0 0 A1 1 0 2 0 1 1'/></svg>",
-        "<svg><path d='M0 0 L1e+ 2'/></svg>",
-        "<svg><polyline points='1,2,3'/></svg>",
-        "<svg><line transform='skewX(1 2)'/></svg>",
         "<svg viewBox='0 0 -1 10'/>",
-        "<svg><rect width='-1'/></svg>",
     ] {
         assert!(read_svg(bad).is_err(), "{bad}");
     }
@@ -357,6 +348,173 @@ fn malformed_and_nonfinite_input_has_an_error() {
     ] {
         assert_eq!(read_svg(bad), Err(SvgReadError::NonFinite), "{bad}");
     }
+}
+
+#[test]
+fn doctype_accepts_local_entities_and_bounds_expansion() {
+    let external = read_svg(
+        r#"<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "https://example.invalid/svg.dtd">
+           <svg><line x2="10"/></svg>"#,
+    )
+    .unwrap();
+    assert_eq!(external.elements.len(), 1);
+    let local = read_svg(
+        "<!DOCTYPE svg [<!ENTITY number '10'><!ENTITY end '&number;'>]><svg><line x2='&end;'/></svg>",
+    )
+    .unwrap();
+    endpoints(&local.elements[0], (0.0, 0.0), (10.0 * MM_PER_PX, 0.0));
+    assert!(matches!(
+        read_svg("<!DOCTYPE svg [<!ENTITY recursive '&recursive;'>]><svg>&recursive;</svg>"),
+        Err(SvgReadError::Xml(_))
+    ));
+    let replacement = "x".repeat(1_024);
+    let references = "&label;".repeat(MAX_EXPANDED_ENTITY_BYTES / replacement.len() + 1);
+    let repeated = format!("<!DOCTYPE svg [<!ENTITY label '{replacement}'>]><svg id='{references}'/>");
+    assert_eq!(read_svg(&repeated), Err(SvgReadError::EntityExpansionLimit));
+}
+
+#[test]
+fn switch_visits_only_its_first_supported_child() {
+    let shapes = read_mm(
+        r#"<switch transform="scale(2)">
+             <foreignObject requiredExtensions="http://ns.adobe.com/AdobeIllustrator/10.0/"/>
+             <g requiredExtensions="http://example.invalid/unsupported"><line x2="80"/></g>
+             <g><line x2="4"/></g>
+             <g><line x2="20"/></g>
+           </switch>"#,
+    );
+    assert_eq!(shapes.elements.len(), 1);
+    endpoints(&shapes.elements[0], (0.0, 0.0), (8.0, 0.0));
+    assert_eq!(shapes.skipped, SvgSkipped::default());
+}
+
+#[test]
+fn root_percentages_leave_the_viewbox_in_charge_of_dimensions() {
+    let shapes = read_svg(
+        r#"<svg width="100%" height="100%" viewBox="0 0 96 48"><line x2="96" y2="48"/></svg>"#,
+    )
+    .unwrap();
+    endpoints(&shapes.elements[0], (0.0, 12.7), (25.4, 0.0));
+    assert!(shapes.assumed_units);
+    let mixed = read_svg(
+        r#"<svg width="1in" height="100%" viewBox="0 0 8 4"><line x2="8" y2="4"/></svg>"#,
+    )
+    .unwrap();
+    endpoints(&mixed.elements[0], (0.0, 12.7), (25.4, 0.0));
+    assert!(!mixed.assumed_units);
+}
+
+#[test]
+fn em_and_ex_work_in_viewport_and_shape_lengths() {
+    let shapes = read_svg(r#"<svg width="6em" height="12ex"><line x2="6em" y2="12ex"/></svg>"#).unwrap();
+    endpoints(&shapes.elements[0], (0.0, 25.4), (25.4, 0.0));
+    assert!(shapes.assumed_units);
+    let scaled = read_svg(
+        r#"<svg width="6em" height="12ex" viewBox="0 0 1 1"><line x2="1" y2="1"/></svg>"#,
+    )
+    .unwrap();
+    endpoints(&scaled.elements[0], (0.0, 25.4), (25.4, 0.0));
+}
+
+#[test]
+fn stylesheet_selectors_apply_paint_with_specificity_and_inheritance() {
+    let shapes = read_mm(
+        r#"<g class="layer off"><line x2="99"/><text/></g>
+           <g class="hidden">
+             <line x2="99"/>
+             <line id="visible" x2="5"/>
+           </g>
+           <rect id="plain" class="filled" width="2" height="2"/>
+           <rect class="filled" width="2" height="2" style="fill: none"/>
+           <rect width="2" height="2" fill="none"/>
+           <rect class="forced" width="2" height="2" style="fill: none"/>
+           <style><![CDATA[
+               /* Illustrator classes may share a rule. */
+               .off, .unused { display: none }
+               .hidden { visibility: hidden }
+               #visible { visibility: visible }
+               #plain { fill: none }
+               rect { fill: red }
+               .filled { fill: blue }
+               .forced { fill: red !important }
+               @media print { rect { display: none } rect { fill: none } }
+           ]]></style>"#,
+    );
+    assert_eq!(shapes.elements.len(), 17);
+    endpoints(&shapes.elements[0], (0.0, 2.0), (5.0, 2.0));
+    assert_eq!(shapes.skipped, SvgSkipped { fills: 2, ..SvgSkipped::default() });
+}
+
+#[test]
+fn near_zero_edges_including_close_are_omitted_without_a_warning() {
+    let shapes = read_mm(
+        r#"<path d="M0 0 L0.0000000001 0 L10 0 L0.0000000001 0 z"/>
+           <path d="M0 0 L0.0000000001 0 z" fill="red"/>
+           <line x1="1" x2="1.0000000001"/>"#,
+    );
+    assert_eq!(shapes.elements.len(), 2);
+    assert_eq!(shapes.message(), None);
+    assert_eq!(read_mm(r#"<path d="M0 0 L10 0 L0.001 0 z"/>"#).elements.len(), 3);
+}
+
+#[test]
+fn repeated_references_charge_total_path_work_even_without_geometry() {
+    let path = format!("M0 0 {}", "0 0 ".repeat(25_000));
+    let uses = r##"<use href="#long"/>"##;
+    let count = MAX_PATH_BYTES / path.len();
+    let input = |count| format!(r#"<svg><defs><path id="long" d="{path}"/></defs>{}</svg>"#, uses.repeat(count));
+    assert!(read_svg(&input(1)).unwrap().elements.is_empty());
+    assert_eq!(read_svg(&input(count + 1)), Err(SvgReadError::PathWorkLimit));
+}
+
+#[test]
+fn foreign_namespaces_are_silent() {
+    let shapes = read_mm(
+        r#"<sodipodi:namedview xmlns:sodipodi="http://sodipodi.sourceforge.net/DTD/sodipodi-0.dtd"/>
+           <alien:line xmlns:alien="urn:example" x2="100"/>
+           <line x2="5"/>"#,
+    );
+    assert_eq!(shapes.elements.len(), 1);
+    assert_eq!(shapes.message(), None);
+}
+
+#[test]
+fn malformed_shapes_leave_neither_partial_geometry_nor_bounds() {
+    for bad in [
+        "<path d='L0 0'/>",
+        "<path d='M-500 -500 L-400 -400 L1' fill='red'/>",
+        "<path d='M0 0 Z 1 2'/>",
+        "<path d='M0 0 A1 1 0 2 0 1 1'/>",
+        "<path d='M0 0 L1e+ 2'/>",
+        "<polyline points='-500,-500 -400,-400 3'/>",
+        "<line transform='skewX(1 2)'/>",
+        "<rect width='-1'/>",
+    ] {
+        let shapes = read_mm(&format!("<line x1='8' y1='17' x2='10' y2='18'/>{bad}<line x1='10' y1='18' x2='12' y2='19'/>"));
+        assert_eq!(shapes.elements.len(), 2, "{bad}");
+        assert_eq!(shapes.skipped, SvgSkipped { other: 1, ..SvgSkipped::default() }, "{bad}");
+        endpoints(&shapes.elements[0], (0.0, 2.0), (2.0, 1.0));
+        endpoints(&shapes.elements[1], (2.0, 1.0), (4.0, 0.0));
+    }
+}
+
+#[test]
+fn visible_ignored_clipping_is_reported_without_trimming_the_outline() {
+    let shapes = read_mm(
+        r#"<defs><clipPath id="clip"><rect width="1" height="1"/></clipPath></defs>
+           <g clip-path="url(#clip)"><line x2="10" style="clip-path: none"/></g>
+           <line class="clipped" y1="2" x2="10" y2="2"/>
+           <style>.clipped { clip-path: url(#clip) }</style>"#,
+    );
+    assert_eq!(shapes.elements.len(), 2);
+    endpoints(&shapes.elements[0], (0.0, 2.0), (10.0, 2.0));
+    assert_eq!(shapes.message().as_deref(), Some("Clipping was ignored."));
+    let hidden = read_mm(r#"<g clip-path="url(#clip)" display="none"><line x2="10"/></g>"#);
+    assert_eq!(hidden.message(), None);
+    let css_only = read_mm(r#"<style>line { clip-path: url(#clip) }</style><line x2="10"/>"#);
+    assert_eq!(css_only.message().as_deref(), Some("Clipping was ignored."));
+    let inline = read_mm(r#"<line x2="10" style="clip-path: url(#clip)"/>"#);
+    assert_eq!(inline.message().as_deref(), Some("Clipping was ignored."));
 }
 
 #[test]

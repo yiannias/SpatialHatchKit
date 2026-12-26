@@ -10,8 +10,25 @@ use super::{
 
 const REQUEST_KEY: &str = "hatch_kit_pattern_editor_paste_request";
 const VIEWPORT_KEY: &str = "hatch_kit_pattern_editor_paste_viewport";
+const REQUEST_LIFETIME_PASSES: u64 = 2;
 pub(super) const READ_ONLY: &str = "This pattern cannot be edited. The shapes were not pasted.";
 pub(super) const RESULT_PREFIX: &str = "Pasted shapes.";
+
+#[derive(Clone, Copy)]
+struct EditorRender {
+    viewport: egui::ViewportId,
+    frame: u64,
+    session: u64,
+}
+
+#[derive(Clone)]
+struct PendingPaste {
+    shapes: Arc<Vec<TileElement>>,
+    viewport: egui::ViewportId,
+    pass: u64,
+    during_editor: Option<EditorRender>,
+    session: Option<u64>,
+}
 
 /// Hands shapes to the open editor for placement on its next frame.
 ///
@@ -21,30 +38,57 @@ pub fn paste_into_tile(ctx: &egui::Context, shapes: Vec<TileElement>) {
     if shapes.is_empty() {
         return;
     }
-    let viewport = ctx.data_mut(|data| {
-        data.insert_temp(egui::Id::unique(REQUEST_KEY), Arc::new(shapes));
-        data.get_temp::<(egui::ViewportId, u64)>(egui::Id::unique(VIEWPORT_KEY))
-            .map(|(viewport, _)| viewport)
+    let viewport = ctx.viewport_id();
+    let frame = ctx.cumulative_frame_nr();
+    let pass = ctx.cumulative_pass_nr();
+    let editor = ctx.data_mut(|data| {
+        let editor = data.get_temp::<EditorRender>(egui::Id::unique(VIEWPORT_KEY));
+        data.insert_temp(egui::Id::unique(REQUEST_KEY), PendingPaste {
+            shapes: Arc::new(shapes),
+            viewport,
+            pass,
+            during_editor: editor.filter(|editor| editor.viewport == viewport && editor.frame == frame),
+            session: editor.map(|editor| editor.session),
+        });
+        editor
     });
-    ctx.request_repaint_of(viewport.unwrap_or_else(|| ctx.viewport_id()));
+    ctx.request_repaint_of(editor.map_or(viewport, |editor| editor.viewport));
 }
 
-pub(super) fn take_request(ctx: &egui::Context) -> Option<Arc<Vec<TileElement>>> {
-    let viewport = ctx.viewport_id();
-    let stamp = (viewport, ctx.cumulative_frame_nr());
-    ctx.data_mut(|data| {
+pub(super) fn take_request(ctx: &egui::Context, session: u64) -> Option<Arc<Vec<TileElement>>> {
+    let render = EditorRender { viewport: ctx.viewport_id(), frame: ctx.cumulative_frame_nr(), session };
+    let request = ctx.data_mut(|data| {
         let viewport_key = egui::Id::unique(VIEWPORT_KEY);
-        if data.get_temp::<(egui::ViewportId, u64)>(viewport_key) == Some(stamp) {
+        if data.get_temp::<EditorRender>(viewport_key).is_some_and(|last| {
+            last.viewport == render.viewport && last.frame == render.frame
+        }) {
             // A second layout pass must not pick up a request posted by a
             // host callback during the first pass.
             return None;
         }
-        data.insert_temp(viewport_key, stamp);
+        data.insert_temp(viewport_key, render);
         let id = egui::Id::unique(REQUEST_KEY);
-        let shapes = data.get_temp::<Arc<Vec<TileElement>>>(id);
-        data.remove::<Arc<Vec<TileElement>>>(id);
-        shapes
-    })
+        let request = data.get_temp::<PendingPaste>(id);
+        data.remove::<PendingPaste>(id);
+        request
+    })?;
+    if request.session.is_some_and(|target| target != session) {
+        return None;
+    }
+    let elapsed = ctx.cumulative_pass_nr_for(request.viewport).saturating_sub(request.pass);
+    // Layout passes in the editor's own frame still leave callbacks one
+    // chance to reach that editor on the next frame.
+    let next_editor_frame = request.during_editor.is_some_and(|posted| {
+        posted.viewport == render.viewport && posted.frame.saturating_add(1) == render.frame
+    });
+    (elapsed < REQUEST_LIFETIME_PASSES || next_editor_frame).then_some(request.shapes)
+}
+
+pub(super) fn clear_request(ctx: &egui::Context) {
+    ctx.data_mut(|data| {
+        data.remove::<PendingPaste>(egui::Id::unique(REQUEST_KEY));
+        data.remove::<EditorRender>(egui::Id::unique(VIEWPORT_KEY));
+    });
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -165,7 +209,7 @@ impl PasteShape {
 enum Stage {
     ChooseSize,
     Place,
-    GrowTo(f64, f64),
+    GrowTo { width: f64, height: f64, fit_pending: bool },
 }
 
 #[derive(Clone, Copy)]
@@ -183,14 +227,6 @@ pub(super) struct PastePlacement {
     size: (f64, f64),
     stage: Stage,
     invalid: usize,
-}
-
-#[derive(Clone, Copy)]
-pub(super) struct GrowthView {
-    pub tile_rect: egui::Rect,
-    pub outline: egui::Rect,
-    pub zoom: f32,
-    pub pan: egui::Vec2,
 }
 
 impl PatternEditorState {
@@ -283,7 +319,7 @@ impl PatternEditorState {
                     self.error = Some("The tile cannot grow to that size.".into());
                     return;
                 }
-                paste.stage = Stage::GrowTo(w, h);
+                paste.stage = Stage::GrowTo { width: w, height: h, fit_pending: true };
             }
             ResizeChoice::Cancel => {
                 self.cancel_paste();
@@ -291,32 +327,40 @@ impl PatternEditorState {
         }
     }
 
-    pub(super) fn paste_growth_view(&self, bounds: egui::Rect, current: egui::Rect) -> Option<GrowthView> {
-        let (w, h) = self.paste_growth_size()?;
-        let outline = egui::Rect::from_min_max(
-            egui::pos2(current.left(), current.bottom() - (h / self.tile.height) as f32 * current.height()),
-            egui::pos2(current.left() + (w / self.tile.width) as f32 * current.width(), current.bottom()),
-        );
-        let fitted = fitted_tile_rect(bounds, w, h, 1.0, egui::Vec2::ZERO);
-        if bounds.contains_rect(outline) {
-            let zoom = outline.width().max(outline.height()) / fitted.width().max(fitted.height());
-            return Some(GrowthView {
-                tile_rect: current,
-                outline,
-                zoom,
-                pan: outline.center() - bounds.center(),
-            });
+    pub(super) fn fit_paste_growth(&mut self, bounds: egui::Rect, current: egui::Rect) -> egui::Rect {
+        let Some(paste) = &mut self.paste else {
+            return current;
+        };
+        let Stage::GrowTo { width, height, fit_pending } = &mut paste.stage else {
+            return current;
+        };
+        if !std::mem::take(fit_pending) {
+            return current;
         }
-        let tile_rect = egui::Rect::from_min_max(
-            egui::pos2(fitted.left(), fitted.bottom() - (self.tile.height / h) as f32 * fitted.height()),
-            egui::pos2(fitted.left() + (self.tile.width / w) as f32 * fitted.width(), fitted.bottom()),
-        );
-        Some(GrowthView { tile_rect, outline: fitted, zoom: 1.0, pan: egui::Vec2::ZERO })
+        let (w, h) = (*width, *height);
+        if bounds.contains_rect(growth_outline(current, (self.tile.width, self.tile.height), (w, h))) {
+            return current;
+        }
+        let fitted = fitted_tile_rect(bounds, w, h, 1.0, egui::Vec2::ZERO);
+        let tile_rect = growth_outline(fitted, (w, h), (self.tile.width, self.tile.height));
+        self.rebase_paste_view(bounds, tile_rect);
+        tile_rect
+    }
+
+    pub(super) fn paste_growth_outline(&self, current: egui::Rect) -> Option<egui::Rect> {
+        let size = self.paste_growth_size()?;
+        Some(growth_outline(current, (self.tile.width, self.tile.height), size))
+    }
+
+    pub(super) fn rebase_paste_view(&mut self, bounds: egui::Rect, tile_rect: egui::Rect) {
+        let fitted = fitted_tile_rect(bounds, self.tile.width, self.tile.height, 1.0, egui::Vec2::ZERO);
+        self.tile_zoom = tile_rect.width().max(tile_rect.height()) / fitted.width().max(fitted.height());
+        self.tile_pan = tile_rect.center() - bounds.center();
     }
 
     pub(super) fn paste_growth_size(&self) -> Option<(f64, f64)> {
         match self.paste.as_ref()?.stage {
-            Stage::GrowTo(w, h) => Some((w, h)),
+            Stage::GrowTo { width, height, .. } => Some((width, height)),
             _ => None,
         }
     }
@@ -373,11 +417,11 @@ impl PatternEditorState {
         };
         let at = self.assist_point(point);
         let mut tile = self.tile.clone();
-        let growth = if let Stage::GrowTo(w, h) = paste.stage {
+        let growth = if let Stage::GrowTo { width, height, .. } = paste.stage {
             // Growth at the top and right leaves all existing coordinates and
             // styles intact. The candidate is only swapped in on success.
-            tile.width = w;
-            tile.height = h;
+            tile.width = width;
+            tile.height = height;
             true
         } else {
             false
@@ -430,4 +474,11 @@ impl PatternEditorState {
         );
         self.record_step();
     }
+}
+
+fn growth_outline(rect: egui::Rect, from: (f64, f64), to: (f64, f64)) -> egui::Rect {
+    egui::Rect::from_min_max(
+        egui::pos2(rect.left(), rect.bottom() - (to.1 / from.1) as f32 * rect.height()),
+        egui::pos2(rect.left() + (to.0 / from.0) as f32 * rect.width(), rect.bottom()),
+    )
 }
