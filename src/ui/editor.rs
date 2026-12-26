@@ -4270,6 +4270,7 @@ impl PatternEditorState {
         };
         let x_color = cursor_look_color(ui, surface, look.x);
         let y_color = cursor_look_color(ui, surface, look.y);
+        let pick_box_color = cursor_look_color(ui, surface, look.pick_box_color);
         // On the snapped point when a snap holds the cursor, as the drawn
         // line is. A pickbox asks for objects, so its cursor stays raw.
         let pos = if self.wants_pickbox() {
@@ -4328,7 +4329,7 @@ impl PatternEditorState {
             cursor_painter.rect_stroke(
                 box_rect,
                 0.0,
-                egui::Stroke::new(1.0, x_color),
+                egui::Stroke::new(1.0, pick_box_color),
                 egui::StrokeKind::Middle,
             );
         };
@@ -13230,6 +13231,7 @@ mod existing_pattern_tests {
             pick_box: 4.0,
             x,
             y,
+            pick_box_color: x,
         };
         let host = look_host(Some(look));
         let ctx = egui::Context::default();
@@ -13318,6 +13320,7 @@ mod existing_pattern_tests {
             pick_box: 4.0,
             x,
             y,
+            pick_box_color: x,
         };
         let host = look_host(Some(look));
 
@@ -13570,6 +13573,42 @@ mod existing_pattern_tests {
     }
 
     #[test]
+    fn cursor_look_uses_independent_colors_for_lines_and_pick_box() {
+        let ctx = egui::Context::default();
+        ctx.set_pixels_per_point(1.0);
+        let canvas = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 500.0));
+        let x = egui::Color32::from_rgb(220, 30, 40);
+        let y = egui::Color32::from_rgb(20, 210, 60);
+        let pick_box_color = egui::Color32::from_rgb(40, 90, 230);
+        let look = CursorLook {
+            size_percent: 50.0,
+            pick_box: 4.0,
+            x,
+            y,
+            pick_box_color,
+        };
+        let host = LookHost {
+            lines: test_lines(),
+            look: Some(look),
+            surface: egui::Color32::from_gray(30),
+        };
+        let mut state = plain_state();
+        state.set_tool(PatternEditorTool::Select);
+        let out = look_canvas_output(&ctx, &mut state, &host, canvas, canvas.center());
+        let (x_lines, y_lines, _) = cursor_parts(&out, x, y);
+        let pick_boxes = flat_shapes(&out)
+            .into_iter()
+            .filter(|shape| {
+                matches!(shape, egui::Shape::Rect(rect) if rect.stroke.width == 1.0 && rect.stroke.color == pick_box_color)
+            })
+            .count();
+        out.drop_without_applying_deltas();
+        assert_eq!(x_lines.len(), 2, "horizontal line keeps its own color");
+        assert_eq!(y_lines.len(), 2, "vertical line keeps its own color");
+        assert_eq!(pick_boxes, 1, "pick box uses its own color");
+    }
+
+    #[test]
     fn cursor_look_pick_reach_is_what_its_box_touches() {
         let ctx = egui::Context::default();
         ctx.set_pixels_per_point(1.0);
@@ -13581,6 +13620,7 @@ mod existing_pattern_tests {
             pick_box: 30.0,
             x,
             y,
+            pick_box_color: x,
         };
         let small_look = CursorLook {
             pick_box: 1.0,
@@ -13648,13 +13688,15 @@ mod existing_pattern_tests {
         let canvas = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 500.0));
         let at = canvas.center();
         let surface = egui::Color32::from_gray(30);
-        let x = egui::Color32::from_gray(77);
+        let x = egui::Color32::from_rgb(0xE1, 0x22, 0x33);
         let y = egui::Color32::from_gray(78);
+        let pick_box_color = egui::Color32::from_gray(77);
         let look = CursorLook {
             size_percent: 50.0,
             pick_box: 4.0,
             x,
             y,
+            pick_box_color,
         };
         let host = LookHost {
             lines: test_lines(),
@@ -13675,14 +13717,21 @@ mod existing_pattern_tests {
         let out = look_canvas_output(&ctx, &mut state, &host, canvas, at);
         let icon = out.platform_output.cursor_icon;
         let mut tone_lines = 0;
+        let mut kept_x_lines = 0;
         let mut kept_lines = 0;
         let mut tone_boxes = 0;
+        let mut original_pick_box_color = 0;
         for shape in flat_shapes(&out) {
             match shape {
                 egui::Shape::LineSegment { stroke, .. }
                     if stroke.width == 1.0 && stroke.color == tone =>
                 {
                     tone_lines += 1;
+                }
+                egui::Shape::LineSegment { stroke, .. }
+                    if stroke.width == 1.0 && stroke.color == x =>
+                {
+                    kept_x_lines += 1;
                 }
                 egui::Shape::LineSegment { stroke, .. }
                     if stroke.width == 1.0 && stroke.color == y =>
@@ -13694,22 +13743,27 @@ mod existing_pattern_tests {
                 {
                     tone_boxes += 1;
                 }
+                egui::Shape::Rect(rect)
+                    if rect.stroke.width == 1.0 && rect.stroke.color == pick_box_color =>
+                {
+                    original_pick_box_color += 1;
+                }
                 _ => {}
             }
         }
-        let (wrong_x, _, _) = cursor_parts(&out, x, x);
         out.drop_without_applying_deltas();
         assert_eq!(icon, egui::CursorIcon::None);
-        assert_eq!(
-            tone_lines, 2,
-            "both horizontal halves use the fallback tone"
-        );
+        assert_eq!(tone_lines, 0, "visible horizontal line color is kept");
+        assert_eq!(kept_x_lines, 2, "both horizontal halves keep their color");
         assert_eq!(
             kept_lines, 2,
             "both vertical halves keep their visible color"
         );
-        assert_eq!(tone_boxes, 1, "the box uses the horizontal color's tone");
-        assert!(wrong_x.is_empty(), "the hard-to-see x color is not used");
+        assert_eq!(tone_boxes, 1, "the low-contrast box uses the fallback tone");
+        assert_eq!(
+            original_pick_box_color, 0,
+            "the low-contrast color is not used"
+        );
     }
 
     #[test]
@@ -13973,6 +14027,7 @@ mod existing_pattern_tests {
             pick_box: 4.0,
             x,
             y,
+            pick_box_color: x,
         };
         let host = look_host(Some(look));
         let mut state = plain_state();

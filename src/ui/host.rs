@@ -128,10 +128,12 @@ pub struct CursorLook {
     /// Half-width of the pick box in pixels. The box is `2 * pick_box + 1`
     /// across.
     pub pick_box: f32,
-    /// Color of the horizontal crosshair line and the pick box.
+    /// Color of the horizontal crosshair line.
     pub x: egui::Color32,
     /// Color of the vertical crosshair line.
     pub y: egui::Color32,
+    /// Color of the pick box.
+    pub pick_box_color: egui::Color32,
 }
 
 /// The colors the hatch list and editor paint with, already resolved for the
