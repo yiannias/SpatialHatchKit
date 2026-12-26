@@ -335,17 +335,23 @@ impl LibraryTree<'_> {
                         let patterns = folder
                             .patterns
                             .iter()
-                            .filter(|pattern| self.query.pattern(pattern))
-                            .map(|pattern| Card {
-                                data: &pattern.data,
-                                title: &pattern.title,
+                            .enumerate()
+                            .filter(|(_, pattern)| self.query.pattern(pattern))
+                            .map(|(index, pattern)| {
+                                (
+                                    index,
+                                    Card {
+                                        data: &pattern.data,
+                                        title: &pattern.title,
+                                    },
+                                )
                             });
                         sidebar_patterns(
                             ui,
                             patterns,
                             self.mode,
                             self.scale,
-                            true,
+                            Some(&folder.patterns),
                             paint_picture_at_height,
                             |name| pattern_selected(self.state, path, name),
                             |rect| children.push(rect),
@@ -377,13 +383,16 @@ pub(super) fn drawing_section(
 ) -> Option<String> {
     sidebar_patterns(
         ui,
-        patterns.iter().map(|&data| Card {
-            data,
-            title: &data.name,
-        }),
+        patterns
+            .iter()
+            .map(|&data| Card {
+                data,
+                title: &data.name,
+            })
+            .enumerate(),
         mode,
         scale,
-        false,
+        None,
         |ui, rect, data, _| {
             super::drawing_patterns::paint_picture(
                 ui.painter(),
@@ -404,10 +413,10 @@ struct Card<'a> {
 
 fn sidebar_patterns<'a>(
     ui: &mut Ui,
-    patterns: impl Iterator<Item = Card<'a>>,
+    patterns: impl Iterator<Item = (usize, Card<'a>)>,
     mode: StyleListMode,
     scale: f32,
-    share_scale: bool,
+    folder_patterns: Option<&[LibraryPattern]>,
     paint: impl Fn(&Ui, Rect, &FillPatternDefData, Option<f64>),
     selected: impl Fn(&str) -> bool,
     mut child_rect: impl FnMut(Rect),
@@ -416,12 +425,12 @@ fn sidebar_patterns<'a>(
     if mode == StyleListMode::Thumbnails {
         ui.spacing_mut().item_spacing.y = 0.0;
         let grid = WideTiles::new(ui, scale, PICTURE_HEIGHT);
-        let patterns: Vec<_> = patterns.collect();
-        let fit = share_scale.then(|| {
+        let fit = folder_patterns.map(|folder| {
+            // The search changes which cards are drawn, not their scale.
             let size = grid.picture_rect(grid.cell_rect(Rect::ZERO, 0)).size();
-            grid_heights(ui, size, patterns.iter().map(|card| card.data))
+            grid_heights(ui, size, folder.iter().map(|pattern| &pattern.data))
         });
-        let mut patterns = patterns.into_iter().enumerate().peekable();
+        let mut patterns = patterns.peekable();
         while patterns.peek().is_some() {
             let band = grid.allocate_row(ui);
             child_rect(band);
@@ -457,7 +466,7 @@ fn sidebar_patterns<'a>(
         }
     } else {
         let size = egui::vec2(ui.available_width(), manager_window::LIST_ROW * scale);
-        for card in patterns {
+        for (_, card) in patterns {
             let rect = Rect::from_min_size(ui.next_widget_position(), size);
             child_rect(rect);
             if !ui.is_rect_visible(rect) {
@@ -1438,6 +1447,60 @@ mod tests {
     }
 
     #[test]
+    fn filtering_a_folder_reuses_the_picture_key_from_the_full_grid() {
+        let ctx = egui::Context::default();
+        let mut folder = folder("Bricks", &[], vec![]);
+        for (name, spacing) in [("Keep this", 2.0), ("Another", 2.5), ("Also hidden", 3.0)] {
+            let mut entry = pattern(name);
+            entry
+                .data
+                .def
+                .lines
+                .push(crate::model::fill::FillPatternLine {
+                    angle: 0.0,
+                    origin: Coordinate::new(0.0, 0.0),
+                    offset: Coordinate::new(0.0, spacing),
+                    dash_lengths: Vec::new(),
+                });
+            folder.patterns.push(entry);
+        }
+        let mut state = State::default();
+        state.toggle(&["Bricks".into()], &Query::new(""));
+        let mut draw = |search| {
+            let mut key = None;
+            ctx.run_ui(egui::RawInput::default(), |ui| {
+                ui.set_width(320.0);
+                section(
+                    ui,
+                    &mut state,
+                    std::slice::from_ref(&folder),
+                    &Query::new(search),
+                    StyleListMode::Thumbnails,
+                    1.0,
+                );
+                // Inspect the same key the worker would receive, without
+                // starting it or waiting for the asynchronous picture.
+                key = tile_cache(ui)
+                    .lock()
+                    .unwrap()
+                    .waiting
+                    .take()
+                    .map(|(key, _, _)| key);
+            })
+            .drop_without_applying_deltas();
+            key.expect("first visible card queued a picture")
+        };
+        let all = draw("");
+        let filtered = draw("Keep");
+        assert_eq!(all.checksum, folder.patterns[0].data.content_checksum());
+        assert_eq!(all.grid_height, Some(12.5_f64.to_bits()));
+        assert!(
+            all == filtered,
+            "the matching card must reuse the same cached picture"
+        );
+    }
+
+    #[test]
     fn a_grid_fit_that_exceeds_the_segment_budget_uses_the_own_fit() {
         let def = crate::model::fill::FillPatternDef {
             lines: vec![crate::model::fill::FillPatternLine {
@@ -1796,13 +1859,16 @@ mod tests {
                 ui.set_width(300.0);
                 sidebar_patterns(
                     ui,
-                    samples.iter().map(|data| Card {
-                        data,
-                        title: &data.name,
-                    }),
+                    samples
+                        .iter()
+                        .map(|data| Card {
+                            data,
+                            title: &data.name,
+                        })
+                        .enumerate(),
                     mode,
                     1.0,
-                    false,
+                    None,
                     |_, rect, _, _| pictures.borrow_mut().push(rect),
                     |_| false,
                     |rect| children.push(rect),
@@ -1856,13 +1922,16 @@ mod tests {
                     ui.set_width(300.0);
                     clicked = sidebar_patterns(
                         ui,
-                        samples.iter().map(|data| Card {
-                            data,
-                            title: &data.name,
-                        }),
+                        samples
+                            .iter()
+                            .map(|data| Card {
+                                data,
+                                title: &data.name,
+                            })
+                            .enumerate(),
                         StyleListMode::Thumbnails,
                         1.0,
-                        false,
+                        None,
                         |_, rect, data, _| pictures.borrow_mut().push((data.name.clone(), rect)),
                         |_| false,
                         |_| {},

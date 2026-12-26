@@ -774,12 +774,7 @@ pub(super) fn show(
                     editor.name = new;
                 } else {
                     kit::confirm_rename(&ctx, RENAME_KEY, &old, &new);
-                    if input
-                        .selected
-                        .is_some_and(|name| name.eq_ignore_ascii_case(&old))
-                    {
-                        editor.follow_saved_rename(&old, &new);
-                    }
+                    editor.follow_saved_rename(&old, &new);
                     events.push(HatchEvent::Renamed { old, new });
                 }
             }

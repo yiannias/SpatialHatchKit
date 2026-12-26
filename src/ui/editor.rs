@@ -507,8 +507,8 @@ pub struct PatternEditorState {
     /// unsaved.
     submitted: Option<(String, PatternTile, f64)>,
     document_name: Option<String>,
-    // A host may adopt the renamed row in its open request on the next frame.
-    renamed_selection: Option<String>,
+    // The host may still send the old source name for a frame after a rename.
+    renamed_source: Option<RenamedSource>,
     selected: Vec<usize>,
     /// The element newly drawn and highlighted by `add_one`, while that
     /// highlight has not been replaced by the person's own selection.
@@ -822,7 +822,7 @@ impl PatternEditorState {
             saved: None,
             submitted: None,
             document_name: None,
-            renamed_selection: None,
+            renamed_source: None,
             selected: Vec::new(),
             selection_highlight: None,
             modify_selecting: false,
@@ -1173,7 +1173,6 @@ impl PatternEditorState {
     }
 
     pub(super) fn follow_saved_rename(&mut self, old: &str, new: &str) {
-        self.renamed_selection = Some(new.to_owned());
         if self
             .document_name
             .as_deref()
@@ -5264,6 +5263,32 @@ fn drawn_layout_id() -> egui::Id {
     egui::Id::unique("hatch_editor_drawn_layout")
 }
 
+#[derive(Clone, Debug)]
+struct RenamedSource {
+    previous_key: String,
+    name: String,
+    copy: bool,
+}
+
+impl RenamedSource {
+    fn matches(&self, request: &HatchEditorRequest) -> bool {
+        self.copy == request.copy
+            && request
+                .editing
+                .as_deref()
+                .is_some_and(|name| name.eq_ignore_ascii_case(&self.name))
+    }
+}
+
+fn editor_session_key(source: Option<&str>, copy: bool) -> String {
+    // A copy of X is a different session from editing X in place.
+    match (source, copy) {
+        (Some(name), true) => format!("copy:{name}"),
+        (Some(name), false) => name.to_owned(),
+        (None, _) => "<new>".to_owned(),
+    }
+}
+
 fn render_viewport_impl(
     ui: &mut egui::Ui,
     req: &HatchEditorRequest,
@@ -5273,24 +5298,17 @@ fn render_viewport_impl(
     saved_zoom: f32,
 ) -> HatchViewportOutput {
     let ctx = ui.ctx().clone();
-    // A copy of X is a different session from editing X in place.
-    let session_key = match (req.editing.as_deref(), req.copy) {
-        (Some(name), true) => format!("copy:{name}"),
-        (Some(name), false) => name.to_string(),
-        (None, _) => "<new>".to_string(),
-    };
+    let request_key = editor_session_key(req.editing.as_deref(), req.copy);
     let existing = req.editing.as_deref().and_then(|name| catalog.find(name));
     let source_tile = existing.and_then(|pattern| pattern.source_tile.as_ref());
     let mut state = ctx
         .data(|data| data.get_temp::<(String, PatternEditorState)>(egui::Id::unique(SESSION_ID)))
         .filter(|(key, state)| {
-            *key == session_key
-                || (!req.copy
-                    && req
-                        .editing
-                        .as_deref()
-                        .zip(state.renamed_selection.as_deref())
-                        .is_some_and(|(request, renamed)| request.eq_ignore_ascii_case(renamed)))
+            *key == request_key
+                || state.renamed_source.as_ref().is_some_and(|source| {
+                    source.matches(req)
+                        || (source.copy == req.copy && source.previous_key == request_key)
+                })
         })
         .map(|(_, state)| state)
         .unwrap_or_else(|| {
@@ -5373,6 +5391,13 @@ fn render_viewport_impl(
             state.mark_saved();
             state
         });
+    if state
+        .renamed_source
+        .as_ref()
+        .is_some_and(|source| source.matches(req))
+    {
+        state.renamed_source = None;
+    }
     let mut events: Vec<HatchEvent> = Vec::new();
     events.extend(state.finish_ok());
     let result_id = pat_export_result_id(state.session_id);
@@ -5384,11 +5409,15 @@ fn render_viewport_impl(
     }
     // Which list row is highlighted: the pattern being edited in place, or an
     // unsaved New/Copy draft shown as a last row.
-    let in_place = req.editing.as_deref().filter(|_| !req.copy);
+    let source = state
+        .renamed_source
+        .as_ref()
+        .map(|source| source.name.as_str())
+        .or(req.editing.as_deref());
+    let in_place = source.filter(|_| !req.copy);
     let selected_row = state
         .document_name
         .clone()
-        .or_else(|| state.renamed_selection.clone())
         .or_else(|| in_place.map(str::to_owned));
     let draft_row = (state.document_name.is_none() && (req.editing.is_none() || req.copy))
         .then(|| state.name.clone());
@@ -5605,6 +5634,27 @@ fn render_viewport_impl(
     if events.iter().any(|event| matches!(event, HatchEvent::SaveLibraryCopy { .. })) {
         super::list::library_copy_sent(&ctx, state.session_id());
     }
+    // A saved copy has its own document name, but the request may still name
+    // the original. Follow renames of that source without rebuilding the draft.
+    for event in &events {
+        if let HatchEvent::Renamed { old, new } = event {
+            let source = state
+                .renamed_source
+                .as_ref()
+                .map(|source| source.name.as_str())
+                .or(req.editing.as_deref());
+            if source.is_some_and(|name| name.eq_ignore_ascii_case(old)) {
+                state.renamed_source = Some(RenamedSource {
+                    previous_key: request_key.clone(),
+                    name: new.clone(),
+                    copy: req.copy,
+                });
+            }
+        }
+    }
+    let session_key = state.renamed_source.as_ref().map_or(request_key, |source| {
+        editor_session_key(Some(&source.name), source.copy)
+    });
     ctx.data_mut(|data| data.insert_temp(egui::Id::unique(SESSION_ID), (session_key, state)));
     wake_for_events(&ctx, &events);
     HatchViewportOutput { events, zoom }
@@ -9334,6 +9384,182 @@ mod existing_pattern_tests {
                 assert_eq!(current.is_dirty(), dirty);
             }
         }
+    }
+
+    fn rename_source_from_row(
+        ctx: &egui::Context,
+        req: &HatchEditorRequest,
+        library: &TestCatalog,
+        time: &mut f64,
+        host: &NativeListHost,
+        old: &str,
+        new: &str,
+    ) {
+        use crate::ui::{MenuAction, reply_to_pattern_menu};
+
+        let mut frame = |events| frame_with_host(ctx, req, library, time, events, host);
+        let (out, _) = frame(vec![]);
+        let list = drawn(ctx).parts.list;
+        let at = text_rows(&out)
+            .iter()
+            .find_map(|(text, rect, _)| {
+                (text == old && list.contains(rect.center())).then_some(rect.center())
+            })
+            .expect("the saved source row is visible");
+        frame(vec![egui::Event::PointerMoved(at)]);
+        for pressed in [true, false] {
+            frame(vec![egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Secondary,
+                pressed,
+                modifiers: Default::default(),
+            }]);
+        }
+        let menu = host
+            .menu
+            .borrow_mut()
+            .take()
+            .expect("the source row offered a native menu");
+        assert_eq!(menu.row, old);
+        assert!(reply_to_pattern_menu(
+            ctx,
+            menu.id(),
+            Some(MenuAction::Rename)
+        ));
+        frame(vec![]);
+        frame(vec![]);
+        frame(vec![egui::Event::Text(new.into())]);
+        let (_, mut events) = frame(vec![key_event(egui::Key::Enter, true)]);
+        let (_, after) = frame(vec![key_event(egui::Key::Enter, false)]);
+        events.extend(after);
+        assert_eq!(
+            events,
+            [HatchEvent::Renamed {
+                old: old.into(),
+                new: new.into()
+            }]
+        );
+    }
+
+    #[test]
+    fn renaming_the_source_keeps_the_unsaved_copy_open() {
+        let ctx = egui::Context::default();
+        let host = NativeListHost::default();
+        let mut library = library_with_tile();
+        let original = request_for(Some("Drawn Tile"), false);
+        let mut time = 0.0;
+        settle_list(&ctx, &original, &library, &mut time, 3);
+        let (out, _) = frame_with(&ctx, &original, &library, &mut time, vec![]);
+        let copy = text_center(&out, "Copy");
+        let asked = click_at(&ctx, &original, &library, &mut time, copy);
+        let [HatchEvent::Open(request)] = asked.as_slice() else {
+            panic!("Copy must open a copy request: {asked:?}");
+        };
+        assert!(request.copy);
+        for _ in 0..3 {
+            frame_with_host(&ctx, request, &library, &mut time, vec![], &host);
+        }
+        edit_open_state(&ctx, |state| state.tile = PatternTile::new_square(32.0));
+        let before = state(&ctx);
+        assert_eq!(before.name, "Drawn Tile copy");
+        assert!(before.is_dirty());
+
+        rename_source_from_row(
+            &ctx,
+            request,
+            &library,
+            &mut time,
+            &host,
+            "Drawn Tile",
+            "New source",
+        );
+        library.patterns[0].name = "New source".into();
+        let updated = request_for(Some("New source"), true);
+        for request in [request, &updated] {
+            let (_, events) = frame_with_host(&ctx, request, &library, &mut time, vec![], &host);
+            assert!(events.is_empty());
+            let current = state(&ctx);
+            assert_eq!(current.session_id(), before.session_id());
+            assert_eq!(current.document_name, None);
+            assert_eq!(current.name, before.name);
+            assert_eq!(current.tile, before.tile);
+            assert!(current.is_dirty());
+        }
+        let in_place = request_for(Some("New source"), false);
+        frame_with_host(&ctx, &in_place, &library, &mut time, vec![], &host);
+        assert_ne!(state(&ctx).session_id(), before.session_id());
+    }
+
+    #[test]
+    fn renaming_an_imported_source_keeps_edits_to_the_applied_copy() {
+        let ctx = egui::Context::default();
+        let host = NativeListHost::default();
+        let mut library = TestCatalog {
+            patterns: vec![hatch_entry("Imported")],
+            ..Default::default()
+        };
+        let original = request_for(Some("Imported"), false);
+        let mut time = 0.0;
+        settle_list(&ctx, &original, &library, &mut time, 3);
+        let opened = state(&ctx);
+        assert_eq!(opened.document_name, None);
+        assert_eq!(opened.name, "Imported copy");
+        let edited = library_with_tile().patterns.remove(0).source_tile.unwrap();
+        edit_open_state(&ctx, |state| state.tile = edited);
+        let (out, _) = frame_with(&ctx, &original, &library, &mut time, vec![]);
+        let apply = text_center(&out, "Apply");
+        let asked = click_at(&ctx, &original, &library, &mut time, apply);
+        let [
+            HatchEvent::Apply {
+                session_id,
+                editing,
+                name,
+                tile,
+                chord_tolerance_mm,
+            },
+        ] = asked.as_slice()
+        else {
+            panic!("Apply must save the imported pattern's copy: {asked:?}");
+        };
+        assert_eq!(editing, &None);
+        let mut saved_copy = hatch_entry(name);
+        saved_copy.source_tile = Some(tile.clone());
+        saved_copy.def = crate::model::editor::to_fill_pattern_def(tile, *chord_tolerance_mm);
+        library.patterns.push(saved_copy);
+        apply_result(
+            &ctx,
+            *session_id,
+            tile,
+            *chord_tolerance_mm,
+            Ok(name.clone()),
+        );
+        assert!(!state(&ctx).is_dirty());
+        edit_open_state(&ctx, |state| {
+            state.tile = PatternTile::new_rectangular(120.0, 44.0)
+        });
+        let before = state(&ctx);
+        assert!(before.is_dirty());
+
+        rename_source_from_row(
+            &ctx,
+            &original,
+            &library,
+            &mut time,
+            &host,
+            "Imported",
+            "Renamed import",
+        );
+        library.patterns[0].name = "Renamed import".into();
+        let updated = request_for(Some("Renamed import"), false);
+        let (_, events) = frame_with_host(&ctx, &updated, &library, &mut time, vec![], &host);
+        assert!(events.is_empty());
+        let current = state(&ctx);
+        assert_eq!(current.session_id(), before.session_id());
+        assert_eq!(current.document_name.as_deref(), Some("Imported copy"));
+        assert_eq!(current.name, before.name);
+        assert_eq!(current.saved, before.saved);
+        assert_eq!(current.tile, before.tile);
+        assert!(current.is_dirty());
     }
 
     /// A draft cannot take another pattern's name (any case), or none: the editor
