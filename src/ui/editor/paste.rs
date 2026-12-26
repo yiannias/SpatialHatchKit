@@ -1,10 +1,10 @@
 use std::{f64::consts::TAU, sync::Arc, time::Instant};
 
-use crate::model::editor::{BOUNDARY_EPSILON_MM, clip::clip_to_tile};
+use crate::model::editor::{BOUNDARY_EPSILON_MM, SvgShapes, clip::clip_to_tile};
 
 use super::{
     BOUNDARY_DOT_COLOR, BOUNDARY_DOT_DELAY, Coordinate, LINE_WIDTH, PatternEditorState,
-    PatternEditorTool, TileElement, TileUnitPreference, draw_element, fitted_tile_rect,
+    PatternEditorTool, PatternTile, TileElement, TileUnitPreference, draw_element, fitted_tile_rect,
     model_to_screen,
 };
 
@@ -23,11 +23,17 @@ struct EditorRender {
 
 #[derive(Clone)]
 struct PendingPaste {
-    shapes: Arc<Vec<TileElement>>,
+    contents: PasteRequest,
     viewport: egui::ViewportId,
     pass: u64,
     during_editor: Option<EditorRender>,
     session: Option<u64>,
+}
+
+#[derive(Clone)]
+pub(super) enum PasteRequest {
+    Shapes(Arc<Vec<TileElement>>),
+    Svg(Arc<SvgShapes>),
 }
 
 /// Hands shapes to the open editor for placement on its next frame.
@@ -35,27 +41,50 @@ struct PendingPaste {
 /// Coordinates are tile millimeters, with Y up and (0, 0) on the pointer.
 /// The latest nonempty request wins, including calls made while the editor draws.
 pub fn paste_into_tile(ctx: &egui::Context, shapes: Vec<TileElement>) {
-    if shapes.is_empty() {
-        return;
+    if !shapes.is_empty() {
+        queue_request(ctx, PasteRequest::Shapes(Arc::new(shapes)), true);
     }
+}
+
+pub(super) fn queue_clipboard_shapes(ctx: &egui::Context, shapes: Vec<TileElement>) {
+    if !shapes.is_empty() {
+        queue_request(ctx, PasteRequest::Shapes(Arc::new(shapes)), false);
+    }
+}
+
+pub(super) fn queue_svg(ctx: &egui::Context, shapes: SvgShapes) {
+    queue_request(ctx, PasteRequest::Svg(Arc::new(shapes)), false);
+}
+
+pub(super) fn has_request(ctx: &egui::Context) -> bool {
+    ctx.data(|data| data.get_temp::<PendingPaste>(egui::Id::unique(REQUEST_KEY)).is_some())
+}
+
+fn queue_request(ctx: &egui::Context, contents: PasteRequest, replace: bool) {
     let viewport = ctx.viewport_id();
     let frame = ctx.cumulative_frame_nr();
     let pass = ctx.cumulative_pass_nr();
-    let editor = ctx.data_mut(|data| {
+    let repaint = ctx.data_mut(|data| {
+        let key = egui::Id::unique(REQUEST_KEY);
+        if !replace && data.get_temp::<PendingPaste>(key).is_some() {
+            return None;
+        }
         let editor = data.get_temp::<EditorRender>(egui::Id::unique(VIEWPORT_KEY));
-        data.insert_temp(egui::Id::unique(REQUEST_KEY), PendingPaste {
-            shapes: Arc::new(shapes),
+        data.insert_temp(key, PendingPaste {
+            contents,
             viewport,
             pass,
             during_editor: editor.filter(|editor| editor.viewport == viewport && editor.frame == frame),
             session: editor.map(|editor| editor.session),
         });
-        editor
+        Some(editor.map_or(viewport, |editor| editor.viewport))
     });
-    ctx.request_repaint_of(editor.map_or(viewport, |editor| editor.viewport));
+    if let Some(viewport) = repaint {
+        ctx.request_repaint_of(viewport);
+    }
 }
 
-pub(super) fn take_request(ctx: &egui::Context, session: u64) -> Option<Arc<Vec<TileElement>>> {
+pub(super) fn take_request(ctx: &egui::Context, session: u64) -> Option<PasteRequest> {
     let render = EditorRender { viewport: ctx.viewport_id(), frame: ctx.cumulative_frame_nr(), session };
     let request = ctx.data_mut(|data| {
         let viewport_key = egui::Id::unique(VIEWPORT_KEY);
@@ -81,7 +110,7 @@ pub(super) fn take_request(ctx: &egui::Context, session: u64) -> Option<Arc<Vec<
     let next_editor_frame = request.during_editor.is_some_and(|posted| {
         posted.viewport == render.viewport && posted.frame.saturating_add(1) == render.frame
     });
-    (elapsed < REQUEST_LIFETIME_PASSES || next_editor_frame).then_some(request.shapes)
+    (elapsed < REQUEST_LIFETIME_PASSES || next_editor_frame).then_some(request.contents)
 }
 
 pub(super) fn clear_request(ctx: &egui::Context) {
@@ -227,9 +256,17 @@ pub(super) struct PastePlacement {
     size: (f64, f64),
     stage: Stage,
     invalid: usize,
+    pub import_message: Option<String>,
 }
 
 impl PatternEditorState {
+    pub(super) fn receive_paste(&mut self, request: PasteRequest) {
+        match request {
+            PasteRequest::Shapes(shapes) => self.begin_paste(shapes),
+            PasteRequest::Svg(shapes) => self.receive_svg(Arc::unwrap_or_clone(shapes)),
+        }
+    }
+
     pub(super) fn begin_paste(&mut self, shapes: Arc<Vec<TileElement>>) {
         if self.abandon_gesture() {
             self.after_history_jump();
@@ -262,7 +299,13 @@ impl PatternEditorState {
             Stage::Place
         };
         let invalid = count - shapes.len();
-        self.paste = Some(PastePlacement { shapes: Arc::new(shapes), size, stage, invalid });
+        self.paste = Some(PastePlacement {
+            shapes: Arc::new(shapes),
+            size,
+            stage,
+            invalid,
+            import_message: None,
+        });
     }
 
     pub(super) fn cancel_paste(&mut self) -> bool {
@@ -455,11 +498,29 @@ impl PatternEditorState {
             ));
             return;
         }
+        let result = (trimmed != 0 || outside != 0)
+            .then(|| format!("{RESULT_PREFIX} {trimmed} trimmed, {outside} left out."));
+        let message = match (result, paste.import_message.as_deref()) {
+            (Some(result), Some(import)) => Some(format!("{result} {import}")),
+            (Some(result), None) => Some(result),
+            (None, import) => import.map(str::to_owned),
+        };
+        self.finish_paste(tile, first, growth, message);
+    }
+
+    pub(super) fn finish_paste(
+        &mut self,
+        tile: PatternTile,
+        first: usize,
+        resized: bool,
+        message: Option<String>,
+    ) {
+        let end = tile.elements().len();
         self.tile = tile;
         self.paste = None;
         self.error = None;
-        if trimmed != 0 || outside != 0 {
-            self.note = Some(format!("{RESULT_PREFIX} {trimmed} trimmed, {outside} left out."));
+        if message.is_some() {
+            self.note = message;
         }
         self.selected = (first..end).collect();
         self.selection_highlight = None;
@@ -467,7 +528,7 @@ impl PatternEditorState {
         self.refresh_untileable_lines();
         let ready = Instant::now() + BOUNDARY_DOT_DELAY;
         let points = self.tile.boundary_points();
-        let keep = if growth { 0 } else { self.continuation_ready_at.len().min(points.len()) };
+        let keep = if resized { 0 } else { self.continuation_ready_at.len().min(points.len()) };
         self.continuation_ready_at.truncate(keep);
         self.continuation_ready_at.extend(
             points.iter().skip(keep).map(|point| point.is_continuation.then_some(ready)),

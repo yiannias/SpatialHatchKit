@@ -14,7 +14,7 @@ use style::{Paint, Styles};
 const SVG_NS: &str = "http://www.w3.org/2000/svg";
 const XLINK_NS: &str = "http://www.w3.org/1999/xlink";
 const MM_PER_PX: f64 = 25.4 / 96.0;
-const MAX_BYTES: usize = 5_000_000;
+pub(crate) const MAX_BYTES: usize = 5_000_000;
 const MAX_ELEMENTS: usize = 20_000;
 const MAX_DEPTH: usize = 128;
 const MAX_VISITS: usize = 1_000_000;

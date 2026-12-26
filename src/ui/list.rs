@@ -23,7 +23,9 @@
 //! [`delete_step`] below) tested without a window; the drawing code only feeds
 //! them clicks and renders what they say.
 
-use super::editor::{APPLY_FILL, PatternEditorState, PatternExport, SECONDARY_FILL, pill_button};
+use super::editor::{
+    APPLY_FILL, IMPORT_SVG_LABEL, PatternEditorState, PatternExport, SECONDARY_FILL, pill_button,
+};
 use crate::model::PatternUnit;
 use crate::model::catalog::{ImportChoice, PatternCatalog};
 use crate::model::editor::{parse_pat_comments, parse_pat_text};
@@ -46,6 +48,7 @@ use spatial_ui_kit::tooltips::ResponseTooltipExt;
 pub const LIST_SCALE: f32 = 0.72;
 
 const STATE_KEY: &str = "hatch_kit_pattern_list_state";
+pub(super) const IMPORT_SVG_ACTION: u32 = 4;
 /// Key of the list's in-place rename in the kit list widget.
 pub(super) const RENAME_KEY: &str = "hatch_pattern_list";
 /// How long a New / Copy waits for its draft before the pending rename is
@@ -507,6 +510,7 @@ pub(super) fn show(
         Copy,
         Delete,
         Import,
+        ImportSvg,
         Export(PatternExport),
     }
     let ask = std::cell::Cell::new(None::<Ask>);
@@ -527,14 +531,21 @@ pub(super) fn show(
                     .map(|&(format, enabled)| {
                         MenuItem::action(MenuAction::Extra(format as u32), format.label(), enabled)
                     })
+                    .chain(std::iter::once(MenuItem::action(
+                        MenuAction::Extra(IMPORT_SVG_ACTION),
+                        IMPORT_SVG_LABEL,
+                        can_export_row(row),
+                    )))
                     .collect(),
             },
         ]
     };
     let mut offer = |request: &kit::MenuRequest| host.show_pattern_menu(request);
-    let mut choose = |action, _: &str| {
+    let mut choose = |action, row: &str| {
         if action == 0 {
             ask.set(Some(Ask::New));
+        } else if action == IMPORT_SVG_ACTION && can_export_row(row) {
+            ask.set(Some(Ask::ImportSvg));
         } else if let Some(&(format, _)) =
             formats.iter().find(|&&(format, _)| format as u32 == action)
         {
@@ -846,10 +857,18 @@ pub(super) fn show(
             st.notice = None;
             import_from_file(&mut st, host, catalog);
         }
+        Some(Ask::ImportSvg) => {
+            if st.looking_at.is_none() && st.library.selection.is_none() {
+                editor.import_svg_file(&ctx);
+            }
+        }
         Some(Ask::Export(format)) => editor.export_format(&ctx, host, format),
         None => {}
     }
-    if let Some(export) = export_at.borrow_mut().take() {
+    if let Some(export) = export_at.borrow_mut().take()
+        && st.looking_at.is_none()
+        && st.library.selection.is_none()
+    {
         egui::Popup::menu(&export).show(|ui| editor.export_menu(ui, host));
     }
 
@@ -864,9 +883,7 @@ pub(super) fn show(
 ///
 /// The extension decides the reader: `.pat` is this crate's own dialect, so
 /// the kit reads it here; a DWG or SDB-exported SVG is the host's to parse
-/// -- the kit cannot decrypt an AutoCAD file and holds no general SVG
-/// parser, so hosts that can (and only they) offer those filters, and a
-/// chosen file without that wiring says so rather than failing silently.
+/// and only hosts that provide those list imports offer their filters.
 fn import_from_file(st: &mut ListState, host: &dyn HatchHost, catalog: &dyn PatternCatalog) {
     let mut dialog = rfd::FileDialog::new().add_filter("Hatch pattern", &["pat"]);
     if host.can_import_dwg() {

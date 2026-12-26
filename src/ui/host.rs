@@ -329,6 +329,13 @@ pub trait HatchHost {
     /// app that made it.
     fn pat_description(&self) -> &str;
 
+    /// Supplies clipboard geometry in tile millimeters, with Y up and
+    /// (0, 0) at the placement anchor. The editor asks once per paste
+    /// shortcut when it has no SVG text to import itself.
+    fn clipboard_shapes(&mut self) -> Option<Vec<crate::model::editor::TileElement>> {
+        None
+    }
+
     /// Whether the Line tool may move a free start point so that a line ending
     /// on an object snap runs at an angle the tile can repeat. Only applies
     /// with Polar on and Ortho off. The default keeps the start where it was
@@ -626,7 +633,8 @@ mod tests {
 
     #[test]
     fn default_host_methods() {
-        let host = host();
+        let mut host = host();
+        assert_eq!(host.clipboard_shapes(), None);
         let mut tile = PatternTile::new_square(10.0);
         tile.try_add(TileElement::Line {
             p0: Coordinate::new(0.0, 0.0),
