@@ -404,6 +404,15 @@ fn gallery<'a>(folder: &'a LibraryFolder, path: &mut FolderPath, out: &mut Vec<(
     }
 }
 
+fn gallery_columns(available: f32, gap: f32, scale: f32) -> (usize, f32, f32) {
+    let height = 114.0 * scale;
+    let original = ((available / (176.0 * scale)) as usize).clamp(1, 3);
+    let for_aspect = ((available + gap) / (2.0 * height + gap)).ceil() as usize;
+    let columns = original.max(for_aspect);
+    let width = ((available - gap * (columns - 1) as f32) / columns as f32).max(1.0);
+    (columns, width, height)
+}
+
 pub(super) enum ViewAction {
     Select(Selection),
     Save(FolderPath, String),
@@ -436,15 +445,14 @@ pub(super) fn show_view(
             ui.push_id(("hatch_library_gallery", visit), |ui| {
                 body.side(ui, |ui| {
                     let scale = spatial_ui_kit::theme::current_text_scale(ui);
-                    let columns = ((ui.available_width() / (176.0 * scale)) as usize).clamp(1, 3);
                     let gap = ui.spacing().item_spacing.x;
-                    let width = ((ui.available_width() - gap * (columns - 1) as f32) / columns as f32).max(1.0);
+                    let (columns, width, height) = gallery_columns(ui.available_width(), gap, scale);
                     let mut action = None;
                     for row in items.chunks(columns) {
                         ui.horizontal(|ui| {
                             for (folder, pattern) in row {
                                 let card = Card { data: &pattern.data, title: &pattern.title, size: Some(&pattern.size) };
-                                if let Some(name) = draw_card(ui, card, width, 114.0 * scale, &|_| false, paint_picture) {
+                                if let Some(name) = draw_card(ui, card, width, height, &|_| false, paint_picture) {
                                     action = Some(ViewAction::Select(Selection::Pattern(folder.clone(), name)));
                                 }
                             }
@@ -911,9 +919,23 @@ fn build_picture_at_scale(
     let mut neutral_segments = None;
     let neutral = Camera::default();
     let height = *base.get_or_init(|| {
-        let mut previous_height = geometry.widest_spacing();
+        // Sparse joints can repeat much farther apart than the continuous
+        // boards they cross. Leave enough screen room to see those boards.
+        let max_height = def.lines.iter().filter(|line| line.dash_lengths.is_empty())
+            .filter_map(|line| {
+                let (sin, cos) = line.angle.sin_cos();
+                let spacing = (line.offset.y() * cos - line.offset.x() * sin).abs();
+                (spacing.is_finite() && spacing > 1e-9).then_some(spacing)
+            })
+            .fold(f64::INFINITY, f64::min) * (f64::from(size.y) / 5.0);
+        let mut previous_height = geometry.widest_spacing().min(max_height);
+        let mut tested = None;
         for repeats in [5.0, 4.0, 3.0, 2.0, 1.0] {
-            let height = repeats * geometry.widest_spacing();
+            let height = (repeats * geometry.widest_spacing()).min(max_height);
+            if tested == Some(height) {
+                continue;
+            }
+            tested = Some(height);
             let (scale, corner, window) = window_at(neutral, height, margin_fraction);
             if let Some(segments) = geometry.segments(corner, window, 1.5 / scale, target) {
                 neutral_segments = Some(segments);
@@ -925,10 +947,13 @@ fn build_picture_at_scale(
             // The motif height shows three repeats. Keep the previous frame
             // whenever it already shows at least two.
             if previous_height < height * (2.0 / 3.0) {
-                let (scale, corner, window) = window_at(neutral, height, margin_fraction);
-                if let Some(segments) = geometry.segments(corner, window, 1.5 / scale, target) {
-                    neutral_segments = Some(segments);
-                    return height;
+                let height = height.min(max_height);
+                if height > previous_height {
+                    let (scale, corner, window) = window_at(neutral, height, margin_fraction);
+                    if let Some(segments) = geometry.segments(corner, window, 1.5 / scale, target) {
+                        neutral_segments = Some(segments);
+                        return height;
+                    }
                 }
             }
         }
@@ -970,6 +995,47 @@ mod tests {
     use crate::model::line_pattern::LinePattern;
     use crate::ui::{HatchEditorRequest, HatchEvent, HatchHost, HatchTheme, editor};
     use std::cell::Cell;
+
+    #[test]
+    fn strip_floor_opens_with_visible_board_spacing_at_each_picture_size() {
+        use crate::model::PatternUnit;
+        let parsed = crate::model::editor::parse_pat_text(concat!(
+            "*WOOD-STRIP-2-1-4\n",
+            "90,0,15.75,0,72,2.25,-15.75\n",
+            "90,-2,11.25,0,72,2.25,-15.75\n",
+            "0,0,0,0,2.25\n",
+        ));
+        let def = parsed.patterns[0].def.converted(PatternUnit::Inches, PatternUnit::Millimeters);
+        let board_spacing = 2.25 * 25.4;
+        for (size, margin, budget, ceiling) in [
+            (egui::vec2(64.0, 48.0), 0.0, TILE_BUDGET, TILE_CEILING),
+            (egui::vec2(220.0, 114.0), 0.0, TILE_BUDGET, TILE_CEILING),
+            (egui::vec2(950.0, 430.0), 0.35, DETAIL_BUDGET, DETAIL_CEILING),
+        ] {
+            let view = PictureView { size, camera: Camera::default() };
+            let base = OnceLock::new();
+            let picture = build_picture_at_scale(&def, view, budget, ceiling, margin, &base);
+            let spacing_points = board_spacing * f64::from(size.y) / base.get().unwrap();
+            assert!(spacing_points >= 5.0 - 0.001, "{size:?}: {spacing_points}");
+            assert!(picture.iter().filter(|[a, b]| (a.y - b.y).abs() < 0.001).count() >= 2);
+            assert!(picture.len() <= budget);
+        }
+    }
+
+    #[test]
+    fn a_wide_gallery_adds_columns_without_stretching_pictures() {
+        for scale in [0.75, 1.0, 1.5] {
+            let gap = 8.0 * scale;
+            for width in [320.0, 440.0, 600.0, 1050.0, 3072.0] {
+                let (columns, card_width, height) = gallery_columns(width, gap, scale);
+                let old_columns = ((width / (176.0 * scale)) as usize).clamp(1, 3);
+                assert!(columns >= old_columns);
+                assert!(card_width <= 2.0 * height + 0.001, "{width}, {scale}");
+                assert!(columns as f32 * card_width + (columns - 1) as f32 * gap <= width + 0.001);
+            }
+            assert!(gallery_columns(3072.0, gap, scale).0 > 3);
+        }
+    }
 
     fn pattern(name: &str) -> LibraryPattern {
         LibraryPattern {
