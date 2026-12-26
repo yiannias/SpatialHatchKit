@@ -97,41 +97,16 @@ impl TileElement {
             TileElement::Spline { control: c } => {
                 let at = |t: f64| {
                     let u = 1.0 - t;
-                    Coordinate::new(
-                        u * u * u * c[0].x()
-                            + 3.0 * u * u * t * c[1].x()
-                            + 3.0 * u * t * t * c[2].x()
-                            + t * t * t * c[3].x(),
-                        u * u * u * c[0].y()
-                            + 3.0 * u * u * t * c[1].y()
-                            + 3.0 * u * t * t * c[2].y()
-                            + t * t * t * c[3].y(),
-                    )
+                    let mix = |a: Coordinate, b: Coordinate| {
+                        Coordinate::new(a.x() * u + b.x() * t, a.y() * u + b.y() * t)
+                    };
+                    let (a, b, d) = (mix(c[0], c[1]), mix(c[1], c[2]), mix(c[2], c[3]));
+                    mix(mix(a, b), mix(b, d))
                 };
                 let mut out = vec![c[0], c[3]];
-                for v in [c.map(|p| p.x()), c.map(|p| p.y())] {
-                    let a = 3.0 * (v[3] - 3.0 * v[2] + 3.0 * v[1] - v[0]);
-                    let b = 6.0 * (v[2] - 2.0 * v[1] + v[0]);
-                    let d = 3.0 * (v[1] - v[0]);
-                    let roots = if a.abs() < 1e-14 {
-                        if b.abs() > 1e-14 {
-                            vec![-d / b]
-                        } else {
-                            vec![]
-                        }
-                    } else {
-                        let discriminant = b * b - 4.0 * a * d;
-                        if discriminant >= 0.0 {
-                            vec![
-                                (-b + discriminant.sqrt()) / (2.0 * a),
-                                (-b - discriminant.sqrt()) / (2.0 * a),
-                            ]
-                        } else {
-                            vec![]
-                        }
-                    };
-                    for t in roots {
-                        if (0.0..1.0).contains(&t) {
+                for axis in [c.map(|p| p.x()), c.map(|p| p.y())] {
+                    for t in cubic_extrema_times(axis) {
+                        if t > 0.0 && t < 1.0 {
                             out.push(at(t));
                         }
                     }
@@ -217,6 +192,16 @@ impl TileElement {
 
     /// Adaptive Bezier display/export samples, or the retained sketch points.
     pub fn stroke_points(&self, tolerance: f64) -> Vec<Coordinate> {
+        self.stroke_points_with_limits(tolerance, 8192, 16)
+    }
+
+    /// Like stroke_points, with lower limits for transient paste previews.
+    pub(crate) fn stroke_points_with_limits(
+        &self,
+        tolerance: f64,
+        arc_steps: usize,
+        spline_depth: u8,
+    ) -> Vec<Coordinate> {
         let Self::Spline { control } = self else {
             return match self {
                 Self::Line { p0, p1 } => vec![*p0, *p1],
@@ -233,7 +218,7 @@ impl TileElement {
                     .max(0.001);
                     let count = ((end_angle - start_angle).abs() / step)
                         .ceil()
-                        .clamp(8.0, 8192.0) as usize;
+                        .clamp(8.0, arc_steps as f64) as usize;
                     (0..=count)
                         .map(|i| {
                             let angle =
@@ -250,7 +235,7 @@ impl TileElement {
                 Self::Spline { .. } => unreachable!(),
             };
         };
-        fn subdivide(c: [Coordinate; 4], tolerance: f64, depth: u8, out: &mut Vec<Coordinate>) {
+        fn subdivide(c: [Coordinate; 4], tolerance: f64, remaining: u8, out: &mut Vec<Coordinate>) {
             let distance = |p: Coordinate| {
                 let dx = c[3].x() - c[0].x();
                 let dy = c[3].y() - c[0].y();
@@ -264,12 +249,12 @@ impl TileElement {
                     (p.x() - c[0].x() - t * dx).hypot(p.y() - c[0].y() - t * dy)
                 }
             };
-            if depth == 16 || distance(c[1]).max(distance(c[2])) <= tolerance {
+            if remaining == 0 || distance(c[1]).max(distance(c[2])) <= tolerance {
                 out.push(c[3]);
                 return;
             }
             let mid = |a: Coordinate, b: Coordinate| {
-                Coordinate::new((a.x() + b.x()) * 0.5, (a.y() + b.y()) * 0.5)
+                Coordinate::new(a.x() * 0.5 + b.x() * 0.5, a.y() * 0.5 + b.y() * 0.5)
             };
             let a = mid(c[0], c[1]);
             let b = mid(c[1], c[2]);
@@ -277,13 +262,34 @@ impl TileElement {
             let e = mid(a, b);
             let f = mid(b, d);
             let g = mid(e, f);
-            subdivide([c[0], a, e, g], tolerance, depth + 1, out);
-            subdivide([g, f, d, c[3]], tolerance, depth + 1, out);
+            subdivide([c[0], a, e, g], tolerance, remaining - 1, out);
+            subdivide([g, f, d, c[3]], tolerance, remaining - 1, out);
         }
         let mut points = vec![control[0]];
-        subdivide(*control, tolerance.max(0.001), 0, &mut points);
+        subdivide(*control, tolerance.max(0.001), spline_depth, &mut points);
         points
     }
+}
+
+/// Finds extrema on a normalized axis so huge finite controls do not overflow
+/// the derivative coefficients or their discriminant during a bounds check.
+pub(super) fn cubic_extrema_times(controls: [f64; 4]) -> [f64; 2] {
+    let scale = controls.into_iter().map(f64::abs).fold(0.0, f64::max);
+    if scale == 0.0 {
+        return [0.0; 2];
+    }
+    let [p0, p1, p2, p3] = controls.map(|value| value / scale);
+    let (d0, d1, d2) = (p1 - p0, p2 - p1, p3 - p2);
+    let (a, b, c) = (d0 - 2.0 * d1 + d2, d1 - d0, d0);
+    if a == 0.0 {
+        return [if b == 0.0 { 0.0 } else { -c / (2.0 * b) }, 0.0];
+    }
+    let discriminant = b.mul_add(b, -a * c);
+    if discriminant < 0.0 {
+        return [0.0; 2];
+    }
+    let q = -b - discriminant.sqrt().copysign(b);
+    if q == 0.0 { [0.0; 2] } else { [q / a, c / q] }
 }
 
 /// Why `PatternTile::try_add`/`try_resize` refused an operation.

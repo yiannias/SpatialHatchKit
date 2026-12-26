@@ -20,8 +20,8 @@ const MAX_DEPTH: usize = 128;
 const MAX_VISITS: usize = 1_000_000;
 const MAX_PATH_BYTES: usize = 20_000_000;
 const MAX_EXPANDED_ENTITY_BYTES: usize = 16_000_000;
-// The exporter rounds repeat sizes and padded sizes independently.
-const EXPORT_ROUNDING_MM: f64 = 0.000_100_01;
+/// The exporter rounds repeat sizes, padded sizes, and coordinates independently.
+pub(crate) const EXPORT_ROUNDING_MM: f64 = 0.000_100_01;
 
 /// Counts of visible content whose original appearance was omitted.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

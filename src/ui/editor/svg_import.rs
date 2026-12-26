@@ -1,10 +1,21 @@
 use std::{fs::File, io::Read, path::Path, sync::Arc};
 
-use crate::model::editor::{PatternTile, SvgReadError, SvgShapes, read_svg, svg_read::MAX_BYTES};
+use crate::model::{
+    Coordinate,
+    editor::{
+        BOUNDARY_EPSILON_MM, PatternTile, SvgReadError, SvgShapes, TileElement, read_svg,
+        svg_read::{EXPORT_ROUNDING_MM, MAX_BYTES},
+    },
+};
 
-use super::{PatternEditorState, PatternEditorTool};
+use super::{
+    PatternEditorState, PatternEditorTool,
+    paste::{Bounds, TILE_SIZE_MESSAGE, valid_tile_size},
+};
 
 pub(in crate::ui) const LABEL: &str = "Import SVG";
+const SAVED_TILE_FALLBACK: &str =
+    "The shapes do not fit inside their saved tile. Place them in the current tile.";
 
 pub(super) fn read_text(text: &str) -> Result<SvgShapes, String> {
     read_svg(text).map_err(|error| error.to_string())
@@ -52,30 +63,29 @@ impl PatternEditorState {
     }
 
     pub(super) fn receive_svg(&mut self, shapes: SvgShapes) {
-        let message = shapes.message();
-        if let Some((width, height)) = shapes.tile
-            && self.tile.elements().is_empty()
-        {
-            if width <= 0.0 || height <= 0.0 || !width.is_finite() || !height.is_finite() {
-                self.error = Some("The SVG has an invalid tile size.".into());
+        let mut message = shapes.message();
+        if let Some((width, height)) = shapes.tile {
+            if !valid_tile_size(width, height) {
+                self.error = Some(TILE_SIZE_MESSAGE.into());
                 return;
             }
-            let mut tile = PatternTile::new_rectangular(width, height);
-            for element in shapes.elements {
-                let index = tile.elements().len();
-                if tile.try_add(element).is_err() {
-                    self.error = Some("An SVG shape does not fit inside its saved tile.".into());
+            if self.tile.elements().is_empty() {
+                if let Some(tile) = self.restore_svg_tile(&shapes.elements, width, height) {
+                    if self.abandon_gesture() {
+                        self.after_history_jump();
+                    }
+                    self.set_tool(PatternEditorTool::Select);
+                    self.record_step();
+                    self.finish_paste(tile, 0, true, message);
                     return;
                 }
-                tile.set_style(index, self.creation_style.clone());
+                message = Some(match message {
+                    Some(previous) => format!("{SAVED_TILE_FALLBACK} {previous}"),
+                    None => SAVED_TILE_FALLBACK.into(),
+                });
             }
-            if self.abandon_gesture() {
-                self.after_history_jump();
-            }
-            self.set_tool(PatternEditorTool::Select);
-            self.record_step();
-            self.finish_paste(tile, 0, true, message);
-        } else if shapes.elements.is_empty() {
+        }
+        if shapes.elements.is_empty() {
             self.cancel_paste();
             self.error = None;
             self.note = Some(message.unwrap_or_else(|| "The SVG has no shapes to place.".into()));
@@ -85,6 +95,115 @@ impl PatternEditorState {
                 paste.import_message = message;
             }
         }
+    }
+
+    fn restore_svg_tile(
+        &self,
+        elements: &[TileElement],
+        width: f64,
+        height: f64,
+    ) -> Option<PatternTile> {
+        let mut tile = PatternTile::new_rectangular(width, height);
+        for (index, element) in elements.iter().enumerate() {
+            tile.try_add(snap_export_rounding(element.clone(), width, height)?)
+                .ok()?;
+            tile.set_style(index, self.creation_style.clone());
+        }
+        Some(tile)
+    }
+}
+
+fn snap_export_rounding(mut element: TileElement, width: f64, height: f64) -> Option<TileElement> {
+    let bounds = Bounds::of(&element)?;
+    // The writer rounds edges and geometry independently. An actual spill
+    // larger than one rounding step belongs in the normal placement flow.
+    if bounds.min.x() < -EXPORT_ROUNDING_MM
+        || bounds.min.y() < -EXPORT_ROUNDING_MM
+        || bounds.max.x() > width + EXPORT_ROUNDING_MM
+        || bounds.max.y() > height + EXPORT_ROUNDING_MM
+    {
+        return None;
+    }
+    let snap = |point: Coordinate| {
+        Coordinate::new(snap_edge(point.x(), width), snap_edge(point.y(), height))
+    };
+    match &mut element {
+        TileElement::Line { p0, p1 } => {
+            *p0 = snap(*p0);
+            *p1 = snap(*p1);
+        }
+        TileElement::Sketch { points } => points.iter_mut().for_each(|point| *point = snap(*point)),
+        TileElement::Point { at } => {
+            // A dot must stay just inside the edge to appear only once per repeat.
+            let inside = BOUNDARY_EPSILON_MM * 2.0;
+            *at = Coordinate::new(
+                at.x().clamp(inside, width - inside),
+                at.y().clamp(inside, height - inside),
+            );
+        }
+        TileElement::Spline { control } => {
+            let (min, max) = (bounds.min, bounds.max);
+            // Fit the actual Bezier extrema. Its controls can legitimately
+            // lie past the edge even when the whole curve fits.
+            *control = control.map(|point| {
+                Coordinate::new(
+                    fit_axis(point.x(), min.x(), max.x(), width),
+                    fit_axis(point.y(), min.y(), max.y(), height),
+                )
+            });
+        }
+        TileElement::Arc { radius, .. } => {
+            // Shrink only when translating cannot fit the span. Keeping a
+            // single radius and the same angles preserves true arcs and circles.
+            let span = (
+                bounds.max.x() - bounds.min.x(),
+                bounds.max.y() - bounds.min.y(),
+            );
+            *radius *= (width / span.0).min(height / span.1).min(1.0);
+            let fitted = Bounds::of(&element)?;
+            element = element.translated(
+                arc_shift(fitted.min.x(), fitted.max.x(), width),
+                arc_shift(fitted.min.y(), fitted.max.y(), height),
+            );
+        }
+    }
+    Some(element)
+}
+
+fn snap_edge(value: f64, limit: f64) -> f64 {
+    if value <= EXPORT_ROUNDING_MM {
+        0.0
+    } else if limit - value <= EXPORT_ROUNDING_MM {
+        limit
+    } else {
+        value
+    }
+}
+
+fn arc_shift(low: f64, high: f64, limit: f64) -> f64 {
+    let (minimum, maximum) = (-low, limit - high);
+    if minimum > maximum {
+        // Fitting the radius can still leave roundoff at both ends.
+        return (minimum + maximum) * 0.5;
+    }
+    let toward_low_edge = snap_edge(low, limit) - low;
+    let toward_high_edge = snap_edge(high, limit) - high;
+    let nearest = if toward_low_edge != 0.0 {
+        toward_low_edge
+    } else {
+        toward_high_edge
+    };
+    nearest.clamp(minimum, maximum)
+}
+
+fn fit_axis(value: f64, low: f64, high: f64, limit: f64) -> f64 {
+    let (start, end) = (snap_edge(low, limit), snap_edge(high, limit));
+    if start == low && end == high {
+        value
+    } else if low == high {
+        value + (start - low)
+    } else {
+        start + (value - low) * ((end - start) / (high - low))
     }
 }
 

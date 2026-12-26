@@ -1,5 +1,5 @@
 use super::{MAX_ELEMENTS, Result, SvgReadError, TileElement, finite, radians};
-use crate::model::Coordinate;
+use crate::model::{Coordinate, editor::tile::cubic_extrema_times};
 use std::f64::consts::{FRAC_PI_2, TAU};
 use std::ops::{Add, Mul, Sub};
 
@@ -408,7 +408,7 @@ fn visit_extrema(element: &TileElement, mut visit: impl FnMut(P) -> Result<()>) 
             visit(c[0])?;
             visit(c[3])?;
             for axis in [c.map(|p| p.x), c.map(|p| p.y)] {
-                for t in extrema_times(axis) {
+                for t in cubic_extrema_times(axis) {
                     if t > 0.0 && t < 1.0 {
                         let mix = |a: P, b: P| a * (1.0 - t) + b * t;
                         let a = mix(c[0], c[1]);
@@ -421,23 +421,4 @@ fn visit_extrema(element: &TileElement, mut visit: impl FnMut(P) -> Result<()>) 
         }
     }
     Ok(())
-}
-
-fn extrema_times(controls: [f64; 4]) -> [f64; 2] {
-    let scale = controls.into_iter().map(f64::abs).fold(0.0, f64::max);
-    if scale == 0.0 {
-        return [0.0; 2];
-    }
-    let [p0, p1, p2, p3] = controls.map(|value| value / scale);
-    let (d0, d1, d2) = (p1 - p0, p2 - p1, p3 - p2);
-    let (a, b, c) = (d0 - 2.0 * d1 + d2, d1 - d0, d0);
-    if a == 0.0 {
-        return [if b == 0.0 { 0.0 } else { -c / (2.0 * b) }, 0.0];
-    }
-    let discriminant = b.mul_add(b, -a * c);
-    if discriminant < 0.0 {
-        return [0.0; 2];
-    }
-    let q = -b - discriminant.sqrt().copysign(b);
-    if q == 0.0 { [0.0; 2] } else { [q / a, c / q] }
 }

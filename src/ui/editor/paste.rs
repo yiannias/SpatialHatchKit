@@ -11,8 +11,20 @@ use super::{
 const REQUEST_KEY: &str = "hatch_kit_pattern_editor_paste_request";
 const VIEWPORT_KEY: &str = "hatch_kit_pattern_editor_paste_viewport";
 const REQUEST_LIFETIME_PASSES: u64 = 2;
+const MIN_TILE_SIDE_MM: f64 = 0.01;
+const MAX_TILE_SIDE_MM: f64 = 100_000.0;
+const MAX_TILE_ASPECT: f64 = 1_000.0;
 pub(super) const READ_ONLY: &str = "This pattern cannot be edited. The shapes were not pasted.";
 pub(super) const RESULT_PREFIX: &str = "Pasted shapes.";
+pub(super) const TILE_SIZE_MESSAGE: &str =
+    "Tile sides must be between 0.01 and 100,000 mm. The longer side can be at most 1,000 times the shorter side.";
+
+pub(super) fn valid_tile_size(width: f64, height: f64) -> bool {
+    let allowed = MIN_TILE_SIDE_MM..=MAX_TILE_SIDE_MM;
+    allowed.contains(&width)
+        && allowed.contains(&height)
+        && width.max(height) <= width.min(height) * MAX_TILE_ASPECT
+}
 
 #[derive(Clone, Copy)]
 struct EditorRender {
@@ -80,6 +92,9 @@ fn queue_request(ctx: &egui::Context, contents: PasteRequest, replace: bool) {
         Some(editor.map_or(viewport, |editor| editor.viewport))
     });
     if let Some(viewport) = repaint {
+        if replace {
+            super::clipboard::claim_host_paste(ctx, viewport);
+        }
         ctx.request_repaint_of(viewport);
     }
 }
@@ -121,13 +136,13 @@ pub(super) fn clear_request(ctx: &egui::Context) {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct Bounds {
-    min: Coordinate,
-    max: Coordinate,
+pub(super) struct Bounds {
+    pub min: Coordinate,
+    pub max: Coordinate,
 }
 
 impl Bounds {
-    fn of(element: &TileElement) -> Option<Self> {
+    pub fn of(element: &TileElement) -> Option<Self> {
         let finite = |p: Coordinate| p.x().is_finite() && p.y().is_finite();
         if let TileElement::Spline { control } = element
             && !control.iter().copied().all(finite)
@@ -194,13 +209,14 @@ impl PasteShape {
             }
         }
         let bounds = Bounds::of(&element)?;
-        // Tessellate the ghost once. Anchor changes only translate its points.
-        let curve_preview = matches!(&element, TileElement::Arc { .. } | TileElement::Spline { .. })
-            .then(|| {
-                let (w, h) = bounds.size();
-                element.stroke_points(w.max(h) / 512.0)
-            });
-        Some(Self { element, bounds, curve_preview })
+        Some(Self { element, bounds, curve_preview: None })
+    }
+
+    fn prepare_preview(&mut self) {
+        if matches!(&self.element, TileElement::Arc { .. } | TileElement::Spline { .. }) {
+            let (w, h) = self.bounds.size();
+            self.curve_preview = Some(self.element.stroke_points_with_limits(w.max(h) / 512.0, 256, 8));
+        }
     }
 
     fn scale(&mut self, factor: f64) {
@@ -219,9 +235,6 @@ impl PasteShape {
             TileElement::Point { at } => *at = scale(*at),
         }
         self.bounds = self.bounds.scaled(factor);
-        if let Some(points) = &mut self.curve_preview {
-            points.iter_mut().for_each(|point| *point = scale(*point));
-        }
     }
 
     fn draw(&self, painter: &egui::Painter, rect: egui::Rect, w: f64, h: f64, color: egui::Color32) {
@@ -259,6 +272,16 @@ pub(super) struct PastePlacement {
     pub import_message: Option<String>,
 }
 
+impl PastePlacement {
+    fn prepare_previews(&mut self) {
+        // A size refusal needs only bounds. Tessellate once, after the
+        // geometry is small enough to place or the tile has been approved.
+        for shape in Arc::make_mut(&mut self.shapes) {
+            shape.prepare_preview();
+        }
+    }
+}
+
 impl PatternEditorState {
     pub(super) fn receive_paste(&mut self, request: PasteRequest) {
         match request {
@@ -288,7 +311,7 @@ impl PatternEditorState {
         };
         let size = bounds.size();
         if !size.0.is_finite() || !size.1.is_finite() {
-            self.error = Some(format!("The shapes are too large to paste ({count} left out)."));
+            self.error = Some(TILE_SIZE_MESSAGE.into());
             return;
         }
         let stage = if size.0 > self.tile.width + BOUNDARY_EPSILON_MM
@@ -299,13 +322,17 @@ impl PatternEditorState {
             Stage::Place
         };
         let invalid = count - shapes.len();
-        self.paste = Some(PastePlacement {
+        let mut paste = PastePlacement {
             shapes: Arc::new(shapes),
             size,
             stage,
             invalid,
             import_message: None,
-        });
+        };
+        if stage == Stage::Place {
+            paste.prepare_previews();
+        }
+        self.paste = Some(paste);
     }
 
     pub(super) fn cancel_paste(&mut self) -> bool {
@@ -346,6 +373,8 @@ impl PatternEditorState {
                     shape.scale(factor);
                 }
                 paste.stage = Stage::Place;
+                paste.prepare_previews();
+                self.error = None;
             }
             ResizeChoice::Tile => {
                 let step = units.step_mm();
@@ -358,11 +387,13 @@ impl PatternEditorState {
                 };
                 let w = grow(self.tile.width, paste.size.0);
                 let h = grow(self.tile.height, paste.size.1);
-                if !(w as f32).is_finite() || !(h as f32).is_finite() {
-                    self.error = Some("The tile cannot grow to that size.".into());
+                if !valid_tile_size(w, h) {
+                    self.error = Some(TILE_SIZE_MESSAGE.into());
                     return;
                 }
                 paste.stage = Stage::GrowTo { width: w, height: h, fit_pending: true };
+                paste.prepare_previews();
+                self.error = None;
             }
             ResizeChoice::Cancel => {
                 self.cancel_paste();
@@ -542,4 +573,66 @@ fn growth_outline(rect: egui::Rect, from: (f64, f64), to: (f64, f64)) -> egui::R
         egui::pos2(rect.left(), rect.bottom() - (to.1 / from.1) as f32 * rect.height()),
         egui::pos2(rect.left() + (to.0 / from.0) as f32 * rect.width(), rect.bottom()),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_outsize_curve_does_not_tessellate_before_tile_size_is_accepted() {
+        let c = Coordinate::new;
+        let mut draft = PatternEditorState::default();
+        let before = draft.tile.clone();
+        draft.begin_paste(Arc::new(vec![TileElement::Spline {
+            control: [c(0.0, 0.0), c(1e307, 1e306), c(-1e307, 1e306), c(0.0, 0.0)],
+        }]));
+        let paste = draft.paste.as_ref().unwrap();
+        assert_eq!(paste.stage, Stage::ChooseSize);
+        assert!(paste.size.0 > MAX_TILE_SIDE_MM);
+        assert!(paste.shapes[0].curve_preview.is_none());
+
+        draft.answer_paste_size(ResizeChoice::Tile, TileUnitPreference::Centimeters);
+        assert_eq!(draft.error.as_deref(), Some(TILE_SIZE_MESSAGE));
+        assert_eq!(draft.tile, before);
+        assert!(draft.paste_growth_size().is_none());
+        assert!(draft.paste.as_ref().unwrap().shapes[0].curve_preview.is_none());
+
+        draft.answer_paste_size(ResizeChoice::Shapes, TileUnitPreference::Centimeters);
+        let paste = draft.paste.as_ref().unwrap();
+        assert_eq!(paste.stage, Stage::Place);
+        let preview = paste.shapes[0].curve_preview.as_ref().unwrap();
+        assert!((2..=257).contains(&preview.len()));
+        assert!(preview.iter().all(|p| p.x().is_finite() && p.y().is_finite()));
+        assert!(draft.error.is_none());
+    }
+
+    #[test]
+    fn resize_tile_checks_both_the_minimum_side_and_the_aspect_ratio() {
+        for height in [0.001, 1.0] {
+            let mut draft = PatternEditorState::default();
+            draft.tile = PatternTile::new_rectangular(1.0, height);
+            draft.clear_history();
+            let before = draft.tile.clone();
+            draft.begin_paste(Arc::new(vec![TileElement::Line {
+                p0: Coordinate::new(0.0, 0.0),
+                p1: Coordinate::new(1500.0, 0.0),
+            }]));
+            draft.answer_paste_size(ResizeChoice::Tile, TileUnitPreference::Centimeters);
+            assert_eq!(draft.error.as_deref(), Some(TILE_SIZE_MESSAGE));
+            assert_eq!(draft.tile, before);
+            assert!(draft.paste_growth_size().is_none());
+        }
+    }
+
+    #[test]
+    fn finite_endpoints_with_an_unrepresentable_span_are_refused() {
+        let mut draft = PatternEditorState::default();
+        draft.begin_paste(Arc::new(vec![TileElement::Line {
+            p0: Coordinate::new(-f64::MAX, 0.0),
+            p1: Coordinate::new(f64::MAX, 0.0),
+        }]));
+        assert_eq!(draft.error.as_deref(), Some(TILE_SIZE_MESSAGE));
+        assert!(draft.paste.is_none());
+    }
 }

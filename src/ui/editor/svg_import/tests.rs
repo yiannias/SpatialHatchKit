@@ -80,16 +80,104 @@ fn oversized_svg_file_is_refused_before_reading_or_when_it_grows() {
 }
 
 #[test]
-fn invalid_saved_geometry_leaves_the_original_tile_and_history_intact() {
+fn saved_geometry_outside_the_rounding_tolerance_falls_back_to_placement() {
     let (_, mut shapes) = saved_tile_file();
     shapes.elements.push(line(43.0, 1.0, 46.0, 1.0));
     let mut draft = PatternEditorState::default();
     let before = draft.tile.clone();
     draft.receive_svg(shapes);
     assert_eq!(draft.tile, before);
-    assert!(!draft.can_undo());
     assert_eq!(
-        draft.error.as_deref(),
-        Some("An SVG shape does not fit inside its saved tile.")
+        draft
+            .paste
+            .as_ref()
+            .and_then(|paste| paste.import_message.as_deref()),
+        Some(SAVED_TILE_FALLBACK),
     );
+    draft.assists.grid_snap = false;
+    draft.assists.object_snap = false;
+    draft.click_tile(Coordinate::new(10.0, 10.0));
+    assert_eq!(
+        draft.tile.elements(),
+        &[line(15.0, 16.0, 25.0, 16.0), line(53.0, 11.0, 56.0, 11.0)]
+    );
+    assert!(draft.undo());
+    assert_eq!(draft.tile, before);
+    assert!(!draft.can_undo());
+}
+
+#[test]
+fn exported_circles_filling_one_and_five_sixteenths_inch_squares_restore_as_circles() {
+    for sixteenths in [1, 5] {
+        let side = 25.4 * f64::from(sixteenths) / 16.0;
+        let radius = side / 2.0;
+        let mut tile = PatternTile::new_square(side);
+        tile.try_add(TileElement::Arc {
+            center: Coordinate::new(radius, radius),
+            radius,
+            start_angle: 0.0,
+            end_angle: std::f64::consts::TAU,
+        })
+        .unwrap();
+        let shapes = read_text(&tile_to_svg(&tile, "Tangent circle")).unwrap();
+        let [rounded] = shapes.elements.as_slice() else {
+            panic!("expected a circle")
+        };
+        assert!(
+            Bounds::of(rounded).unwrap().max.x() > side,
+            "export should round the circle past the edge"
+        );
+        let mut draft = PatternEditorState::default();
+        let before = draft.tile.clone();
+        draft.receive_svg(shapes);
+        assert_eq!((draft.tile.width, draft.tile.height), (side, side));
+        assert!(draft.paste.is_none());
+        let [circle @ TileElement::Arc { radius: actual, .. }] = draft.tile.elements() else {
+            panic!("the round trip should restore a true circle");
+        };
+        let bounds = Bounds::of(circle).unwrap();
+        for actual in [
+            bounds.min.x(),
+            bounds.min.y(),
+            side - bounds.max.x(),
+            side - bounds.max.y(),
+        ] {
+            assert!(
+                actual.abs() < 1e-9,
+                "circle no longer touches all four edges"
+            );
+        }
+        assert!((*actual - radius).abs() < 1e-9);
+        assert!(draft.undo());
+        assert_eq!(draft.tile, before);
+        assert!(!draft.can_undo());
+    }
+}
+
+#[test]
+fn svg_tile_size_limits_are_checked_before_adopting_the_tile() {
+    for (width, height) in [(0.0099, 1.0), (100_000.0001, 100.0), (10.0001, 0.01)] {
+        let file = tile_to_svg(
+            &PatternTile::new_rectangular(width, height),
+            "Outside limits",
+        );
+        let shapes = read_text(&file).unwrap();
+        assert!(
+            shapes.tile.is_some(),
+            "fixture should match the kit's export"
+        );
+        let mut draft = PatternEditorState::default();
+        let before = draft.tile.clone();
+        draft.receive_svg(shapes);
+        assert_eq!(draft.error.as_deref(), Some(TILE_SIZE_MESSAGE));
+        assert_eq!(draft.tile, before);
+        assert!(!draft.can_undo());
+    }
+    for (width, height) in [(10.0, 0.01), (100_000.0, 100.0)] {
+        let file = tile_to_svg(&PatternTile::new_rectangular(width, height), "On limits");
+        let mut draft = PatternEditorState::default();
+        draft.receive_svg(read_text(&file).unwrap());
+        assert!(draft.error.is_none());
+        assert_eq!((draft.tile.width, draft.tile.height), (width, height));
+    }
 }

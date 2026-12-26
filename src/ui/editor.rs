@@ -3349,7 +3349,6 @@ impl PatternEditorState {
         units: TileUnitPreference,
     ) -> (egui::Rect, egui::Rect) {
         let ctx = ui.ctx().clone();
-        let clipboard = clipboard::read_gesture(&ctx);
         let request = paste::take_request(&ctx, self.session_id);
         let had_request = request.is_some();
         if let Some(request) = request {
@@ -3364,9 +3363,9 @@ impl PatternEditorState {
             self.update_message_selection(false, notice.as_ref()).1
         }).flatten();
         let areas = self.show_pane(ui, host, units, None, false, column_message.as_ref());
-        if let Some(clipboard) = clipboard
-            && !had_request
-            && !Self::command_input_blocked(&ctx)
+        let clipboard_session = (!Self::command_input_blocked(&ctx)).then_some(self.session_id);
+        if let Some(clipboard) =
+            clipboard::read_gesture(&ctx, clipboard_session, had_request || paste::has_request(&ctx))
         {
             clipboard.queue(&ctx, self, access);
         }
@@ -5491,7 +5490,6 @@ fn render_viewport_impl(
     saved_zoom: f32,
 ) -> HatchViewportOutput {
     let ctx = ui.ctx().clone();
-    let clipboard = clipboard::read_gesture(&ctx);
     let host = access.shared();
     let request_key = editor_session_key(req.editing.as_deref(), req.copy);
     let existing = req.editing.as_deref().and_then(|name| catalog.find(name));
@@ -5839,13 +5837,16 @@ fn render_viewport_impl(
     let mut state = std::rc::Rc::try_unwrap(state_rc)
         .unwrap_or_else(|_| panic!("the editor state is not shared after the window draws"))
         .into_inner();
-    if let Some(clipboard) = clipboard
-        && !looking
-        && !had_paste_request
+    let clipboard_session = (!looking
         && !output.close
         && !events.iter().any(|event| matches!(event, HatchEvent::Open(_) | HatchEvent::Close))
-        && !PatternEditorState::command_input_blocked(&ctx)
-    {
+        && !PatternEditorState::command_input_blocked(&ctx))
+        .then_some(state.session_id);
+    if let Some(clipboard) = clipboard::read_gesture(
+        &ctx,
+        clipboard_session,
+        had_paste_request || paste::has_request(&ctx),
+    ) {
         clipboard.queue(&ctx, &mut state, access);
     }
     if output.primary
@@ -11045,23 +11046,24 @@ mod existing_pattern_tests {
         }
     }
 
+    fn clipboard_key(key: egui::Key, pressed: bool, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers }
+    }
+
     fn v_released() -> egui::Event {
-        egui::Event::Key {
-            key: egui::Key::V,
-            physical_key: Some(egui::Key::V),
-            pressed: false,
-            repeat: false,
-            modifiers: egui::Modifiers::COMMAND,
-        }
+        clipboard_key(egui::Key::V, false, egui::Modifiers::COMMAND)
+    }
+
+    fn command_held() -> egui::Event {
+        egui::Event::ModifiersChanged(egui::Modifiers::COMMAND)
     }
 
     fn clipboard_frame(
         ctx: &egui::Context,
         host: &mut ClipboardTestHost,
-        mut events: Vec<egui::Event>,
+        events: Vec<egui::Event>,
     ) -> egui::FullOutput {
         let catalog = library_with_tile();
-        events.insert(0, egui::Event::ModifiersChanged(egui::Modifiers::COMMAND));
         spatial_ui_kit::layout_output(ctx.run_ui(egui::RawInput {
             events,
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 900.0))),
@@ -11081,7 +11083,7 @@ mod existing_pattern_tests {
             ..Default::default()
         };
         let svg = r#"<svg width="96" height="96"><text>Omitted</text><line x2="96"/></svg>"#;
-        clipboard_frame(&ctx, &mut host, vec![egui::Event::Paste(svg.to_owned())])
+        clipboard_frame(&ctx, &mut host, vec![command_held(), egui::Event::Paste(svg.to_owned())])
             .drop_without_applying_deltas();
         clipboard_frame(&ctx, &mut host, Vec::new()).drop_without_applying_deltas();
         let out = clipboard_frame(&ctx, &mut host, vec![v_released()]);
@@ -11110,7 +11112,7 @@ mod existing_pattern_tests {
     fn plain_clipboard_text_is_silent_when_the_host_has_no_shapes() {
         let ctx = egui::Context::default();
         let mut host = ClipboardTestHost::default();
-        clipboard_frame(&ctx, &mut host, vec![egui::Event::Paste("Plain text".into()), v_released()])
+        clipboard_frame(&ctx, &mut host, vec![command_held(), egui::Event::Paste("Plain text".into()), v_released()])
             .drop_without_applying_deltas();
         clipboard_frame(&ctx, &mut host, Vec::new()).drop_without_applying_deltas();
         assert_eq!(host.reads, 1);
@@ -11148,12 +11150,11 @@ mod existing_pattern_tests {
             shapes: Some(vec![paste_line(0.0, 0.0, 7.0, 0.0)]),
             ..Default::default()
         };
-        clipboard_frame(
-            &ctx,
-            &mut host,
-            vec![egui::Event::ModifiersChanged(egui::Modifiers::NONE), v_released()],
-        )
-        .drop_without_applying_deltas();
+        clipboard_frame(&ctx, &mut host, vec![command_held()]).drop_without_applying_deltas();
+        clipboard_frame(&ctx, &mut host, vec![egui::Event::ModifiersChanged(egui::Modifiers::NONE)])
+            .drop_without_applying_deltas();
+        clipboard_frame(&ctx, &mut host, vec![clipboard_key(egui::Key::V, false, egui::Modifiers::NONE)])
+            .drop_without_applying_deltas();
         clipboard_frame(&ctx, &mut host, Vec::new()).drop_without_applying_deltas();
         assert_eq!(host.reads, 1);
         edit_open_state(&ctx, |draft| {
@@ -11174,13 +11175,120 @@ mod existing_pattern_tests {
             shapes: Some(vec![paste_line(0.0, 0.0, 7.0, 0.0)]),
             ..Default::default()
         };
-        clipboard_frame(&ctx, &mut host, vec![egui::Event::Paste("host clipboard".into())])
+        clipboard_frame(&ctx, &mut host, vec![command_held(), egui::Event::Paste("host clipboard".into())])
             .drop_without_applying_deltas();
         clipboard_frame(&ctx, &mut host, Vec::new()).drop_without_applying_deltas();
         edit_open_state(&ctx, |draft| draft.click_tile(Coordinate::new(10.0, 10.0)));
         clipboard_frame(&ctx, &mut host, vec![v_released()]).drop_without_applying_deltas();
         clipboard_frame(&ctx, &mut host, Vec::new()).drop_without_applying_deltas();
         assert_eq!(host.reads, 1);
+        assert_eq!(state(&ctx).tile.elements().len(), 1);
+        assert!(state(&ctx).paste.is_none());
+    }
+
+    #[test]
+    fn delivered_v_presses_and_releases_after_focus_arrives_do_not_paste() {
+        let command = egui::Modifiers::COMMAND;
+        let shifted = command | egui::Modifiers::SHIFT;
+        let v = egui::Key::V;
+        for frames in [
+            vec![
+                vec![egui::Event::ModifiersChanged(shifted), clipboard_key(v, true, shifted)],
+                vec![command_held(), v_released()],
+            ],
+            vec![
+                vec![clipboard_key(v, true, egui::Modifiers::NONE)],
+                vec![command_held(), v_released()],
+            ],
+            vec![
+                vec![egui::Event::WindowFocused(false)],
+                vec![command_held()],
+                vec![egui::Event::WindowFocused(true), v_released()],
+            ],
+            vec![
+                vec![],
+                vec![v_released()],
+            ],
+        ] {
+            let ctx = egui::Context::default();
+            let mut host = ClipboardTestHost::default();
+            for events in frames {
+                clipboard_frame(&ctx, &mut host, events).drop_without_applying_deltas();
+            }
+            assert_eq!(host.reads, 0);
+            assert!(state(&ctx).paste.is_none());
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn shift_insert_with_no_paste_event_reads_the_host_after_shift_is_released() {
+        let ctx = egui::Context::default();
+        let mut host = ClipboardTestHost {
+            shapes: Some(vec![paste_line(0.0, 0.0, 7.0, 0.0)]),
+            ..Default::default()
+        };
+        for events in [
+            vec![egui::Event::ModifiersChanged(egui::Modifiers::SHIFT)],
+            vec![egui::Event::ModifiersChanged(egui::Modifiers::NONE)],
+            vec![clipboard_key(egui::Key::Insert, false, egui::Modifiers::NONE)],
+            vec![],
+        ] {
+            clipboard_frame(&ctx, &mut host, events).drop_without_applying_deltas();
+        }
+        assert_eq!(host.reads, 1);
+        assert!(state(&ctx).paste.is_some());
+    }
+
+    #[test]
+    fn repeated_paste_events_do_not_read_or_place_again_before_release() {
+        let ctx = egui::Context::default();
+        let mut host = ClipboardTestHost {
+            shapes: Some(vec![paste_line(0.0, 0.0, 7.0, 0.0)]),
+            ..Default::default()
+        };
+        let paste = egui::Event::Paste("host clipboard".into());
+        clipboard_frame(&ctx, &mut host, vec![command_held(), paste.clone(), paste.clone()])
+            .drop_without_applying_deltas();
+        clipboard_frame(&ctx, &mut host, Vec::new()).drop_without_applying_deltas();
+        edit_open_state(&ctx, |draft| draft.click_tile(Coordinate::new(10.0, 10.0)));
+        clipboard_frame(&ctx, &mut host, vec![paste.clone()]).drop_without_applying_deltas();
+        clipboard_frame(&ctx, &mut host, vec![paste, v_released()]).drop_without_applying_deltas();
+        clipboard_frame(&ctx, &mut host, Vec::new()).drop_without_applying_deltas();
+        assert_eq!(host.reads, 1);
+        assert_eq!(state(&ctx).tile.elements().len(), 1);
+        assert!(state(&ctx).paste.is_none());
+
+        // A new swallowed press while Ctrl stays held is a new gesture.
+        clipboard_frame(&ctx, &mut host, vec![v_released()]).drop_without_applying_deltas();
+        assert_eq!(host.reads, 2);
+    }
+
+    #[test]
+    fn placed_legacy_request_claims_release_even_after_many_frames() {
+        let ctx = egui::Context::default();
+        let mut host = ClipboardTestHost {
+            shapes: Some(vec![paste_line(0.0, 0.0, 50.0, 0.0)]),
+            ..Default::default()
+        };
+        clipboard_frame(&ctx, &mut host, vec![command_held()]).drop_without_applying_deltas();
+        clipboard_frame(&ctx, &mut host, vec![egui::Event::ModifiersChanged(egui::Modifiers::NONE)])
+            .drop_without_applying_deltas();
+        paste_into_tile(&ctx, vec![paste_line(0.0, 0.0, 7.0, 0.0)]);
+        clipboard_frame(&ctx, &mut host, Vec::new()).drop_without_applying_deltas();
+        edit_open_state(&ctx, |draft| {
+            draft.assists.grid_snap = false;
+            draft.assists.object_snap = false;
+            draft.click_tile(Coordinate::new(10.0, 10.0));
+            assert_eq!(draft.tile.elements(), &[paste_line(10.0, 10.0, 17.0, 10.0)]);
+        });
+        for _ in 0..8 {
+            clipboard_frame(&ctx, &mut host, Vec::new()).drop_without_applying_deltas();
+        }
+        clipboard_frame(&ctx, &mut host, vec![clipboard_key(egui::Key::V, false, egui::Modifiers::NONE)])
+            .drop_without_applying_deltas();
+        clipboard_frame(&ctx, &mut host, Vec::new()).drop_without_applying_deltas();
+        assert_eq!(host.reads, 0);
         assert_eq!(state(&ctx).tile.elements().len(), 1);
         assert!(state(&ctx).paste.is_none());
     }
@@ -11193,7 +11301,7 @@ mod existing_pattern_tests {
             shapes: Some(vec![paste_line(0.0, 0.0, 50.0, 0.0)]),
             ..Default::default()
         };
-        clipboard_frame(&ctx, &mut host, vec![v_released()]).drop_without_applying_deltas();
+        clipboard_frame(&ctx, &mut host, vec![command_held(), v_released()]).drop_without_applying_deltas();
         clipboard_frame(&ctx, &mut host, Vec::new()).drop_without_applying_deltas();
         assert_eq!(host.reads, 1);
         edit_open_state(&ctx, |draft| {
@@ -11211,7 +11319,7 @@ mod existing_pattern_tests {
         let mut source = PatternTile::new_rectangular(20.0, 30.0);
         source.try_add(paste_line(5.0, 5.0, 15.0, 5.0)).unwrap();
         let svg = crate::model::editor::tile_to_svg(&source, "Saved Tile");
-        clipboard_frame(&ctx, &mut host, vec![egui::Event::Paste(svg)]).drop_without_applying_deltas();
+        clipboard_frame(&ctx, &mut host, vec![command_held(), egui::Event::Paste(svg)]).drop_without_applying_deltas();
         paste_into_tile(&ctx, vec![paste_line(0.0, 0.0, 7.0, 0.0)]);
         clipboard_frame(&ctx, &mut host, vec![v_released()]).drop_without_applying_deltas();
         assert_eq!(host.reads, 0);
@@ -11225,7 +11333,7 @@ mod existing_pattern_tests {
     fn invalid_svg_clipboard_text_reports_the_error_without_calling_the_host() {
         let ctx = egui::Context::default();
         let mut host = ClipboardTestHost::default();
-        clipboard_frame(&ctx, &mut host, vec![egui::Event::Paste("<svg><line></svg>".into())])
+        clipboard_frame(&ctx, &mut host, vec![command_held(), egui::Event::Paste("<svg><line></svg>".into())])
             .drop_without_applying_deltas();
         let out = clipboard_frame(&ctx, &mut host, vec![v_released()]);
         let shown = visible_text(&out);
