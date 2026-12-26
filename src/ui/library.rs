@@ -911,8 +911,20 @@ fn build_picture_at_scale(
     let mut neutral_segments = None;
     let neutral = Camera::default();
     let height = *base.get_or_init(|| {
+        let mut previous_height = geometry.widest_spacing();
+        for repeats in [5.0, 4.0, 3.0, 2.0, 1.0] {
+            let height = repeats * geometry.widest_spacing();
+            let (scale, corner, window) = window_at(neutral, height, margin_fraction);
+            if let Some(segments) = geometry.segments(corner, window, 1.5 / scale, target) {
+                neutral_segments = Some(segments);
+                previous_height = height;
+                break;
+            }
+        }
         if let Some(height) = geometry.motif_height(f64::from(size.x) / f64::from(size.y)) {
-            if height > 5.0 * geometry.widest_spacing() {
+            // The motif height shows three repeats. Keep the previous frame
+            // whenever it already shows at least two.
+            if previous_height < height * (2.0 / 3.0) {
                 let (scale, corner, window) = window_at(neutral, height, margin_fraction);
                 if let Some(segments) = geometry.segments(corner, window, 1.5 / scale, target) {
                     neutral_segments = Some(segments);
@@ -920,15 +932,7 @@ fn build_picture_at_scale(
                 }
             }
         }
-        for repeats in [5.0, 4.0, 3.0, 2.0, 1.0] {
-            let height = repeats * geometry.widest_spacing();
-            let (scale, corner, window) = window_at(neutral, height, margin_fraction);
-            if let Some(segments) = geometry.segments(corner, window, 1.5 / scale, target) {
-                neutral_segments = Some(segments);
-                return height;
-            }
-        }
-        geometry.widest_spacing()
+        previous_height
     });
     let (points_per_mm, corner, window) = window_at(view.camera, height, margin_fraction);
     let dot = 1.5 / points_per_mm;
@@ -1500,6 +1504,9 @@ mod tests {
         let parsed = crate::model::editor::parse_pat_text(pat);
         let def = parsed.patterns[0].def.converted(PatternUnit::Inches, PatternUnit::Millimeters);
         let view = PictureView { size: egui::vec2(228.0, 114.0), camera: Camera::default() };
+        let geometry = super::super::thumbnail::LibraryGeometry::new(&def);
+        let old_width_in_inches = 2.0 * 5.0 * geometry.widest_spacing() / 25.4;
+        assert!(old_width_in_inches < 2.0 * 0.375);
         let fitted = OnceLock::new();
         let picture = build_picture_at_scale(&def, view, TILE_BUDGET, TILE_CEILING, 0.0, &fitted);
         let width_in_inches = 2.0 * fitted.get().unwrap() / 25.4;
@@ -1510,6 +1517,34 @@ mod tests {
         let limited = build_picture_at_scale(&def, view, 10, 10, 0.0, &tighter);
         assert!(tighter.get().unwrap() < fitted.get().unwrap());
         assert!(limited.len() <= 10);
+    }
+
+    #[test]
+    fn hand_streaks_keeps_the_previous_frame_when_two_motifs_already_fit() {
+        use crate::model::PatternUnit;
+        // These families from Hand Streaks include its two-inch vertical repeat.
+        let parsed = crate::model::editor::parse_pat_text(concat!(
+            "*HAND-STREAKS\n",
+            "94.763642,-0.1875,2,-1.993092,0.166091,0.094075,-11.94752\n",
+            "90,-0.609375,0.335938,0,1,0.21875,-0.3125,0.117188,-1.351562\n",
+            "90,-0.109375,0.351562,0,1,0.21875,-1.78125\n",
+            "90,-0.117188,0.375,0,1,0.5625,-1.4375\n",
+        ));
+        let def = parsed.patterns[0].def.converted(PatternUnit::Inches, PatternUnit::Millimeters);
+        let view = PictureView { size: egui::vec2(228.0, 114.0), camera: Camera::default() };
+        let geometry = super::super::thumbnail::LibraryGeometry::new(&def);
+        let previous_height = 5.0 * geometry.widest_spacing();
+        let motif_height = geometry.motif_height(2.0).unwrap();
+        assert!(previous_height >= motif_height * (2.0 / 3.0));
+        assert!(previous_height < motif_height, "the old motif rule would zoom out");
+
+        let previous = build_picture_at_scale(
+            &def, view, TILE_BUDGET, TILE_CEILING, 0.0, &OnceLock::from(previous_height),
+        );
+        let fitted = OnceLock::new();
+        let picture = build_picture_at_scale(&def, view, TILE_BUDGET, TILE_CEILING, 0.0, &fitted);
+        assert!((fitted.get().unwrap() - previous_height).abs() < 0.001);
+        assert_eq!(picture, previous);
     }
 
     #[test]
