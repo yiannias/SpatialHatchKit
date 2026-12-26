@@ -316,6 +316,13 @@ pub trait HatchHost {
         false
     }
 
+    /// Whether the editor window uses even 14-point margins at its edges,
+    /// with a 62-point footer in place of 56. The default is no, so the window
+    /// keeps its usual margins for a host that does not ask.
+    fn even_margins(&self) -> bool {
+        false
+    }
+
     /// The AutoCAD-style cursor look for the editor's drawing area, or `None`
     /// to keep the built-in cursor shapes and icons. The default is `None`, so
     /// nothing changes for a host that does not ask.
@@ -606,6 +613,7 @@ mod tests {
         assert_eq!(host.pat_comments(&tile, 0.05), None);
         host.pat_comments_read("Test", &[]);
         assert!(!host.pane_borders());
+        assert!(!host.even_margins());
         assert_eq!(host.cursor_look(), None);
         assert!(!host.can_export_dwg());
         assert!(!host.footer_messages());
