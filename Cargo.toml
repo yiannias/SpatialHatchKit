@@ -12,6 +12,7 @@ description = "Hatch pattern model and editor shared by SpatialDrawingBoard and 
 ui = ["dep:egui", "dep:rfd", "dep:spatial-ui-kit"]
 
 [dependencies]
+roxmltree = "0.21"
 serde = { version = "1", features = ["derive"] }
 spatial-geometry = { git = "https://github.com/yiannias/SpatialGeometry", rev = "efb0a96f372874427a5f59676c183f6911813ec0" }
 egui = { version = "0.37", optional = true }

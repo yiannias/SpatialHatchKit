@@ -53,6 +53,7 @@ pub mod pat_import;
 pub mod resize;
 pub mod snap;
 pub mod svg_export;
+pub mod svg_read;
 pub mod tile;
 pub mod trim_extend;
 
@@ -75,4 +76,5 @@ pub use pat_import::{ParsedPattern, PatParse, parse_pat_comments, parse_pat_text
 pub use resize::{ResizeEdge, TileUnitPreference, resize_edge, snap_length};
 pub use snap::{BoundarySnapPoint, TileEdge, opposite_edge_point};
 pub use svg_export::tile_to_svg;
+pub use svg_read::{SvgReadError, SvgShapes, SvgSkipped, read_svg};
 pub use tile::{BOUNDARY_EPSILON_MM, PatternEditError, PatternTile, TileElement};
