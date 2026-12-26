@@ -368,10 +368,6 @@ pub(super) fn show(
     let looking = st.looking_at.is_some() || library_selected;
     let mut search = st.library.search.clone();
     let query = Query::new(if folders.is_some() { &search } else { "" });
-    let (drawing_height, library_height) = library::section_heights(
-        body.parts().list.height(),
-        spatial_ui_kit::theme::current_text_scale(ui),
-    );
     let drawing_hits: Vec<_> = if folders.is_some() {
         drawing
             .into_iter()
@@ -421,14 +417,17 @@ pub(super) fn show(
             }
         })
         .collect();
-    if let Some(draft) = input.draft {
+    let show_draft = input
+        .draft
+        .filter(|name| query.name(name) || kit::rename_is_open(&ctx, RENAME_KEY));
+    if let Some(draft) = show_draft {
         rows.push(ListRow::style(draft));
     }
     let selected_index = if looking {
         // The one selected row is in the drawing's section.
         None
     } else if input.draft.is_some() {
-        Some(rows.len() - 1)
+        show_draft.map(|_| rows.len() - 1)
     } else {
         input
             .selected
@@ -509,92 +508,157 @@ pub(super) fn show(
     let empty_message = query.empty_message(
         &search,
         !visible_names.is_empty()
-            || input.draft.is_some_and(|name| query.name(name))
+            || show_draft.is_some()
             || !drawing_hits.is_empty()
             || folders.is_some_and(|folders| folders.iter().any(|folder| query.folder(folder))),
     );
-    let list = body.style_list(
-        ui,
-        ListColumn {
-            heading: if drawing.is_some() || folders.is_some() {
-                "My Patterns"
-            } else {
-                "Hatch Patterns"
+    let draw_buttons = |ui: &mut egui::Ui| {
+        let buttons = [
+            ListButton::new("New"),
+            ListButton::new("Edit").enabled(has_selection),
+            ListButton::new(kit::COPY_BUTTON_LABEL).enabled(has_selection),
+            ListButton::new("Delete").enabled(has_selection),
+        ];
+        if let Some(index) = equal_buttons(ui, &buttons) {
+            ask.set(Some([Ask::New, Ask::Edit, Ask::Copy, Ask::Delete][index]));
+        }
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let width = (ui.available_width() - 8.0) / 2.0;
+            if spatial_ui_kit::row_button::row_button_wide(ui, "Import from…", width).clicked() {
+                ask.set(Some(Ask::Import));
+            }
+            // Kept every frame, not just the click's: a popup is drawn
+            // each frame to stay open (see the end of `show`).
+            // It exports what is in the editor, so not while looking at
+            // something else.
+            let export = ui
+                .add_enabled_ui(!looking, |ui| {
+                    spatial_ui_kit::row_button::row_button_wide(ui, "Export to…", width)
+                })
+                .inner;
+            export_at.replace((!looking).then_some(export));
+        });
+    };
+    let style_list = StyleList::new(RENAME_KEY, &validate)
+        .duplicate_if(&allowed)
+        .delete_if(&allowed)
+        .extra_menu(&mut extra);
+    let list = if let Some(folders) = folders {
+        let scale = body.scale();
+        let mut list = kit::ListOutput::default();
+        // The switch writes its new mode while the scroll area is being drawn.
+        // Use one mode for all three sources, then repaint on a change.
+        let mut row_mode = mode;
+        let mine_open =
+            query.active() || !st.library.mine_folded || kit::rename_is_open(&ctx, RENAME_KEY);
+        body.list(
+            ui,
+            ListColumn {
+                heading: "",
+                search: Some((&mut search, "Search all patterns")),
+                view: Some(&mut mode),
+                button_rows: 2,
             },
-            search: if folders.is_some() {
-                Some((&mut search, "Search all patterns"))
-            } else {
-                None
-            },
-            // The one List / Thumbnails switch (SDB TASK-488 step 6).
-            view: Some(&mut mode),
-            // New / Edit / Copy / Delete, then Import / Export.
-            button_rows: 2,
-        },
-        StyleList::new(RENAME_KEY, &validate)
-            .duplicate_if(&allowed)
-            .delete_if(&allowed)
-            .extra_menu(&mut extra),
-        rows,
-        selected_index,
-        |ui| {
-            ui.vertical(|ui| {
-                let buttons = [
-                    ListButton::new("New"),
-                    ListButton::new("Edit").enabled(has_selection),
-                    ListButton::new(kit::COPY_BUTTON_LABEL).enabled(has_selection),
-                    ListButton::new("Delete").enabled(has_selection),
-                ];
-                if let Some(index) = equal_buttons(ui, &buttons) {
-                    ask.set(Some([Ask::New, Ask::Edit, Ask::Copy, Ask::Delete][index]));
-                }
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    let width = (ui.available_width() - 8.0) / 2.0;
-                    if spatial_ui_kit::row_button::row_button_wide(ui, "Import from…", width)
-                        .clicked()
-                    {
-                        ask.set(Some(Ask::Import));
-                    }
-                    // Kept every frame, not just the click's: a popup is drawn
-                    // each frame to stay open (see the end of `show`).
-                    // It exports what is in the editor, so not while looking at
-                    // something else.
-                    let export = ui
-                        .add_enabled_ui(!looking, |ui| {
-                            spatial_ui_kit::row_button::row_button_wide(ui, "Export to…", width)
-                        })
-                        .inner;
-                    export_at.replace((!looking).then_some(export));
-                });
-                if let Some(folders) = folders {
-                    if let Some(message) = &empty_message {
-                        ui.add(egui::Label::new(message).truncate().selectable(false))
-                            .hover_hint(message);
-                    }
-                    if drawing.is_some() {
-                        look_at.replace(library::drawing_section(
+            |ui| {
+                let mine = library::source_heading(
+                    ui,
+                    "My Patterns",
+                    entries.len() + usize::from(input.draft.is_some()),
+                    mine_open,
+                    scale,
+                );
+                if mine_open {
+                    list = library::indented(ui, scale, |ui| {
+                        if rows.is_empty() && !query.active() {
+                            ui.weak("No patterns yet.");
+                        }
+                        style_list.show_inline(
                             ui,
-                            drawing_height,
-                            &drawing_hits,
-                            st.looking_at.as_deref(),
-                        ));
-                    }
-                    library_click = library::section(
-                        ui,
-                        library_height,
-                        &mut st.library,
-                        folders,
-                        &query,
-                        st.mode,
-                    );
-                } else if let Some(patterns) = drawing {
-                    let clicked = drawing_patterns::section(ui, patterns, st.looking_at.as_deref());
-                    look_at.replace(clicked);
+                            scale,
+                            rows,
+                            selected_index,
+                            &mut row_mode,
+                            Some(library::PICTURE_HEIGHT),
+                        )
+                    });
                 }
-            });
-        },
-    );
+                // Draw the active rename on the click frame so it can commit.
+                if mine.toggled && !query.active() && !kit::rename_is_open(&ctx, RENAME_KEY) {
+                    st.library.mine_folded = mine_open;
+                    ctx.request_repaint();
+                }
+
+                if let Some(patterns) = drawing {
+                    library::source_divider(ui, scale);
+                    let open = query.active() || !st.library.drawing_folded;
+                    let heading =
+                        library::source_heading(ui, "This Drawing", patterns.len(), open, scale);
+                    if heading.toggled && !query.active() {
+                        st.library.drawing_folded = open;
+                        ctx.request_repaint();
+                    }
+                    if open && (!query.active() || !drawing_hits.is_empty()) {
+                        let clicked = library::indented(ui, scale, |ui| {
+                            if drawing_hits.is_empty() {
+                                ui.weak("This drawing has no hatches.");
+                            }
+                            library::drawing_section(
+                                ui,
+                                &drawing_hits,
+                                st.looking_at.as_deref(),
+                                row_mode,
+                                scale,
+                            )
+                        });
+                        look_at.replace(clicked);
+                    }
+                }
+
+                library::source_divider(ui, scale);
+                library_click =
+                    library::section(ui, &mut st.library, folders, &query, row_mode, scale);
+                if let Some(message) = &empty_message {
+                    ui.add(egui::Label::new(message).truncate().selectable(false))
+                        .hover_hint(message);
+                }
+            },
+            |ui| {
+                ui.vertical(draw_buttons);
+            },
+        );
+        if mode != st.mode {
+            list.events.push(ListEvent::ViewModeChanged(mode));
+        }
+        list
+    } else {
+        body.style_list(
+            ui,
+            ListColumn {
+                heading: if drawing.is_some() {
+                    "My Patterns"
+                } else {
+                    "Hatch Patterns"
+                },
+                search: None,
+                view: Some(&mut mode),
+                button_rows: 2,
+            },
+            style_list,
+            rows,
+            selected_index,
+            |ui| {
+                ui.vertical(|ui| {
+                    draw_buttons(ui);
+                    if let Some(patterns) = drawing {
+                        let clicked =
+                            drawing_patterns::section(ui, patterns, st.looking_at.as_deref());
+                        look_at.replace(clicked);
+                    }
+                });
+            },
+        )
+    };
     let search_changed = search != st.library.search;
     if search_changed {
         st.library.search = search;
