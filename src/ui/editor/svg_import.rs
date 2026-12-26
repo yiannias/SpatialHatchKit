@@ -14,6 +14,8 @@ use super::{
 };
 
 pub(in crate::ui) const LABEL: &str = "Import SVG";
+/// The file-dialog filter name for an SVG drawing (shared with the list's picker).
+pub(in crate::ui) const SVG_DRAWING_FILTER: &str = "SVG drawing";
 // Rebuilding a circle's center from rounded endpoints can amplify the
 // writer's 0.0001 mm rounding, particularly for arcs close to a half turn.
 const SAVED_TILE_SNAP_MM: f64 = 0.001;
@@ -53,12 +55,18 @@ fn read_svg_bytes(file: impl Read, size: u64) -> Result<SvgShapes, String> {
 impl PatternEditorState {
     pub(in crate::ui) fn import_svg_file(&mut self, ctx: &egui::Context) {
         let Some(path) = rfd::FileDialog::new()
-            .add_filter("SVG drawing", &["svg"])
+            .add_filter(SVG_DRAWING_FILTER, &["svg"])
             .pick_file()
         else {
             return;
         };
-        match read_file(&path) {
+        self.import_svg_path(ctx, &path);
+    }
+
+    /// Reads an SVG drawing already chosen by the user and places it in the
+    /// open tile, or shows why it could not be read.
+    pub(in crate::ui) fn import_svg_path(&mut self, ctx: &egui::Context, path: &Path) {
+        match read_file(path) {
             Ok(shapes) => self.receive_svg(shapes),
             Err(error) => self.error = Some(error),
         }

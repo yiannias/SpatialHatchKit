@@ -24,7 +24,8 @@
 //! them clicks and renders what they say.
 
 use super::editor::{
-    APPLY_FILL, IMPORT_SVG_LABEL, PatternEditorState, PatternExport, SECONDARY_FILL, pill_button,
+    APPLY_FILL, IMPORT_SVG_LABEL, PatternEditorState, PatternExport, SECONDARY_FILL,
+    SVG_DRAWING_FILTER, pill_button,
 };
 use crate::model::PatternUnit;
 use crate::model::catalog::{ImportChoice, PatternCatalog};
@@ -855,7 +856,7 @@ pub(super) fn show(
         }
         Some(Ask::Import) => {
             st.notice = None;
-            import_from_file(&mut st, host, catalog);
+            import_from_file(&mut st, host, catalog, editor, &ctx);
         }
         Some(Ask::ImportSvg) => {
             if st.looking_at.is_none() && st.library.selection.is_none() {
@@ -884,13 +885,24 @@ pub(super) fn show(
 /// The extension decides the reader: `.pat` is this crate's own dialect, so
 /// the kit reads it here; a DWG or SDB-exported SVG is the host's to parse
 /// and only hosts that provide those list imports offer their filters.
-fn import_from_file(st: &mut ListState, host: &dyn HatchHost, catalog: &dyn PatternCatalog) {
+///
+/// Without a host SVG pattern reader, a `.svg` is an SVG drawing for the open
+/// tile instead, placed the way the editor's Import SVG command places it.
+fn import_from_file(
+    st: &mut ListState,
+    host: &dyn HatchHost,
+    catalog: &dyn PatternCatalog,
+    editor: &mut PatternEditorState,
+    ctx: &egui::Context,
+) {
     let mut dialog = rfd::FileDialog::new().add_filter("Hatch pattern", &["pat"]);
     if host.can_import_dwg() {
         dialog = dialog.add_filter("DWG drawing", &["dwg"]);
     }
     if host.can_import_svg() {
         dialog = dialog.add_filter("SVG pattern", &["svg"]);
+    } else {
+        dialog = dialog.add_filter(SVG_DRAWING_FILTER, &["svg"]);
     }
     let Some(path) = dialog.pick_file() else {
         return;
@@ -902,7 +914,21 @@ fn import_from_file(st: &mut ListState, host: &dyn HatchHost, catalog: &dyn Patt
             return;
         }
         if extension == "svg" {
-            begin_pattern_import(st, catalog, host.import_svg(&path), "SVG pattern");
+            match svg_route(
+                host.can_import_svg(),
+                st.looking_at.is_some(),
+                st.library.selection.is_some(),
+            ) {
+                SvgRoute::HostPattern => {
+                    begin_pattern_import(st, catalog, host.import_svg(&path), "SVG pattern");
+                }
+                SvgRoute::Editor => editor.import_svg_path(ctx, &path),
+                SvgRoute::NeedsPattern => {
+                    st.notice = Some(Ok(
+                        "Open one of your patterns to import an SVG drawing into it.".into(),
+                    ));
+                }
+            }
             return;
         }
     }
@@ -920,6 +946,30 @@ fn import_from_file(st: &mut ListState, host: &dyn HatchHost, catalog: &dyn Patt
             st.import = Some(session);
         }
         Err(message) => st.notice = Some(Err(message)),
+    }
+}
+
+/// Where a picked `.svg` goes.
+#[derive(Debug, PartialEq, Eq)]
+enum SvgRoute {
+    /// The host reads it as a hatch pattern.
+    HostPattern,
+    /// It is an SVG drawing placed in the open tile.
+    Editor,
+    /// Nothing is open to place it in.
+    NeedsPattern,
+}
+
+/// The host's SVG pattern reader wins when it has one. Otherwise the file is
+/// a drawing, placed only when no library pattern is open or selected, the
+/// same conditions as the editor's Import SVG command.
+fn svg_route(host_imports_svg: bool, looking: bool, selected: bool) -> SvgRoute {
+    if host_imports_svg {
+        SvgRoute::HostPattern
+    } else if !looking && !selected {
+        SvgRoute::Editor
+    } else {
+        SvgRoute::NeedsPattern
     }
 }
 
@@ -1226,6 +1276,20 @@ fn guard_apply_enabled(editor: &PatternEditorState) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn svg_routes_to_the_host_when_it_can_read_svg_patterns() {
+        assert_eq!(svg_route(true, false, false), SvgRoute::HostPattern);
+        assert_eq!(svg_route(true, true, true), SvgRoute::HostPattern);
+    }
+
+    #[test]
+    fn svg_drawing_goes_to_the_open_tile_only_when_nothing_is_looked_at() {
+        assert_eq!(svg_route(false, false, false), SvgRoute::Editor);
+        assert_eq!(svg_route(false, true, false), SvgRoute::NeedsPattern);
+        assert_eq!(svg_route(false, false, true), SvgRoute::NeedsPattern);
+        assert_eq!(svg_route(false, true, true), SvgRoute::NeedsPattern);
+    }
     use crate::model::catalog::FillPatternDefData;
     use crate::model::editor::ParsedPattern;
     use crate::model::fill::FillPatternDef;

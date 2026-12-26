@@ -34,6 +34,7 @@ use clipboard::HostAccess;
 pub use hatch_angles::{HatchAngles, hatch_angles_mode, set_hatch_angles_mode};
 pub use paste::paste_into_tile;
 pub(super) use svg_import::LABEL as IMPORT_SVG_LABEL;
+pub(super) use svg_import::SVG_DRAWING_FILTER;
 
 const BOUNDARY_DOT_DELAY: Duration = Duration::from_millis(350);
 const SESSION_ID: &str = "hatch_kit_pattern_editor_session";
