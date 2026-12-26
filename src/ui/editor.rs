@@ -4366,10 +4366,7 @@ impl PatternEditorState {
         let painter = ui.painter().with_clip_rect(rect);
         painter.rect_filled(rect, PANE_RADIUS, surface);
         let tile = self.preview_tile();
-        let scale = ((rect.width() / 4.0) / tile.width as f32)
-            .min((rect.height() / 4.0) / tile.height as f32)
-            .max(0.01)
-            * self.preview_zoom;
+        let scale = preview_cell_scale(rect.size(), tile, self.preview_zoom);
         let w = tile.width as f32 * scale;
         let h = tile.height as f32 * scale;
         let pan = egui::vec2(
@@ -6055,12 +6052,37 @@ fn fitted_tile_rect(
 ) -> egui::Rect {
     let scale = ((bounds.width() - 28.0) / width as f32)
         .min((bounds.height() - 28.0) / height as f32)
-        .max(0.01)
+        .max(f32::EPSILON)
         * zoom;
     egui::Rect::from_center_size(
         bounds.center() + pan,
         egui::vec2(width as f32 * scale, height as f32 * scale),
     )
+}
+
+fn preview_cell_scale(size: egui::Vec2, tile: &PatternTile, zoom: f32) -> f32 {
+    let width = tile.width as f32;
+    let height = tile.height as f32;
+    let fit = ((size.x / 4.0) / width).min((size.y / 4.0) / height).max(0.01) * zoom;
+    // A long, narrow repeat can otherwise fit thousands of cells across its
+    // short axis. Bound the preview's draw work at the smallest visible scale.
+    let repeats = (100_000.0 / tile.elements().len().max(1) as f32)
+        .sqrt()
+        .clamp(4.0, 64.0);
+    fit.max(size.x / (width * repeats)).max(size.y / (height * repeats))
+}
+
+#[cfg(test)]
+#[test]
+fn large_tile_fits_the_canvas_and_a_narrow_repeat_stays_bounded_in_preview() {
+    let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::splat(48.0));
+    let fitted = fitted_tile_rect(bounds, 2500.0, 1250.0, 1.0, egui::Vec2::ZERO);
+    assert!((fitted.width() - 20.0).abs() < 0.001);
+    assert!((fitted.height() - 10.0).abs() < 0.001);
+    let preview_size = egui::vec2(220.0, 300.0);
+    let narrow = PatternTile::new_rectangular(2500.0, 0.5);
+    let scale = preview_cell_scale(preview_size, &narrow, 0.25);
+    assert!(preview_size.y / (scale * narrow.height as f32) <= 64.001);
 }
 
 fn resize_display_rect(
