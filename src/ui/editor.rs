@@ -94,6 +94,8 @@ enum TypedEntryKind {
     Angle,
 }
 
+const INVALID_TYPED_LENGTH_HINT: &str = "That is not a number";
+
 /// The live preview of Move, Copy, Rotate or Mirror at the mouse.
 #[derive(Debug)]
 struct ModifyPreview {
@@ -1537,15 +1539,6 @@ impl PatternEditorState {
         }
     }
 
-    /// Converts the displayed unit to the tile's millimetre storage unit.
-    fn typed_distance_mm(value: f64, units: TileUnitPreference) -> f64 {
-        value
-            * match units {
-                TileUnitPreference::Inches => 25.4,
-                TileUnitPreference::Centimeters => 10.0,
-            }
-    }
-
     /// Point implied by the typed magnitude and the direction the current
     /// preview shows after the drawing assists have been applied.
     fn typed_point(
@@ -1557,12 +1550,12 @@ impl PatternEditorState {
         if !Self::typed_text_is_valid(&self.typed_value, kind) {
             return None;
         }
-        let value = self.typed_value.parse::<f64>().ok()?;
-        if !value.is_finite() {
-            return None;
-        }
         let (base, distance, direction) = match kind {
             TypedEntryKind::Angle => {
+                let value = self.typed_value.parse::<f64>().ok()?;
+                if !value.is_finite() {
+                    return None;
+                }
                 let base = *self.pending_points.first()?;
                 let angle = value.to_radians();
                 return Some(Coordinate::new(
@@ -1571,7 +1564,14 @@ impl PatternEditorState {
                 ));
             }
             TypedEntryKind::Distance => {
-                let distance = Self::typed_distance_mm(value, units);
+                let bare_unit = match units {
+                    TileUnitPreference::Inches => spatial_ui_kit::length_text::BareUnit::Inches,
+                    TileUnitPreference::Centimeters => {
+                        spatial_ui_kit::length_text::BareUnit::Centimeters
+                    }
+                };
+                let distance =
+                    spatial_ui_kit::length_text::parse_length_mm(&self.typed_value, bare_unit)?;
                 if distance <= 0.0 {
                     return None;
                 }
@@ -1602,20 +1602,14 @@ impl PatternEditorState {
     }
 
     fn typed_text_is_valid(text: &str, kind: TypedEntryKind) -> bool {
-        let mut dot_seen = false;
-        let mut digit_seen = false;
-        for (index, ch) in text.chars().enumerate() {
-            if ch.is_ascii_digit() {
-                digit_seen = true;
-            } else if ch == '.' && !dot_seen {
-                dot_seen = true;
-            } else if ch == '-' && kind == TypedEntryKind::Angle && index == 0 {
-                continue;
-            } else {
-                return false;
-            }
+        match kind {
+            TypedEntryKind::Angle => text.parse::<f64>().is_ok_and(f64::is_finite),
+            TypedEntryKind::Distance => spatial_ui_kit::length_text::parse_length_mm(
+                text,
+                spatial_ui_kit::length_text::BareUnit::Inches,
+            )
+            .is_some(),
         }
-        digit_seen
     }
 
     fn collect_typed_input(&mut self, ctx: &egui::Context) {
@@ -1628,11 +1622,13 @@ impl PatternEditorState {
             match event {
                 egui::Event::Text(text) => {
                     for ch in text.chars() {
-                        if !ch.is_whitespace()
-                            && !matches!(ch.to_ascii_lowercase(), 'c' | 'u' | 'y' | 'n')
-                        {
-                            self.typed_value.push(ch);
+                        if ch.is_whitespace() {
+                            continue;
                         }
+                        if ch.is_alphabetic() && self.typed_value.is_empty() {
+                            continue;
+                        }
+                        self.typed_value.push(ch);
                     }
                 }
                 egui::Event::Key {
@@ -1653,7 +1649,7 @@ impl PatternEditorState {
             return false;
         }
         let Some(point) = self.typed_point(self.hover_point, units) else {
-            self.error = Some("Enter a valid number and point in the preview direction".into());
+            self.error = Some(INVALID_TYPED_LENGTH_HINT.into());
             return true;
         };
         self.typed_value.clear();
@@ -3124,7 +3120,7 @@ impl PatternEditorState {
             }
             PatternEditorTool::Sketch => "Sketch: drag a stroke inside the tile.",
             PatternEditorTool::Arc => self.arc_mode.prompts(),
-            PatternEditorTool::Circle => "Circle: choose center, then radius.",
+            PatternEditorTool::Circle => "Circle: Specify center point",
             PatternEditorTool::Point => "Point: click to place a dot inside the tile.",
             _ => return None,
         })
@@ -3432,7 +3428,9 @@ impl PatternEditorState {
                         }
                     }
                     self.modify_prompt(ui.ctx(), rect);
-                    if let Some(hint) = self.tool_hint() {
+                    if self.modify_prompt_text().is_none()
+                        && let Some(hint) = self.tool_hint()
+                    {
                         ui.painter().with_clip_rect(rect.shrink(4.0)).text(
                             rect.left_bottom() + egui::vec2(14.0, -10.0),
                             egui::Align2::LEFT_BOTTOM,
@@ -3493,7 +3491,12 @@ impl PatternEditorState {
             return;
         }
         if let Some(error) = &self.error {
-            ui.colored_label(ui.visuals().error_fg_color, error);
+            let ink = if error == INVALID_TYPED_LENGTH_HINT {
+                ui.visuals().warn_fg_color
+            } else {
+                ui.visuals().error_fg_color
+            };
+            ui.colored_label(ink, error);
         }
         // The note sits directly under the error slot and is styled as a warning
         // rather than an error: the Apply succeeded and this is the one follow-up
@@ -5087,17 +5090,18 @@ fn dont_show_again_box(ui: &mut egui::Ui, suppress: &mut bool) -> egui::Response
 /// where nothing was lost or refused for good are guidance, so they read in
 /// the warning color; real refusals stay in the error color.
 fn footer_error_ink(ui: &egui::Ui, text: &str) -> egui::Color32 {
-    if [
-        SELECT_GEOMETRY_BEFORE_MODIFYING,
-        SELECT_GEOMETRY_FIRST,
-        NO_EXTENSION_REACHES,
-        POINT_CANNOT_BE_TRIMMED_OR_EXTENDED,
-        CLOSED_CIRCLE_HAS_NO_ENDPOINT,
-        EDGE_DOES_NOT_CUT,
-        CHOOSE_CUTTING_EDGE,
-        CHOOSE_CUTTING_EDGE_OR_BOUNDARY,
-    ]
-    .contains(&text)
+    if text == INVALID_TYPED_LENGTH_HINT
+        || [
+            SELECT_GEOMETRY_BEFORE_MODIFYING,
+            SELECT_GEOMETRY_FIRST,
+            NO_EXTENSION_REACHES,
+            POINT_CANNOT_BE_TRIMMED_OR_EXTENDED,
+            CLOSED_CIRCLE_HAS_NO_ENDPOINT,
+            EDGE_DOES_NOT_CUT,
+            CHOOSE_CUTTING_EDGE,
+            CHOOSE_CUTTING_EDGE_OR_BOUNDARY,
+        ]
+        .contains(&text)
     {
         ui.visuals().warn_fg_color
     } else {
@@ -8955,11 +8959,7 @@ mod existing_pattern_tests {
             "Apply was sent: {asked:?}"
         );
         assert!(state(&ctx).apply_in_flight());
-        spatial_ui_kit::style_list::start_rename(
-            &ctx,
-            crate::ui::list::RENAME_KEY,
-            &original,
-        );
+        spatial_ui_kit::style_list::start_rename(&ctx, crate::ui::list::RENAME_KEY, &original);
         settle_list(&ctx, &req, &library, &mut time, 3);
         frame_with(
             &ctx,
@@ -11109,12 +11109,27 @@ mod existing_pattern_tests {
         assert!(state.accept_typed_value(TileUnitPreference::Centimeters));
         assert_eq!(state.tile, before);
         assert_eq!(state.pending_points.len(), 1);
-        assert!(state.error.is_some());
+        assert_eq!(state.error.as_deref(), Some(INVALID_TYPED_LENGTH_HINT));
+        let host = test_host(false);
+        let output = ctx.run_ui(
+            egui::RawInput {
+                time: Some(ctx.input(|input| input.time) + 1.0 / 60.0),
+                ..Default::default()
+            },
+            |ui| state.status_lines(ui, &host),
+        );
+        let painted_text = visible_text(&output);
+        let painted_ink = text_ink(&output, INVALID_TYPED_LENGTH_HINT);
+        let warning_ink = ctx.global_style().visuals.warn_fg_color;
+        output.drop_without_applying_deltas();
+        assert_eq!(painted_text, format!("{INVALID_TYPED_LENGTH_HINT}\n"));
+        assert_eq!(painted_ink, warning_ink);
         state.typed_value = ".".into();
         state.hover_point = Some(Coordinate::new(50.0, 50.0));
         assert!(state.accept_typed_value(TileUnitPreference::Centimeters));
         assert_eq!(state.tile, before);
         assert_eq!(state.pending_points.len(), 1);
+        assert_eq!(state.error.as_deref(), Some(INVALID_TYPED_LENGTH_HINT));
         state.typed_value = "3".into();
         state.finish_command();
         assert!(state.typed_value.is_empty());
@@ -11134,33 +11149,205 @@ mod existing_pattern_tests {
             assert_eq!(state.tile, before, "{key:?} changes no geometry");
             assert_eq!(state.pending_points, vec![Coordinate::new(51.0, 51.0)]);
             assert_eq!(state.typed_value, "2");
-            assert!(state.error.is_some());
+            assert_eq!(state.error.as_deref(), Some(INVALID_TYPED_LENGTH_HINT));
         }
     }
 
     #[test]
-    fn typed_input_keeps_rejected_separators_visible_and_refuses_the_entry() {
-        for entry in ["1/2", "1,5", "1'6"] {
+    fn typed_length_events_accept_fractions_and_feet_in_inches() {
+        for (entry, expected_inches) in [
+            ("1/2", 0.5),
+            ("1-1/2", 1.5),
+            ("3\"", 3.0),
+            ("1'", 12.0),
+            ("1'-6\"", 18.0),
+        ] {
             let ctx = egui::Context::default();
             let mut state = typed_entry_state(PatternEditorTool::Line, Coordinate::new(50.0, 50.0));
+            state.tile = PatternTile::new_square(1000.0);
             state.hover_point = Some(Coordinate::new(60.0, 50.0));
-            let input = entry.to_owned();
+            let mut time = ctx.input(|input| input.time) + 1.0;
+            time += 1.0 / 60.0;
             ctx.run_ui(
                 egui::RawInput {
-                    time: Some(0.01),
-                    events: vec![egui::Event::Text(input.clone())],
+                    time: Some(time),
+                    events: vec![egui::Event::Text(entry.into())],
                     ..Default::default()
                 },
                 |ui| state.collect_typed_input(ui.ctx()),
             )
             .drop_without_applying_deltas();
-            assert_eq!(state.typed_value, input);
-            let before = state.tile.clone();
-            assert!(state.accept_typed_value(TileUnitPreference::Centimeters));
-            assert_eq!(state.tile, before);
-            assert_eq!(state.pending_points.len(), 1);
-            assert!(state.error.is_some());
+            assert_eq!(state.typed_value, entry);
+            let preview = state
+                .pending_element_preview(state.hover_point.unwrap(), TileUnitPreference::Inches)
+                .unwrap();
+            time += 1.0 / 60.0;
+            let host = test_host(false);
+            ctx.run_ui(
+                egui::RawInput {
+                    time: Some(time),
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(900.0, 700.0),
+                    )),
+                    events: vec![key_event(egui::Key::Enter, true)],
+                    ..Default::default()
+                },
+                |ui| {
+                    state.show(ui, &host, TileUnitPreference::Inches);
+                },
+            )
+            .drop_without_applying_deltas();
+            assert_eq!(state.tile.elements().last(), Some(&preview));
+            let TileElement::Line { p0, p1 } = state.tile.elements().last().unwrap() else {
+                panic!("typed length creates a line")
+            };
+            assert!((p0.distance_to(p1) - expected_inches * 25.4).abs() < 1e-8);
         }
+    }
+
+    #[test]
+    fn typed_fraction_uses_centimeters_for_a_bare_length() {
+        let ctx = egui::Context::default();
+        let mut state = typed_entry_state(PatternEditorTool::Circle, Coordinate::new(50.0, 50.0));
+        let mut time = ctx.input(|input| input.time) + 1.0;
+        time += 1.0 / 60.0;
+        ctx.run_ui(
+            egui::RawInput {
+                time: Some(time),
+                events: vec![egui::Event::Text("1/2".into())],
+                ..Default::default()
+            },
+            |ui| state.collect_typed_input(ui.ctx()),
+        )
+        .drop_without_applying_deltas();
+        assert_eq!(state.typed_value, "1/2");
+        let preview = state
+            .pending_element_preview(Coordinate::new(50.0, 50.0), TileUnitPreference::Centimeters)
+            .unwrap();
+        time += 1.0 / 60.0;
+        let host = test_host(false);
+        ctx.run_ui(
+            egui::RawInput {
+                time: Some(time),
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(900.0, 700.0),
+                )),
+                events: vec![key_event(egui::Key::Enter, true)],
+                ..Default::default()
+            },
+            |ui| {
+                state.show(ui, &host, TileUnitPreference::Centimeters);
+            },
+        )
+        .drop_without_applying_deltas();
+        assert_eq!(state.tile.elements().last(), Some(&preview));
+        assert!(
+            matches!(state.tile.elements().last(), Some(TileElement::Arc { radius, .. }) if (*radius - 5.0).abs() < 1e-8)
+        );
+    }
+
+    #[test]
+    fn typed_length_keeps_units_and_refuses_an_unknown_suffix() {
+        let ctx = egui::Context::default();
+        let mut time = ctx.input(|input| input.time) + 1.0;
+        let mut millimeters =
+            typed_entry_state(PatternEditorTool::Line, Coordinate::new(50.0, 50.0));
+        millimeters.hover_point = Some(Coordinate::new(60.0, 50.0));
+        time += 1.0 / 60.0;
+        ctx.run_ui(
+            egui::RawInput {
+                time: Some(time),
+                events: vec![egui::Event::Text("5mm".into())],
+                ..Default::default()
+            },
+            |ui| millimeters.collect_typed_input(ui.ctx()),
+        )
+        .drop_without_applying_deltas();
+        assert_eq!(millimeters.typed_value, "5mm");
+        assert!(millimeters.accept_typed_value(TileUnitPreference::Inches));
+        let TileElement::Line { p0, p1 } = millimeters.tile.elements().last().unwrap() else {
+            panic!("millimeter entry creates a line")
+        };
+        assert!((p0.distance_to(p1) - 5.0).abs() < 1e-8);
+
+        let mut invalid = typed_entry_state(PatternEditorTool::Line, Coordinate::new(50.0, 50.0));
+        invalid.hover_point = Some(Coordinate::new(60.0, 50.0));
+        let before = invalid.tile.clone();
+        time += 1.0 / 60.0;
+        ctx.run_ui(
+            egui::RawInput {
+                time: Some(time),
+                events: vec![egui::Event::Text("5x".into())],
+                ..Default::default()
+            },
+            |ui| invalid.collect_typed_input(ui.ctx()),
+        )
+        .drop_without_applying_deltas();
+        assert_eq!(invalid.typed_value, "5x");
+        assert!(invalid.accept_typed_value(TileUnitPreference::Inches));
+        assert_eq!(invalid.tile, before);
+        assert_eq!(invalid.error.as_deref(), Some(INVALID_TYPED_LENGTH_HINT));
+    }
+
+    #[test]
+    fn circle_prompt_is_the_only_lower_left_circle_hint_at_each_step() {
+        let ctx = egui::Context::default();
+        let library = library_with_tile();
+        let request = request_for(Some("Drawn Tile"), false);
+        let host = test_host(false);
+        run_frames_at(
+            &ctx,
+            &request,
+            &library,
+            &host,
+            2,
+            egui::vec2(1400.0, 900.0),
+            &[],
+        )
+        .drop_without_applying_deltas();
+
+        edit_open_state(&ctx, |state| {
+            state.set_tool(PatternEditorTool::Circle);
+            state.pending_points.clear();
+        });
+        let idle = run_frames_at(
+            &ctx,
+            &request,
+            &library,
+            &host,
+            2,
+            egui::vec2(1400.0, 900.0),
+            &[],
+        );
+        let idle_text = visible_text(&idle);
+        let idle_circle: Vec<_> = idle_text
+            .lines()
+            .filter(|line| line.starts_with("Circle:"))
+            .collect();
+        idle.drop_without_applying_deltas();
+        assert_eq!(idle_circle, ["Circle: Specify center point"]);
+
+        edit_open_state(&ctx, |state| {
+            state.pending_points.push(Coordinate::new(50.0, 50.0))
+        });
+        let radius = run_frames_at(
+            &ctx,
+            &request,
+            &library,
+            &host,
+            2,
+            egui::vec2(1400.0, 900.0),
+            &[],
+        );
+        let radius_text = visible_text(&radius);
+        let radius_circle: Vec<_> = radius_text
+            .lines()
+            .filter(|line| line.starts_with("Circle:"))
+            .collect();
+        radius.drop_without_applying_deltas();
+        assert_eq!(radius_circle, ["Circle: Specify radius"]);
     }
 
     #[test]
