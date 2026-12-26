@@ -1129,7 +1129,7 @@ fn prompts(
             modal(ctx, "hatch_list_import_clash", |ui| {
                 ui.heading("Pattern already exists");
                 ui.label(format!(
-                    "This drawing already has a pattern named '{name}'. Replace it, keep both, or skip the one in the file?"
+                    "A saved pattern is already named '{name}'. Replace it, keep both, or skip the one in the file?"
                 ));
                 for note in &note_lines {
                     ui.label(note);

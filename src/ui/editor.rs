@@ -670,7 +670,7 @@ enum CopyNotice {
 const NEW_PATTERN_LABEL: &str = "New pattern";
 const EDIT_A_COPY_LABEL: &str = "Edit a copy";
 /// The lossy PAT export warning, shared by the left column and the footer.
-const PENDING_PAT_TEXT: &str = "PAT export converts native curves and line styles to line families and may approximate tile repetition.";
+const PENDING_PAT_TEXT: &str = "Saving as .pat turns true curves and custom line styles into plain straight hatch lines, and the tile's repeat may be slightly off.";
 const PENDING_PAT_DONT_SHOW: &str = "Don't show this warning again";
 const CONTINUE_LABEL: &str = "Continue";
 const CANCEL_LABEL: &str = "Cancel";
@@ -11231,7 +11231,7 @@ mod existing_pattern_tests {
         clipboard_frame(
             &ctx,
             &mut host,
-            1.49,
+            1.6,
             vec![egui::Event::Paste("still suppressed".into())],
         )
         .drop_without_applying_deltas();
@@ -11240,7 +11240,7 @@ mod existing_pattern_tests {
         clipboard_frame(
             &ctx,
             &mut host,
-            1.5,
+            1.625,
             vec![egui::Event::Paste("window ended".into())],
         )
         .drop_without_applying_deltas();

@@ -94,12 +94,10 @@ fn queue_request(ctx: &egui::Context, contents: PasteRequest) {
     let viewport = ctx.viewport_id();
     let frame = ctx.cumulative_frame_nr();
     let pass = ctx.cumulative_pass_nr();
-    let host_time = contents
-        .is_host_request()
-        .then(|| ctx.input(|input| input.time));
+    let is_host = contents.is_host_request();
     let repaint = ctx.data_mut(|data| {
         let key = egui::Id::unique(REQUEST_KEY);
-        if host_time.is_none() && data.get_temp::<PendingPaste>(key).is_some() {
+        if !is_host && data.get_temp::<PendingPaste>(key).is_some() {
             return None;
         }
         let editor = data.get_temp::<EditorRender>(egui::Id::unique(VIEWPORT_KEY));
@@ -110,11 +108,7 @@ fn queue_request(ctx: &egui::Context, contents: PasteRequest) {
             during_editor: editor.filter(|editor| editor.viewport == viewport && editor.frame == frame),
             session: editor.map(|editor| editor.session),
         });
-        let target = editor.map_or(viewport, |editor| editor.viewport);
-        if let Some(time) = host_time {
-            data.insert_temp(host_request_id(target), time);
-        }
-        Some(target)
+        Some(editor.map_or(viewport, |editor| editor.viewport))
     });
     if let Some(viewport) = repaint {
         ctx.request_repaint_of(viewport);
@@ -123,6 +117,9 @@ fn queue_request(ctx: &egui::Context, contents: PasteRequest) {
 
 pub(super) fn take_request(ctx: &egui::Context, session: u64) -> Option<PasteRequest> {
     let render = EditorRender { viewport: ctx.viewport_id(), frame: ctx.cumulative_frame_nr(), session };
+    // The guard window starts when the request is taken, not when it was
+    // queued: a host request can wait several frames for the editor.
+    let taken_at = ctx.input(|input| input.time);
     let request = ctx.data_mut(|data| {
         let viewport_key = egui::Id::unique(VIEWPORT_KEY);
         if data.get_temp::<EditorRender>(viewport_key).is_some_and(|last| {
@@ -136,6 +133,9 @@ pub(super) fn take_request(ctx: &egui::Context, session: u64) -> Option<PasteReq
         let id = egui::Id::unique(REQUEST_KEY);
         let request = data.get_temp::<PendingPaste>(id);
         data.remove::<PendingPaste>(id);
+        if request.as_ref().is_some_and(|pending| pending.contents.is_host_request()) {
+            data.insert_temp(host_request_id(render.viewport), taken_at);
+        }
         request
     })?;
     if request.session.is_some_and(|target| target != session) {
@@ -658,5 +658,31 @@ mod tests {
         }]));
         assert_eq!(draft.error.as_deref(), Some(TILE_SIZE_MESSAGE));
         assert!(draft.paste.is_none());
+    }
+
+    #[test]
+    fn a_host_request_guard_starts_when_the_request_is_taken() {
+        let ctx = egui::Context::default();
+        let frame = |time: f64, events: Vec<egui::Event>| egui::RawInput {
+            time: Some(time),
+            events,
+            ..Default::default()
+        };
+        ctx.run_ui(frame(1.0, Vec::new()), |_| {}).drop_without_applying_deltas();
+        let line = TileElement::Line {
+            p0: Coordinate::new(0.0, 0.0),
+            p1: Coordinate::new(1.0, 0.0),
+        };
+        queue_request(&ctx, PasteRequest::Host(Arc::new(vec![line])));
+        let mut taken = false;
+        ctx.run_ui(frame(5.0, Vec::new()), |ui| {
+            taken = take_request(ui.ctx(), 0).is_some();
+        }).drop_without_applying_deltas();
+        assert!(taken);
+        let mut read_again = true;
+        ctx.run_ui(frame(5.02, vec![egui::Event::Paste("x".into())]), |ui| {
+            read_again = super::super::clipboard::read_paste(ui.ctx(), false).is_some();
+        }).drop_without_applying_deltas();
+        assert!(!read_again, "a Paste within 0.5 s of taking a host request must not read the host again");
     }
 }
