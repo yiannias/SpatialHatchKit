@@ -24,7 +24,7 @@ pub enum TileUnitPreference {
 
 impl TileUnitPreference {
     /// One whole unit, in mm.
-    fn step_mm(self) -> f64 {
+    pub(crate) fn step_mm(self) -> f64 {
         match self {
             TileUnitPreference::Inches => 25.4,
             TileUnitPreference::Centimeters => 10.0,

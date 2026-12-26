@@ -1,0 +1,433 @@
+use std::{f64::consts::TAU, sync::Arc, time::Instant};
+
+use crate::model::editor::{BOUNDARY_EPSILON_MM, clip::clip_to_tile};
+
+use super::{
+    BOUNDARY_DOT_COLOR, BOUNDARY_DOT_DELAY, Coordinate, LINE_WIDTH, PatternEditorState,
+    PatternEditorTool, TileElement, TileUnitPreference, draw_element, fitted_tile_rect,
+    model_to_screen,
+};
+
+const REQUEST_KEY: &str = "hatch_kit_pattern_editor_paste_request";
+const VIEWPORT_KEY: &str = "hatch_kit_pattern_editor_paste_viewport";
+pub(super) const READ_ONLY: &str = "This pattern cannot be edited. The shapes were not pasted.";
+pub(super) const RESULT_PREFIX: &str = "Pasted shapes.";
+
+/// Hands shapes to the open editor for placement on its next frame.
+///
+/// Coordinates are tile millimeters, with Y up and (0, 0) on the pointer.
+/// The latest nonempty request wins, including calls made while the editor draws.
+pub fn paste_into_tile(ctx: &egui::Context, shapes: Vec<TileElement>) {
+    if shapes.is_empty() {
+        return;
+    }
+    let viewport = ctx.data_mut(|data| {
+        data.insert_temp(egui::Id::unique(REQUEST_KEY), Arc::new(shapes));
+        data.get_temp::<(egui::ViewportId, u64)>(egui::Id::unique(VIEWPORT_KEY))
+            .map(|(viewport, _)| viewport)
+    });
+    ctx.request_repaint_of(viewport.unwrap_or_else(|| ctx.viewport_id()));
+}
+
+pub(super) fn take_request(ctx: &egui::Context) -> Option<Arc<Vec<TileElement>>> {
+    let viewport = ctx.viewport_id();
+    let stamp = (viewport, ctx.cumulative_frame_nr());
+    ctx.data_mut(|data| {
+        let viewport_key = egui::Id::unique(VIEWPORT_KEY);
+        if data.get_temp::<(egui::ViewportId, u64)>(viewport_key) == Some(stamp) {
+            // A second layout pass must not pick up a request posted by a
+            // host callback during the first pass.
+            return None;
+        }
+        data.insert_temp(viewport_key, stamp);
+        let id = egui::Id::unique(REQUEST_KEY);
+        let shapes = data.get_temp::<Arc<Vec<TileElement>>>(id);
+        data.remove::<Arc<Vec<TileElement>>>(id);
+        shapes
+    })
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Bounds {
+    min: Coordinate,
+    max: Coordinate,
+}
+
+impl Bounds {
+    fn of(element: &TileElement) -> Option<Self> {
+        let finite = |p: Coordinate| p.x().is_finite() && p.y().is_finite();
+        if let TileElement::Spline { control } = element
+            && !control.iter().copied().all(finite)
+        {
+            return None;
+        }
+        let samples = element.boundary_check_samples();
+        let first = *samples.first()?;
+        let mut bounds = Self { min: first, max: first };
+        for point in samples {
+            if !finite(point) {
+                return None;
+            }
+            bounds = bounds.union(Self { min: point, max: point });
+        }
+        Some(bounds)
+    }
+
+    fn union(self, other: Self) -> Self {
+        Self {
+            min: Coordinate::new(self.min.x().min(other.min.x()), self.min.y().min(other.min.y())),
+            max: Coordinate::new(self.max.x().max(other.max.x()), self.max.y().max(other.max.y())),
+        }
+    }
+
+    fn size(self) -> (f64, f64) {
+        (self.max.x() - self.min.x(), self.max.y() - self.min.y())
+    }
+
+    fn scaled(self, factor: f64) -> Self {
+        let scale = |p: Coordinate| Coordinate::new(p.x() * factor, p.y() * factor);
+        Self { min: scale(self.min), max: scale(self.max) }
+    }
+
+    fn crosses_tile(self, at: Coordinate, width: f64, height: f64) -> bool {
+        let eps = BOUNDARY_EPSILON_MM;
+        self.min.x() + at.x() < -eps
+            || self.min.y() + at.y() < -eps
+            || self.max.x() + at.x() > width + eps
+            || self.max.y() + at.y() > height + eps
+    }
+}
+
+#[derive(Clone, Debug)]
+struct PasteShape {
+    element: TileElement,
+    bounds: Bounds,
+    curve_preview: Option<Vec<Coordinate>>,
+}
+
+impl PasteShape {
+    fn new(mut element: TileElement) -> Option<Self> {
+        if let TileElement::Arc { radius, start_angle, end_angle, .. } = &mut element {
+            let sweep = *end_angle - *start_angle;
+            if !radius.is_finite() || *radius <= 0.0 || !sweep.is_finite() {
+                return None;
+            }
+            if sweep <= 0.0 || sweep > TAU {
+                // The clipper expects a forward interval. Wrapped and full
+                // circles still use the tile model's counterclockwise sweep.
+                let sweep = if sweep <= 0.0 { sweep.rem_euclid(TAU) } else { TAU };
+                *start_angle = start_angle.rem_euclid(TAU);
+                *end_angle = *start_angle + if sweep == 0.0 { TAU } else { sweep };
+            }
+        }
+        let bounds = Bounds::of(&element)?;
+        // Tessellate the ghost once. Anchor changes only translate its points.
+        let curve_preview = matches!(&element, TileElement::Arc { .. } | TileElement::Spline { .. })
+            .then(|| {
+                let (w, h) = bounds.size();
+                element.stroke_points(w.max(h) / 512.0)
+            });
+        Some(Self { element, bounds, curve_preview })
+    }
+
+    fn scale(&mut self, factor: f64) {
+        let scale = |p: Coordinate| Coordinate::new(p.x() * factor, p.y() * factor);
+        match &mut self.element {
+            TileElement::Line { p0, p1 } => {
+                *p0 = scale(*p0);
+                *p1 = scale(*p1);
+            }
+            TileElement::Arc { center, radius, .. } => {
+                *center = scale(*center);
+                *radius *= factor;
+            }
+            TileElement::Spline { control } => *control = control.map(scale),
+            TileElement::Sketch { points } => points.iter_mut().for_each(|point| *point = scale(*point)),
+            TileElement::Point { at } => *at = scale(*at),
+        }
+        self.bounds = self.bounds.scaled(factor);
+        if let Some(points) = &mut self.curve_preview {
+            points.iter_mut().for_each(|point| *point = scale(*point));
+        }
+    }
+
+    fn draw(&self, painter: &egui::Painter, rect: egui::Rect, w: f64, h: f64, color: egui::Color32) {
+        if let Some(points) = &self.curve_preview {
+            let points = points.iter().map(|point| model_to_screen(rect, w, h, *point)).collect();
+            painter.add(egui::Shape::line(points, egui::Stroke::new(LINE_WIDTH, color)));
+        } else {
+            draw_element(painter, rect, w, h, &self.element, color);
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Stage {
+    ChooseSize,
+    Place,
+    GrowTo(f64, f64),
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum ResizeChoice {
+    Shapes,
+    Tile,
+    Cancel,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct PastePlacement {
+    // The viewport copies its state out of egui each frame. Keep the same
+    // geometry allocation until a resize choice actually changes the shapes.
+    shapes: Arc<Vec<PasteShape>>,
+    size: (f64, f64),
+    stage: Stage,
+    invalid: usize,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct GrowthView {
+    pub tile_rect: egui::Rect,
+    pub outline: egui::Rect,
+    pub zoom: f32,
+    pub pan: egui::Vec2,
+}
+
+impl PatternEditorState {
+    pub(super) fn begin_paste(&mut self, shapes: Arc<Vec<TileElement>>) {
+        if self.abandon_gesture() {
+            self.after_history_jump();
+        }
+        self.set_tool(PatternEditorTool::Select);
+        self.selected.clear();
+        self.error = None;
+        if self.note.as_deref().is_some_and(|text| text.starts_with(RESULT_PREFIX)) {
+            self.note = None;
+        }
+        let count = shapes.len();
+        let shapes: Vec<_> = Arc::unwrap_or_clone(shapes)
+            .into_iter()
+            .filter_map(PasteShape::new)
+            .collect();
+        let Some(bounds) = shapes.iter().map(|shape| shape.bounds).reduce(Bounds::union) else {
+            self.error = Some(format!("No shapes could be pasted ({count} left out)."));
+            return;
+        };
+        let size = bounds.size();
+        if !size.0.is_finite() || !size.1.is_finite() {
+            self.error = Some(format!("The shapes are too large to paste ({count} left out)."));
+            return;
+        }
+        let stage = if size.0 > self.tile.width + BOUNDARY_EPSILON_MM
+            || size.1 > self.tile.height + BOUNDARY_EPSILON_MM
+        {
+            Stage::ChooseSize
+        } else {
+            Stage::Place
+        };
+        let invalid = count - shapes.len();
+        self.paste = Some(PastePlacement { shapes: Arc::new(shapes), size, stage, invalid });
+    }
+
+    pub(super) fn cancel_paste(&mut self) -> bool {
+        if self.paste.take().is_some() {
+            self.error = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn paste_size_question(&self, units: TileUnitPreference) -> Option<String> {
+        let paste = self.paste.as_ref().filter(|paste| paste.stage == Stage::ChooseSize)?;
+        let suffix = match units {
+            TileUnitPreference::Inches => "in",
+            TileUnitPreference::Centimeters => "cm",
+        };
+        let step = units.step_mm();
+        Some(format!(
+            "The shapes are {:.3} x {:.3} {suffix}. The tile is {:.3} x {:.3} {suffix}.",
+            paste.size.0 / step,
+            paste.size.1 / step,
+            self.tile.width / step,
+            self.tile.height / step,
+        ))
+    }
+
+    pub(super) fn answer_paste_size(&mut self, choice: ResizeChoice, units: TileUnitPreference) {
+        let Some(paste) = self.paste.as_mut().filter(|paste| paste.stage == Stage::ChooseSize) else {
+            return;
+        };
+        match choice {
+            ResizeChoice::Shapes => {
+                let factor = (self.tile.width / paste.size.0)
+                    .min(self.tile.height / paste.size.1)
+                    .min(1.0);
+                for shape in Arc::make_mut(&mut paste.shapes) {
+                    shape.scale(factor);
+                }
+                paste.stage = Stage::Place;
+            }
+            ResizeChoice::Tile => {
+                let step = units.step_mm();
+                let grow = |old: f64, needed: f64| {
+                    if needed > old + BOUNDARY_EPSILON_MM {
+                        (needed / step).ceil() * step
+                    } else {
+                        old
+                    }
+                };
+                let w = grow(self.tile.width, paste.size.0);
+                let h = grow(self.tile.height, paste.size.1);
+                if !(w as f32).is_finite() || !(h as f32).is_finite() {
+                    self.error = Some("The tile cannot grow to that size.".into());
+                    return;
+                }
+                paste.stage = Stage::GrowTo(w, h);
+            }
+            ResizeChoice::Cancel => {
+                self.cancel_paste();
+            }
+        }
+    }
+
+    pub(super) fn paste_growth_view(&self, bounds: egui::Rect, current: egui::Rect) -> Option<GrowthView> {
+        let (w, h) = self.paste_growth_size()?;
+        let outline = egui::Rect::from_min_max(
+            egui::pos2(current.left(), current.bottom() - (h / self.tile.height) as f32 * current.height()),
+            egui::pos2(current.left() + (w / self.tile.width) as f32 * current.width(), current.bottom()),
+        );
+        let fitted = fitted_tile_rect(bounds, w, h, 1.0, egui::Vec2::ZERO);
+        if bounds.contains_rect(outline) {
+            let zoom = outline.width().max(outline.height()) / fitted.width().max(fitted.height());
+            return Some(GrowthView {
+                tile_rect: current,
+                outline,
+                zoom,
+                pan: outline.center() - bounds.center(),
+            });
+        }
+        let tile_rect = egui::Rect::from_min_max(
+            egui::pos2(fitted.left(), fitted.bottom() - (self.tile.height / h) as f32 * fitted.height()),
+            egui::pos2(fitted.left() + (self.tile.width / w) as f32 * fitted.width(), fitted.bottom()),
+        );
+        Some(GrowthView { tile_rect, outline: fitted, zoom: 1.0, pan: egui::Vec2::ZERO })
+    }
+
+    pub(super) fn paste_growth_size(&self) -> Option<(f64, f64)> {
+        match self.paste.as_ref()?.stage {
+            Stage::GrowTo(w, h) => Some((w, h)),
+            _ => None,
+        }
+    }
+
+    pub(super) fn draw_paste(
+        &self,
+        painter: &egui::Painter,
+        tile_rect: egui::Rect,
+        outline: egui::Rect,
+        pointer: Coordinate,
+        color: egui::Color32,
+    ) {
+        let Some(paste) = self.paste.as_ref().filter(|paste| paste.stage != Stage::ChooseSize) else {
+            return;
+        };
+        let anchor = self.assist_point(pointer);
+        let (w, h) = (self.tile.width, self.tile.height);
+        let origin = tile_rect.left_bottom();
+        let at = model_to_screen(tile_rect, w, h, anchor);
+        let shifted = tile_rect.translate(at - origin);
+        let inside = painter.with_clip_rect(outline);
+        let visible = painter.clip_rect().expand(2.0);
+        let faint = color.gamma_multiply(0.35);
+        for shape in paste.shapes.iter() {
+            let screen = egui::Rect::from_two_pos(
+                model_to_screen(shifted, w, h, shape.bounds.min),
+                model_to_screen(shifted, w, h, shape.bounds.max),
+            );
+            if !visible.intersects(screen) {
+                continue;
+            }
+            if outline.contains_rect(screen) {
+                shape.draw(painter, shifted, w, h, color);
+            } else {
+                shape.draw(painter, shifted, w, h, faint);
+                if outline.intersects(screen) {
+                    shape.draw(&inside, shifted, w, h, color);
+                }
+            }
+        }
+        if anchor != pointer && self.assists.object_snap {
+            painter.rect_stroke(
+                egui::Rect::from_center_size(at, egui::Vec2::splat(12.0)),
+                1.0,
+                egui::Stroke::new(2.0, BOUNDARY_DOT_COLOR),
+                egui::StrokeKind::Middle,
+            );
+        }
+    }
+
+    pub(super) fn place_paste(&mut self, point: Coordinate) {
+        let Some(paste) = self.paste.as_ref().filter(|paste| paste.stage != Stage::ChooseSize) else {
+            return;
+        };
+        let at = self.assist_point(point);
+        let mut tile = self.tile.clone();
+        let growth = if let Stage::GrowTo(w, h) = paste.stage {
+            // Growth at the top and right leaves all existing coordinates and
+            // styles intact. The candidate is only swapped in on success.
+            tile.width = w;
+            tile.height = h;
+            true
+        } else {
+            false
+        };
+        let first = tile.elements().len();
+        let (mut trimmed, mut outside) = (0, paste.invalid);
+        for shape in paste.shapes.iter() {
+            let moved = shape.element.translated(at.x(), at.y());
+            let pieces = clip_to_tile(&moved, tile.width, tile.height);
+            let count_before = tile.elements().len();
+            let offered = pieces.len();
+            for piece in pieces {
+                if tile.try_add(piece).is_ok() {
+                    tile.set_style(tile.elements().len() - 1, self.creation_style.clone());
+                }
+            }
+            let accepted = tile.elements().len() - count_before;
+            if accepted == 0 {
+                outside += 1;
+            } else if accepted != offered
+                || offered > 1
+                || shape.bounds.crosses_tile(at, tile.width, tile.height)
+            {
+                trimmed += 1;
+            }
+        }
+        let end = tile.elements().len();
+        if end == first {
+            self.error = Some(format!(
+                "None of the shapes could be placed inside the tile ({outside} left out). Move them and click again."
+            ));
+            return;
+        }
+        self.tile = tile;
+        self.paste = None;
+        self.error = None;
+        if trimmed != 0 || outside != 0 {
+            self.note = Some(format!("{RESULT_PREFIX} {trimmed} trimmed, {outside} left out."));
+        }
+        self.selected = (first..end).collect();
+        self.selection_highlight = None;
+        self.drop_angle_note();
+        self.refresh_untileable_lines();
+        let ready = Instant::now() + BOUNDARY_DOT_DELAY;
+        let points = self.tile.boundary_points();
+        let keep = if growth { 0 } else { self.continuation_ready_at.len().min(points.len()) };
+        self.continuation_ready_at.truncate(keep);
+        self.continuation_ready_at.extend(
+            points.iter().skip(keep).map(|point| point.is_continuation.then_some(ready)),
+        );
+        self.record_step();
+    }
+}

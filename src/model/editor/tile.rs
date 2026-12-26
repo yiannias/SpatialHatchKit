@@ -88,9 +88,8 @@ impl TileElement {
     /// Sample points used for boundary containment checks -- endpoints plus,
     /// for arcs, enough interior points that a bulging arc can't sneak past
     /// the tile edge between its two endpoints while both endpoints stay
-    /// inside. 33 samples is cheap (this runs on every `try_add`, an
-    /// interactive path) and far finer than any arc a human draws by hand.
-    fn boundary_check_samples(&self) -> Vec<Coordinate> {
+    /// inside. The arc and spline samples include their axis extrema.
+    pub(crate) fn boundary_check_samples(&self) -> Vec<Coordinate> {
         match self {
             TileElement::Line { p0, p1 } => vec![*p0, *p1],
             // Actual cubic extrema, rather than its conservative control hull:
