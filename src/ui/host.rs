@@ -81,6 +81,21 @@ pub enum HatchEvent {
         /// The pattern to remove, matched by name.
         name: String,
     },
+    /// The person clicked one of the open drawing's patterns to look at it
+    /// (see `PatternCatalog::drawing_patterns`). A host that reads a pattern's
+    /// lines only when they are needed reads them now.
+    Look {
+        /// The drawing's pattern, matched by name.
+        name: String,
+    },
+    /// Copy one of the open drawing's patterns into the person's own, under a
+    /// free name, and open the copy. The drawing does not change. An unsaved
+    /// draft was asked about before this is sent; a host that answers later
+    /// checks `ui::list::looking_at` before it opens the copy.
+    SaveCopy {
+        /// The drawing's pattern, matched by name.
+        name: String,
+    },
     /// Add patterns read from a `.pat` file, each with its clash choice.
     Import {
         /// Each parsed pattern paired with how to resolve a name clash.
@@ -101,6 +116,22 @@ pub enum HatchEvent {
         /// Where to write the file.
         path: PathBuf,
     },
+}
+
+/// The AutoCAD-style cursor a host asks the pattern editor to draw in place
+/// of the built-in cursor look.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CursorLook {
+    /// Length of each crosshair line as a percentage of the drawing area's
+    /// width or height, centered on the cursor. `100` reaches the edges.
+    pub size_percent: f32,
+    /// Half-width of the pick box in pixels. The box is `2 * pick_box + 1`
+    /// across.
+    pub pick_box: f32,
+    /// Color of the horizontal crosshair line and the pick box.
+    pub x: egui::Color32,
+    /// Color of the vertical crosshair line.
+    pub y: egui::Color32,
 }
 
 /// The colors the hatch list and editor paint with, already resolved for the
@@ -208,6 +239,35 @@ pub const ARC_MODE_ITEMS: &[(&str, &str, bool, &str)] = &[
     ("arc.start_end_radius", "Start, End, Radius", true, ""),
 ];
 
+/// Label and hover text of the three toggles every editor has.
+const SNAP_CAPS: [(&str, &str); 3] = [
+    ("GSNAP", "Grid snap: round points to the grid"),
+    (
+        "OSNAP",
+        "Object snap: snap to boundary points and tile edges",
+    ),
+    ("ORTHO", "Ortho: constrain lines to horizontal or vertical"),
+];
+
+/// Toggles as plain selectable labels, for a host without its own art.
+fn plain_caps<const N: usize>(
+    ui: &mut Ui,
+    states: [bool; N],
+    caps: [(&str, &str); N],
+) -> [bool; N] {
+    let mut clicked = [false; N];
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+        for (i, (label, tip)) in caps.into_iter().enumerate() {
+            clicked[i] = ui
+                .add(egui::Button::selectable(states[i], label))
+                .on_hover_text(tip)
+                .clicked();
+        }
+    });
+    clicked
+}
+
 /// What an app must provide to host the hatch list and editor. The four
 /// methods without a default are the minimum; the rest have defaults that
 /// describe a host with no special art, no reference checks and no DWG
@@ -227,18 +287,77 @@ pub trait HatchHost {
     /// app that made it.
     fn pat_description(&self) -> &str;
 
+    /// Whether the Line tool may move a free start point so that a line ending
+    /// on an object snap runs at an angle the tile can repeat. Only applies
+    /// with Polar on and Ortho off. The default keeps the start where it was
+    /// clicked, so the line stays red when its angle cannot repeat.
+    fn free_line_start_moves(&self) -> bool {
+        false
+    }
+
+    /// Whether the editor offers Hatch Angles in place of the Polar toggle: a
+    /// choice between angles matched while drawing and lines adjusted after
+    /// drawing, with a note beside each line that moved. The default is no.
+    fn hatch_angles(&self) -> bool {
+        false
+    }
+
+    /// Whether editor and list messages show in the window's footer instead of
+    /// over the drawing and under the settings at the left. The default is no,
+    /// so nothing changes for a host that does not ask.
+    fn footer_messages(&self) -> bool {
+        false
+    }
+
+    /// Whether the editor gives its preview, drawing, and large-view panes a
+    /// one-point rounded border, with the color behind the pane showing in the
+    /// corners. The default is no, so a host keeps the pens as they are today.
+    fn pane_borders(&self) -> bool {
+        false
+    }
+
+    /// The AutoCAD-style cursor look for the editor's drawing area, or `None`
+    /// to keep the built-in cursor shapes and icons. The default is `None`, so
+    /// nothing changes for a host that does not ask.
+    fn cursor_look(&self) -> Option<CursorLook> {
+        None
+    }
+
+    /// Outline and fill colors for the selection rectangle: `[window, crossing]`.
+    /// A window is left to right, a crossing right to left. The default uses the
+    /// published theme's blue and green at about 25 percent fill strength.
+    fn selection_box_colors(&self, ui: &Ui) -> [(Color32, Color32); 2] {
+        let colors = spatial_ui_kit::interface_tokens::theme_colors(ui)
+            .unwrap_or(spatial_ui_kit::interface_tokens::InterfaceColors::DARK);
+        let fill =
+            |color: Color32| Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 64);
+        [
+            (colors.pill_active, fill(colors.pill_active)),
+            (colors.highlight, fill(colors.highlight)),
+        ]
+    }
+
+    /// Draws the grid snap, object snap, and ortho toggles, for an editor whose
+    /// fourth one is the Hatch Angles choice. Same rules as
+    /// [`Self::drawing_assist_caps`]. The default draws plain labels.
+    fn snap_caps(&self, ui: &mut Ui, states: [bool; 3]) -> [bool; 3] {
+        plain_caps(ui, states, SNAP_CAPS)
+    }
+
     /// Paints the monochrome glyph for `key` into `rect` in `color`. Returns
-    /// `false` when the host has no art for `key`, and the caller falls back
-    /// to its own letter glyph. The default has no art.
+    /// `false` when there is no art for `key`, and the caller falls back to
+    /// its own letter glyph. The default draws the shared kit icon for `key`
+    /// from `spatial_ui_kit::tool_icons`, so a host gets the standard art
+    /// unless it overrides this method with its own.
     fn glyph(
         &self,
-        _painter: &Painter,
+        painter: &Painter,
         _ctx: &Context,
-        _rect: Rect,
-        _key: &str,
-        _color: Color32,
+        rect: Rect,
+        key: &str,
+        color: Color32,
     ) -> bool {
-        false
+        spatial_ui_kit::tool_icons::draw(painter, rect, key, color)
     }
 
     /// Draws the four drawing-assist toggles and returns which were clicked.
@@ -247,26 +366,8 @@ pub trait HatchHost {
     /// `polar_tip` is the hover text for the polar toggle, which varies by
     /// tool. The default draws plain selectable labels.
     fn drawing_assist_caps(&self, ui: &mut Ui, states: [bool; 4], polar_tip: &str) -> [bool; 4] {
-        let caps: [(&str, &str); 4] = [
-            ("GSNAP", "Grid snap: round points to the grid"),
-            (
-                "OSNAP",
-                "Object snap: snap to boundary points and tile edges",
-            ),
-            ("ORTHO", "Ortho: constrain lines to horizontal or vertical"),
-            ("POLAR", polar_tip),
-        ];
-        let mut clicked = [false; 4];
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
-            for (i, (label, tip)) in caps.into_iter().enumerate() {
-                clicked[i] = ui
-                    .add(egui::Button::selectable(states[i], label))
-                    .on_hover_text(tip)
-                    .clicked();
-            }
-        });
-        clicked
+        let [grid, object, ortho] = SNAP_CAPS;
+        plain_caps(ui, states, [grid, object, ortho, ("POLAR", polar_tip)])
     }
 
     /// The segments that draw one tile element, in tile millimetres. The
@@ -298,6 +399,35 @@ pub trait HatchHost {
     fn delete_blocker(&self, _name: &str) -> Option<String> {
         None
     }
+
+    /// The question the Delete box asks before it removes pattern `name`. The
+    /// default is the kit's own wording; a host overrides it to name its own
+    /// document or undo.
+    fn delete_question(&self, name: &str) -> String {
+        format!("Delete '{name}' from this drawing's hatch patterns? Undo brings it back.")
+    }
+
+    /// A plain line shown under the import clash question ("Replace it, keep
+    /// both, or skip") when pattern `name` clashes with one already present.
+    /// The default shows no line.
+    fn replace_note(&self, _name: &str) -> Option<String> {
+        None
+    }
+
+    /// Comment lines to write after pattern `name`'s hatch lines in a `.pat`
+    /// export. `tile` is the drawn tile and `chord_tolerance_mm` is the
+    /// tolerance the export compiles it with. Returned text is written after
+    /// the hatch lines, ending with a newline in the file's line endings.
+    /// `None`, the default, writes the file byte for byte as before.
+    fn pat_comments(&self, _tile: &PatternTile, _chord_tolerance_mm: f64) -> Option<String> {
+        None
+    }
+
+    /// Receives the `;%` comment lines an imported `.pat` file gives pattern
+    /// `name`, in file order and unchanged, when the kit parses the file for
+    /// import. Called once for each pattern that has comments. The default
+    /// does nothing; the kit does not interpret the comments.
+    fn pat_comments_read(&self, _name: &str, _comments: &[String]) {}
 
     /// Whether the host can write a DWG for a pattern. The editor offers
     /// Export to DWG only when this is `true`.
@@ -409,6 +539,42 @@ mod tests {
         }
     }
 
+    /// Counts the shapes a glyph call paints on a fresh layer, so a test can
+    /// tell a drawn icon from a `false` that paints nothing.
+    fn glyph_shape_count(key: &str) -> (bool, usize) {
+        let host = host();
+        let ctx = Context::default();
+        let layer = egui::LayerId::new(egui::Order::Foreground, egui::Id::unique(key));
+        let painter = Painter::new(ctx.clone(), layer, Rect::EVERYTHING);
+        let rect = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(24.0, 24.0));
+        let drawn = host.glyph(&painter, &ctx, rect, key, Color32::WHITE);
+        let count = ctx.graphics(|g| g.get(layer).map_or(0, |list| list.all_entries().count()));
+        (drawn, count)
+    }
+
+    #[test]
+    fn default_glyph_draws_kit_icons() {
+        for key in ["line", "trim"]
+            .into_iter()
+            .chain(ARC_MODE_ITEMS.iter().map(|item| item.0))
+        {
+            let (drawn, count) = glyph_shape_count(key);
+            assert!(drawn, "default glyph returned false for {key}");
+            assert!(count > 0, "default glyph painted nothing for {key}");
+        }
+        let (drawn, count) = glyph_shape_count("no.such.key");
+        assert!(!drawn, "unknown key should return false");
+        assert_eq!(count, 0, "unknown key should paint nothing");
+    }
+
+    #[test]
+    fn default_delete_question_is_todays_sentence() {
+        assert_eq!(
+            host().delete_question("Brick"),
+            "Delete 'Brick' from this drawing's hatch patterns? Undo brings it back."
+        );
+    }
+
     #[test]
     fn default_host_methods() {
         let host = host();
@@ -427,10 +593,22 @@ mod tests {
 
         let ctx = Context::default();
         let painter = Painter::new(ctx.clone(), egui::LayerId::background(), Rect::EVERYTHING);
-        assert!(!host.glyph(&painter, &ctx, Rect::EVERYTHING, "arc", Color32::WHITE));
+        assert!(!host.glyph(
+            &painter,
+            &ctx,
+            Rect::EVERYTHING,
+            "no.such.key",
+            Color32::WHITE
+        ));
         assert!(!host.paint_thumbnail(&painter, Rect::EVERYTHING, &entry()));
         assert_eq!(host.delete_blocker("Test"), None);
+        assert_eq!(host.replace_note("Test"), None);
+        assert_eq!(host.pat_comments(&tile, 0.05), None);
+        host.pat_comments_read("Test", &[]);
+        assert!(!host.pane_borders());
+        assert_eq!(host.cursor_look(), None);
         assert!(!host.can_export_dwg());
+        assert!(!host.footer_messages());
         assert!(!host.can_import_dwg());
         let error = host
             .import_dwg(std::path::Path::new("sample.dwg"))

@@ -48,27 +48,89 @@ pub fn pattern_def_to_pat_text(
         out.push_str(description);
     }
     out.push('\n');
-    // Six decimals, with -0.0 and -0.000000 folded to 0 so a clean value never
-    // prints a sign.
-    let clean = |v: f64| (v * 1e6).round() / 1e6 + 0.0;
     for line in &def.lines {
         // A .pat file's delta-x/delta-y are in the line's own frame (along,
         // across); the model stores the world-frame vector. See `pat_import`.
         let (delta_x, delta_y) = super::pat_import::offset_to_line_frame(line.angle, line.offset);
-        out.push_str(&format!(
-            "{:.6}, {:.6}, {:.6}, {:.6}, {:.6}",
-            clean(line.angle.to_degrees()),
-            clean(line.origin.x()),
-            clean(line.origin.y()),
-            clean(delta_x),
-            clean(delta_y),
-        ));
-        for dash in &line.dash_lengths {
-            out.push_str(&format!(", {:.6}", clean(*dash)));
-        }
+        let mut numbers = vec![
+            line.angle.to_degrees(),
+            line.origin.x(),
+            line.origin.y(),
+            delta_x,
+            delta_y,
+        ];
+        numbers.extend(line.dash_lengths.iter().copied());
+        out.push_str(&pat_family_line(&numbers));
         out.push('\n');
     }
     out
+}
+
+/// Adds host comment lines after the pattern text in `base`.
+///
+/// The comments follow the pattern's hatch lines, with every line break
+/// written in the file's own line ending and a newline after the last line.
+/// An empty comment string leaves `base` unchanged, so a host with no
+/// comments gets the same bytes as today.
+pub fn pat_text_with_comments(base: &str, comments: &str) -> String {
+    let newline = if base.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut normalized = comments.replace("\r\n", "\n").replace('\r', "\n");
+    if normalized.is_empty() {
+        return base.to_owned();
+    }
+    if !normalized.ends_with('\n') {
+        normalized.push('\n');
+    }
+    let mut out = base.to_owned();
+    if newline == "\r\n" {
+        out.push_str(&normalized.replace('\n', "\r\n"));
+    } else {
+        out.push_str(&normalized);
+    }
+    out
+}
+
+/// AutoCAD reads a `.pat` line of at most this many columns.
+const PAT_LINE_COLUMNS: usize = 80;
+/// Most decimals a number is written with.
+const MAX_PAT_DECIMALS: usize = 12;
+/// Fewest decimals a number is written with. Four decimals of an inch is
+/// 0.0013 mm, the rounding the reader allows for.
+const MIN_PAT_DECIMALS: usize = 4;
+
+/// One family line's numbers. Uses the most decimals that keep the line within
+/// [`PAT_LINE_COLUMNS`]. For each decimal count, the line keeps the space after
+/// each comma when it fits and drops it only when that is what lets the
+/// decimal count go up. If even the fewest decimals do not fit, the line is
+/// written at that fewest with no spaces and may run past the limit.
+fn pat_family_line(numbers: &[f64]) -> String {
+    for decimals in (MIN_PAT_DECIMALS..=MAX_PAT_DECIMALS).rev() {
+        for separator in [", ", ","] {
+            let line = numbers
+                .iter()
+                .map(|v| format_pat_number(*v, decimals))
+                .collect::<Vec<_>>()
+                .join(separator);
+            if line.len() <= PAT_LINE_COLUMNS {
+                return line;
+            }
+        }
+    }
+    numbers
+        .iter()
+        .map(|v| format_pat_number(*v, MIN_PAT_DECIMALS))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// `v` with exactly `decimals` decimals. A value that rounds to zero prints
+/// without a minus sign.
+fn format_pat_number(v: f64, decimals: usize) -> String {
+    let text = format!("{v:.decimals$}");
+    match text.strip_prefix('-') {
+        Some(rest) if rest.bytes().all(|b| b == b'0' || b == b'.') => rest.to_owned(),
+        _ => text,
+    }
 }
 
 /// Whether `point` lies on the pattern `line` draws, within `tol_mm` --
@@ -163,10 +225,46 @@ mod tests {
         let text = pattern_def_to_pat_text("TEST31", "a test pattern", &def, None);
         let mut lines = text.lines();
         assert_eq!(lines.next().unwrap(), "*TEST31,a test pattern");
+        // Eight decimals, no spaces after the commas: the most decimals that
+        // fit AutoCAD's 80 columns for this seven-number line (see
+        // `pat_numbers_take_the_most_decimals_that_fit`).
         assert_eq!(
             lines.next().unwrap(),
-            "0.000000, 0.000000, 0.000000, 0.000000, 5.000000, 3.000000, -2.000000"
+            "0.00000000,0.00000000,0.00000000,0.00000000,5.00000000,3.00000000,-2.00000000"
         );
+    }
+
+    #[test]
+    fn pat_numbers_take_the_most_decimals_that_fit() {
+        let def = FillPatternDef {
+            lines: vec![FillPatternLine {
+                angle: 0.0,
+                origin: Coordinate::new(0.0, 0.0),
+                offset: Coordinate::new(0.0, 5.0),
+                dash_lengths: vec![],
+            }],
+        };
+        let text = pattern_def_to_pat_text("A", "", &def, None);
+        assert_eq!(
+            text.lines().nth(1).unwrap(),
+            "0.000000000000, 0.000000000000, 0.000000000000, 0.000000000000, 5.000000000000"
+        );
+    }
+
+    #[test]
+    fn every_pat_line_fits_eighty_columns() {
+        let dashed = FillPatternDef {
+            lines: vec![FillPatternLine {
+                angle: 45f64.to_radians(),
+                origin: Coordinate::new(-123.456789, 98.7654321),
+                offset: Coordinate::new(-3.1415926535, 2.7182818284),
+                dash_lengths: vec![0.123456789012, -0.0987654321, 0.0, -1.2345678901],
+            }],
+        };
+        let text = pattern_def_to_pat_text("A", "", &dashed, None);
+        for line in text.lines().filter(|l| !l.starts_with('*')) {
+            assert!(line.len() <= 80, "{} columns: {line}", line.len());
+        }
     }
 
     #[test]

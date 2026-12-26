@@ -26,25 +26,22 @@
 use super::editor::{APPLY_FILL, PatternEditorState, SECONDARY_FILL, pill_button};
 use crate::model::PatternUnit;
 use crate::model::catalog::{ImportChoice, PatternCatalog};
-use crate::model::editor::parse_pat_text;
+use crate::model::editor::{parse_pat_comments, parse_pat_text};
 use crate::session::{GuardStep, ImportSession, SwitchChoice, SwitchGuard, SwitchTarget};
 /// Draft-name helpers the list shares with the session module.
 pub(super) use crate::session::{copy_draft_name, new_draft_name};
+use crate::ui::drawing_patterns;
 use crate::ui::thumbnail::paint_builtin_thumbnail;
 use crate::ui::{DwgImportOutcome, HatchEditorRequest, HatchEvent, HatchHost};
-use egui::{Pos2, Rect, Vec2};
-use spatial_ui_kit::sketch::{self as sm, ButtonKind, SketchFrame, StyleListMode};
+use spatial_ui_kit::manager_window::{ListButton, ListColumn, ManagerBody, equal_buttons};
+use spatial_ui_kit::sketch::StyleListMode;
 use spatial_ui_kit::style_list::{self as kit, ListEvent, ListRow, StyleList};
 
-/// Sketch units to screen points for this column. The design sketch is drawn
-/// at 1618 points wide; this column is a quarter of that.
-///
-/// The list's `SketchFrame` scales every measure by this, so the list's own
-/// widths and corners come out right. A host that paints a thumbnail with a
-/// matching corner radius reads this constant too.
+/// The scale the old sketch-drawn list used, kept for hosts that paint their
+/// own thumbnails with the list's corner radius (SDB's `thumbnail_corner`).
+/// The manager window's list draws at the live text scale instead.
 pub const LIST_SCALE: f32 = 0.72;
 
-const SCALE: f32 = LIST_SCALE;
 const STATE_KEY: &str = "hatch_kit_pattern_list_state";
 /// Key of the list's in-place rename in the kit list widget.
 pub(super) const RENAME_KEY: &str = "hatch_pattern_list";
@@ -70,6 +67,9 @@ struct ListState {
     /// a different session opens on a draft, its row starts renaming (the
     /// session id, and the `egui` time of the request).
     rename_after_open: Option<(u64, f64)>,
+    /// The drawing's pattern shown large in place of the editor. The editor's
+    /// session, and any draft in it, waits underneath.
+    looking_at: Option<String>,
 }
 
 fn load(ctx: &egui::Context) -> ListState {
@@ -107,6 +107,29 @@ pub(super) fn ask_to_close(ctx: &egui::Context) {
     ctx.request_repaint();
 }
 
+/// "Save to My Patterns" was pressed for `name`. The copy opens in the editor,
+/// in place of whatever is there, so a draft that is not saved is asked about
+/// first. Returns the event when there is nothing to ask.
+pub(super) fn ask_to_save_copy(
+    ctx: &egui::Context,
+    name: String,
+    dirty: bool,
+) -> Option<HatchEvent> {
+    let mut state = load(ctx);
+    state.notice = None;
+    let go = state.guard.request(SwitchTarget::SaveCopy(name), dirty);
+    store(ctx, state);
+    ctx.request_repaint();
+    go.map(open_event)
+}
+
+/// The drawing's pattern being looked at, if any. A host that takes a while to
+/// make a copy ([`HatchEvent::SaveCopy`]) opens it only while this still names
+/// the pattern: the person may be drawing again by then.
+pub fn looking_at(ctx: &egui::Context) -> Option<String> {
+    load(ctx).looking_at
+}
+
 /// Sets the List / Thumbnails choice.
 pub fn set_thumbnails(ctx: &egui::Context, thumbnails: bool) {
     let mut state = load(ctx);
@@ -125,6 +148,18 @@ pub fn set_notice(ctx: &egui::Context, result: Result<String, String>) {
     store(ctx, state);
 }
 
+/// Clears the list's notice, when the footer message showing it is dismissed.
+pub(super) fn clear_notice(ctx: &egui::Context) {
+    let mut state = load(ctx);
+    state.notice = None;
+    store(ctx, state);
+}
+
+/// The list's current notice, for a host that shows messages in the footer.
+pub(super) fn current_notice(ctx: &egui::Context) -> Option<Result<String, String>> {
+    load(ctx).notice
+}
+
 // ---------------------------------------------------------------------------
 // Drawing
 // ---------------------------------------------------------------------------
@@ -136,9 +171,6 @@ pub(super) struct ListInput<'a> {
     pub selected: Option<&'a str>,
     /// An unsaved New/Copy draft, shown as a last row and highlighted.
     pub draft: Option<&'a str>,
-    /// Gap kept under the column, matching the editor's status-line room, so
-    /// the buttons end level with the bottom of the frame around the panes.
-    pub bottom_inset: f32,
 }
 
 /// The event for opening the editor on a switch target. The list always opens
@@ -148,6 +180,7 @@ fn open_event(target: SwitchTarget) -> HatchEvent {
         SwitchTarget::Existing(name) => (Some(name), false),
         SwitchTarget::New => (None, false),
         SwitchTarget::Copy(name) => (Some(name), true),
+        SwitchTarget::SaveCopy(name) => return HatchEvent::SaveCopy { name },
         SwitchTarget::Close => return HatchEvent::Close,
     };
     HatchEvent::Open(HatchEditorRequest {
@@ -155,6 +188,27 @@ fn open_event(target: SwitchTarget) -> HatchEvent {
         copy,
         retargets: false,
     })
+}
+
+/// Starts a switch to `target` for a list action: a New/Copy draft is
+/// remembered so its row starts renaming once it opens, and the switch guard
+/// decides whether it opens now (clean) or after a prompt (dirty).
+fn request(
+    st: &mut ListState,
+    target: SwitchTarget,
+    dirty: bool,
+    session: u64,
+    now: f64,
+    events: &mut Vec<HatchEvent>,
+) {
+    st.notice = None;
+    st.looking_at = None;
+    if matches!(target, SwitchTarget::New | SwitchTarget::Copy(_)) {
+        st.rename_after_open = Some((session, now));
+    }
+    if let Some(go) = st.guard.request(target, dirty) {
+        events.push(open_event(go));
+    }
 }
 
 /// What the Delete button does for one pattern, decided before anything is
@@ -186,81 +240,37 @@ fn import_event(session: ImportSession) -> HatchEvent {
     }
 }
 
-/// Draws the column into `ui` (its whole available rectangle) and pushes any
-/// resulting events.
+/// Draws the pattern column into the manager window's list and pushes any
+/// resulting events. Returns the list's notice (a refused rename, a blocked
+/// delete, an import) for the footer, while it is showing.
 pub(super) fn show(
     ui: &mut egui::Ui,
+    body: &mut ManagerBody,
     host: &dyn HatchHost,
     catalog: &dyn PatternCatalog,
     input: &ListInput<'_>,
     editor: &mut PatternEditorState,
     events: &mut Vec<HatchEvent>,
-) {
+) -> Option<Result<String, String>> {
     let ctx = ui.ctx().clone();
     let mut st = load(&ctx);
 
     // The app answered an Apply that a switch was waiting on.
     if st.guard.awaiting_apply() && !editor.apply_in_flight() {
-        if let Some(target) = st.guard.apply_finished(!editor.has_error()) {
-            events.push(open_event(target));
+        match st.guard.apply_finished(!editor.has_error() && !editor.is_dirty()) {
+            Some(target) => events.push(open_event(target)),
+            // The draft was not saved: show it, with the reason.
+            None => st.looking_at = None,
         }
     }
 
-    let full = ui.available_rect_before_wrap();
-    ui.allocate_rect(full, egui::Sense::hover());
-    let area = Rect::from_min_max(
-        full.min,
-        Pos2::new(
-            full.right(),
-            (full.bottom() - input.bottom_inset).max(full.top() + 200.0),
-        ),
-    );
-    let sk = SketchFrame {
-        origin: area.min,
-        scale: SCALE,
-    };
-    let button_h = 39.0 * SCALE;
-    let gap = 8.0;
-
-    // Bottom-up: Import/Export row, New/Edit/Copy/Delete row, notice, list.
-    let row2 = Rect::from_min_size(
-        Pos2::new(area.left(), area.bottom() - button_h),
-        Vec2::new(area.width(), button_h),
-    );
-    let row1 = row2.translate(Vec2::new(0.0, -(button_h + gap)));
-    let notice_galley = st.notice.as_ref().map(|result| {
-        let color = match result {
-            Ok(_) => sm::palette::MUTED,
-            Err(_) => ui.visuals().error_fg_color,
-        };
-        let text = match result {
-            Ok(text) | Err(text) => text.as_str(),
-        };
-        ui.painter().layout(
-            text.to_owned(),
-            egui::FontId::proportional(12.0),
-            color,
-            area.width() - 8.0,
-        )
-    });
-    let notice_h = notice_galley
-        .as_ref()
-        .map_or(0.0, |galley| galley.size().y + gap);
-    let notice_top = row1.top() - gap - notice_h;
-    let frame = Rect::from_min_max(
-        Pos2::new(area.left(), area.top() + 22.0),
-        Pos2::new(area.right(), notice_top.max(area.top() + 120.0)),
-    );
-    if let Some(galley) = notice_galley {
-        let color = galley.job.sections.first().map(|s| s.format.color);
-        ui.painter().galley(
-            Pos2::new(area.left() + 4.0, notice_top + 2.0),
-            galley,
-            color.unwrap_or(sm::palette::MUTED),
-        );
-    }
-
-    sm::framed_region(ui, &sk, frame, Some("Hatch Patterns"));
+    // The drawing's own patterns, where the host keeps them apart.
+    let drawing = catalog.drawing_patterns();
+    st.looking_at = st
+        .looking_at
+        .take()
+        .filter(|name| drawing_patterns::find(catalog, name).is_some());
+    let looking = st.looking_at.is_some();
 
     let mut mode = st.mode;
 
@@ -283,12 +293,13 @@ pub(super) fn show(
                     // A host that paints nothing gets the kit's own preview, in
                     // the list's text colour.
                     if !host.paint_thumbnail(ui.painter(), rect, entry) {
-                        paint_builtin_thumbnail(
-                            ui.painter(),
-                            rect,
-                            entry,
-                            ui.visuals().text_color(),
-                        );
+                        // Beside the drawing's pictures, at their scale.
+                        let paint = if drawing.is_some() {
+                            drawing_patterns::paint_picture
+                        } else {
+                            paint_builtin_thumbnail
+                        };
+                        paint(ui.painter(), rect, entry, ui.visuals().text_color());
                     }
                 })
             } else {
@@ -299,7 +310,10 @@ pub(super) fn show(
     if let Some(draft) = input.draft {
         rows.push(ListRow::style(draft));
     }
-    let selected_index = if input.draft.is_some() {
+    let selected_index = if looking {
+        // The one selected row is in the drawing's section.
+        None
+    } else if input.draft.is_some() {
         Some(rows.len() - 1)
     } else {
         input
@@ -311,16 +325,6 @@ pub(super) fn show(
     let dirty = editor.is_dirty();
     let session = editor.session_id();
     let now = ctx.input(|i| i.time);
-    // New and Copy open a draft; its row starts renaming once it exists.
-    let request = |st: &mut ListState, target: SwitchTarget, events: &mut Vec<HatchEvent>| {
-        st.notice = None;
-        if matches!(target, SwitchTarget::New | SwitchTarget::Copy(_)) {
-            st.rename_after_open = Some((session, now));
-        }
-        if let Some(go) = st.guard.request(target, dirty) {
-            events.push(open_event(go));
-        }
-    };
     if let Some((from, at)) = st.rename_after_open {
         if now - at > RENAME_AFTER_OPEN_SECS {
             st.rename_after_open = None;
@@ -334,9 +338,13 @@ pub(super) fn show(
 
     let draft = input.draft;
     let allowed = |name: &str| Some(name) != draft;
+    let apply_in_flight = editor.apply_in_flight();
     // The same rule as the style managers: not empty, and not another pattern's
     // name (case-insensitively; the draft itself may change case).
     let validate = |original: &str, new: &str| {
+        if apply_in_flight {
+            return Err("Still saving. Try again in a moment.".to_owned());
+        }
         if new.trim().is_empty() {
             return Err("A name cannot be empty".to_owned());
         }
@@ -348,30 +356,96 @@ pub(super) fn show(
         }
         Ok(())
     };
+    // What a button or the row menu asked for. The list's closures all run
+    // inside one call, where the editor is already borrowed by the row menu,
+    // so they record the choice and it is acted on after the list is drawn.
+    #[derive(Clone, Copy)]
+    enum Ask {
+        New,
+        Edit,
+        Copy,
+        Delete,
+        Import,
+    }
+    let ask = std::cell::Cell::new(None::<Ask>);
+    let export_at = std::cell::RefCell::new(None::<egui::Response>);
     let mut extra = |ui: &mut egui::Ui, row_name: &str| -> bool {
-        let mut close = false;
         ui.separator();
         if ui.add(egui::Button::new("New").frame(false)).clicked() {
-            request(&mut st, SwitchTarget::New, events);
-            close = true;
+            ask.set(Some(Ask::New));
+            return true;
         }
-        let is_open_row = selected_name.as_deref() == Some(row_name);
+        let is_open_row = selected_name.as_deref() == Some(row_name) && !looking;
         ui.add_enabled_ui(is_open_row, |ui| {
             ui.menu_button("Export to…", |ui| editor.export_menu(ui, host))
                 .response
                 .on_disabled_hover_text("Open this pattern first to export it");
         });
-        close
+        false
     };
-    // The one List / Thumbnails switch (SDB TASK-488 step 6): the list's
-    // own `style_list::view_mode_switch`, in every entry point.
-    let list_frame = frame;
-    let list = StyleList::new(RENAME_KEY, &validate)
-        .duplicate_if(&allowed)
-        .delete_if(&allowed)
-        .extra_menu(&mut extra)
-        .show(ui, &sk, list_frame, rows, selected_index, &mut mode);
-    st.mode = mode;
+    let has_selection = selected_name
+        .as_deref()
+        .is_some_and(|n| catalog.find(n).is_some())
+        && input.draft.is_none()
+        && !looking;
+    let look_at = std::cell::RefCell::new(None::<String>);
+    let list = body.style_list(
+        ui,
+        ListColumn {
+            heading: if drawing.is_some() {
+                "My Patterns"
+            } else {
+                "Hatch Patterns"
+            },
+            search: None,
+            // The one List / Thumbnails switch (SDB TASK-488 step 6).
+            view: Some(&mut mode),
+            // New / Edit / Copy / Delete, then Import / Export.
+            button_rows: 2,
+        },
+        StyleList::new(RENAME_KEY, &validate)
+            .duplicate_if(&allowed)
+            .delete_if(&allowed)
+            .extra_menu(&mut extra),
+        rows,
+        selected_index,
+        |ui| {
+            ui.vertical(|ui| {
+                let buttons = [
+                    ListButton::new("New"),
+                    ListButton::new("Edit").enabled(has_selection),
+                    ListButton::new(kit::COPY_BUTTON_LABEL).enabled(has_selection),
+                    ListButton::new("Delete").enabled(has_selection),
+                ];
+                if let Some(index) = equal_buttons(ui, &buttons) {
+                    ask.set(Some([Ask::New, Ask::Edit, Ask::Copy, Ask::Delete][index]));
+                }
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let width = (ui.available_width() - 8.0) / 2.0;
+                    if spatial_ui_kit::row_button::row_button_wide(ui, "Import from…", width)
+                        .clicked()
+                    {
+                        ask.set(Some(Ask::Import));
+                    }
+                    // Kept every frame, not just the click's: a popup is drawn
+                    // each frame to stay open (see the end of `show`).
+                    // It exports what is in the editor, so not while looking at
+                    // something else.
+                    let export = ui
+                        .add_enabled_ui(!looking, |ui| {
+                            spatial_ui_kit::row_button::row_button_wide(ui, "Export to…", width)
+                        })
+                        .inner;
+                    export_at.replace((!looking).then_some(export));
+                });
+                if let Some(patterns) = drawing {
+                    let clicked = drawing_patterns::section(ui, patterns, st.looking_at.as_deref());
+                    look_at.replace(clicked);
+                }
+            });
+        },
+    );
     // Lets the host drop what it cached for patterns that are gone.
     host.end_frame(&names);
 
@@ -385,11 +459,25 @@ pub(super) fn show(
     };
     for event in list.events {
         match event {
+            // Back from looking at the drawing: the editor is still on it.
+            ListEvent::Select(index)
+                if looking
+                    && (index >= names.len()
+                        || input.draft.is_none()
+                            && selected_name
+                                .as_deref()
+                                .is_some_and(|n| n.eq_ignore_ascii_case(names[index]))) =>
+            {
+                st.looking_at = None;
+            }
             ListEvent::Select(index) => {
                 if index < names.len() && selected_index != Some(index) {
                     request(
                         &mut st,
                         SwitchTarget::Existing(names[index].to_owned()),
+                        dirty,
+                        session,
+                        now,
                         events,
                     );
                 }
@@ -404,73 +492,72 @@ pub(super) fn show(
                     "A saved pattern keeps its name. Copy it to make one under a new name.".into(),
                 ));
             }
-            ListEvent::Duplicate(name) => request(&mut st, SwitchTarget::Copy(name), events),
+            ListEvent::Duplicate(name) => request(
+                &mut st,
+                SwitchTarget::Copy(name),
+                dirty,
+                session,
+                now,
+                events,
+            ),
             ListEvent::Delete(name) => begin_delete(&mut st, &name),
             ListEvent::RenameRefused(..)
             | ListEvent::ViewModeChanged(_)
             | ListEvent::SetCurrent(_) => {}
         }
     }
+    st.mode = mode;
+    if let Some(name) = look_at.take() {
+        st.notice = None;
+        events.push(HatchEvent::Look { name: name.clone() });
+        st.looking_at = Some(name);
+    }
 
-    // New / Edit / Copy / Delete.
-    let has_selection = selected_name
-        .as_deref()
-        .is_some_and(|n| catalog.find(n).is_some())
-        && input.draft.is_none();
-    let button_gap = 10.0;
-    match sm::button_row(
-        ui,
-        &sk,
-        row1,
-        button_gap,
-        &["New", "Edit", kit::COPY_BUTTON_LABEL, "Delete"],
-        &[],
-        &[true, has_selection, has_selection, has_selection],
-    ) {
-        Some(0) => request(&mut st, SwitchTarget::New, events),
-        Some(1) => {
+    match ask.get() {
+        Some(Ask::New) => request(&mut st, SwitchTarget::New, dirty, session, now, events),
+        Some(Ask::Edit) => {
             if let Some(name) = &selected_name {
-                request(&mut st, SwitchTarget::Existing(name.clone()), events);
+                request(
+                    &mut st,
+                    SwitchTarget::Existing(name.clone()),
+                    dirty,
+                    session,
+                    now,
+                    events,
+                );
             }
         }
-        Some(2) => {
+        Some(Ask::Copy) => {
             if let Some(name) = &selected_name {
-                request(&mut st, SwitchTarget::Copy(name.clone()), events);
+                request(
+                    &mut st,
+                    SwitchTarget::Copy(name.clone()),
+                    dirty,
+                    session,
+                    now,
+                    events,
+                );
             }
         }
-        Some(3) => {
+        Some(Ask::Delete) => {
             if let Some(name) = &selected_name {
                 begin_delete(&mut st, name);
             }
         }
-        _ => {}
+        Some(Ask::Import) => {
+            st.notice = None;
+            import_from_file(&mut st, host, catalog);
+        }
+        None => {}
+    }
+    if let Some(export) = export_at.borrow_mut().take() {
+        egui::Popup::menu(&export).show(|ui| editor.export_menu(ui, host));
     }
 
-    // Import from... / Export to...
-    let half = (row2.width() - sk.len(button_gap)) / 2.0;
-    let import_rect = Rect::from_min_size(row2.min, Vec2::new(half, row2.height()));
-    let export_rect = Rect::from_min_size(
-        Pos2::new(row2.left() + half + sk.len(button_gap), row2.top()),
-        Vec2::new(half, row2.height()),
-    );
-    if sm::sketch_button(
-        ui,
-        &sk,
-        import_rect,
-        "Import from…",
-        ButtonKind::Normal,
-        true,
-    )
-    .clicked()
-    {
-        st.notice = None;
-        import_from_file(&mut st, host, catalog);
-    }
-    let export = sm::sketch_button(ui, &sk, export_rect, "Export to…", ButtonKind::Normal, true);
-    egui::Popup::menu(&export).show(|ui| editor.export_menu(ui, host));
-
-    prompts(&ctx, &mut st, editor, events);
+    prompts(&ctx, &mut st, editor, events, host);
+    let notice = st.notice.clone();
     store(&ctx, st);
+    notice
 }
 
 /// Picks a `.pat`, `.dwg` or `.svg` file and starts an import session for
@@ -511,7 +598,7 @@ fn import_from_file(st: &mut ListState, host: &dyn HatchHost, catalog: &dyn Patt
             return;
         }
     };
-    match import_session_from_text(&text, catalog) {
+    match import_session_from_text(&text, catalog, host) {
         Ok(session) => {
             st.import_to_all = false;
             st.import = Some(session);
@@ -556,8 +643,14 @@ fn begin_pattern_import(
 fn import_session_from_text(
     text: &str,
     catalog: &dyn PatternCatalog,
+    host: &dyn HatchHost,
 ) -> Result<ImportSession, String> {
     let mut parse = parse_pat_text(text);
+    for (name, comments) in parse_pat_comments(text) {
+        if !comments.is_empty() {
+            host.pat_comments_read(&name, &comments);
+        }
+    }
     if parse.patterns.is_empty() {
         let why = parse
             .warnings
@@ -587,10 +680,11 @@ fn prompts(
     st: &mut ListState,
     editor: &mut PatternEditorState,
     events: &mut Vec<HatchEvent>,
+    host: &dyn HatchHost,
 ) {
     if let Some(target) = st.guard.asking().cloned() {
         let mut choice = None;
-        modal(ctx, "hatch_list_switch", |ui| {
+        let question = modal(ctx, "hatch_list_switch", |ui| {
             ui.heading("Unsaved changes");
             ui.label(format!(
                 "'{}' has changes that have not been saved.",
@@ -617,9 +711,18 @@ fn prompts(
                 }
             });
         });
+        // Escape (or a click on the question's backdrop) answers it the safe
+        // way, as the shared question card does: keep editing.
+        if choice.is_none() && question.should_close() {
+            choice = Some(SwitchChoice::Cancel);
+        }
         if let Some(choice) = choice {
             if matches!(choice, SwitchChoice::Cancel) {
                 st.rename_after_open = None;
+                if matches!(target, SwitchTarget::SaveCopy(_)) {
+                    // "Keep editing" means the draft, not the drawing.
+                    st.looking_at = None;
+                }
             }
             match st.guard.choose(choice) {
                 GuardStep::StartApply => events.extend(editor.try_begin_apply()),
@@ -633,9 +736,7 @@ fn prompts(
         let mut answer = None;
         modal(ctx, "hatch_list_delete", |ui| {
             ui.heading("Delete pattern");
-            ui.label(format!(
-                "Delete '{name}' from this drawing's hatch patterns? Undo brings it back."
-            ));
+            ui.label(host.delete_question(&name));
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 if pill_button(ui, true, "Delete", APPLY_FILL).clicked() {
@@ -690,6 +791,21 @@ fn prompts(
     if let Some(session) = st.import.as_mut() {
         if let Some((pattern, left)) = session.pending() {
             let name = pattern.name.clone();
+            let other_names: Vec<String> = session
+                .pending_names()
+                .into_iter()
+                .skip(1)
+                .map(str::to_owned)
+                .collect();
+            let others: Vec<(String, Option<String>)> = other_names
+                .into_iter()
+                .map(|other| {
+                    let note = host.replace_note(&other);
+                    (other, note)
+                })
+                .collect();
+            let current_note = host.replace_note(&name);
+            let note_lines = clash_note_lines(current_note.as_deref(), &others);
             let mut choice = None;
             let mut to_all = st.import_to_all;
             modal(ctx, "hatch_list_import_clash", |ui| {
@@ -697,6 +813,9 @@ fn prompts(
                 ui.label(format!(
                     "This drawing already has a pattern named '{name}'. Replace it, keep both, or skip the one in the file?"
                 ));
+                for note in &note_lines {
+                    ui.label(note);
+                }
                 if left > 1 {
                     ui.checkbox(
                         &mut to_all,
@@ -735,11 +854,49 @@ fn prompts(
     }
 }
 
-fn modal(ctx: &egui::Context, id: &str, content: impl FnOnce(&mut egui::Ui)) {
+/// Note lines shown under the import clash question. The current clash's note
+/// stands alone; notes for the other still-undecided clashes each read
+/// "NAME: note", unless they all share one text, which is shown once.
+fn clash_note_lines(
+    current_note: Option<&str>,
+    others: &[(String, Option<String>)],
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Some(note) = current_note {
+        lines.push(note.to_owned());
+    }
+    let other_notes: Vec<(&str, &str)> = others
+        .iter()
+        .filter_map(|(name, note)| note.as_deref().map(|note| (name.as_str(), note)))
+        .collect();
+    if other_notes.is_empty() {
+        return lines;
+    }
+    let all_same = other_notes
+        .iter()
+        .all(|(_, note)| *note == other_notes[0].1);
+    if all_same && other_notes.len() > 1 {
+        let shared = other_notes[0].1;
+        if current_note != Some(shared) {
+            lines.push(shared.to_owned());
+        }
+    } else {
+        for (name, note) in other_notes {
+            lines.push(format!("{name}: {note}"));
+        }
+    }
+    lines
+}
+
+fn modal(
+    ctx: &egui::Context,
+    id: &str,
+    content: impl FnOnce(&mut egui::Ui),
+) -> egui::ModalResponse<()> {
     egui::Modal::new(egui::Id::unique(id)).show(ctx, |ui| {
         ui.set_max_width(360.0);
         content(ui);
-    });
+    })
 }
 
 /// Whether the unapplied-changes prompt may offer Apply: not while an earlier
@@ -752,6 +909,8 @@ fn guard_apply_enabled(editor: &PatternEditorState) -> bool {
 mod tests {
     use super::*;
     use crate::model::catalog::FillPatternDefData;
+    use crate::model::editor::ParsedPattern;
+    use crate::model::fill::FillPatternDef;
     use crate::model::line_pattern::LinePattern;
     use crate::ui::HatchTheme;
     use egui::Color32;
@@ -810,6 +969,327 @@ mod tests {
         }
     }
 
+    /// A host that words its own delete question.
+    struct NamedQuestionHost;
+
+    impl HatchHost for NamedQuestionHost {
+        fn theme(&self) -> HatchTheme {
+            TestHost.theme()
+        }
+
+        fn line_patterns(&self) -> &[LinePattern] {
+            &[]
+        }
+
+        fn pattern_unit(&self) -> PatternUnit {
+            PatternUnit::Millimeters
+        }
+
+        fn pat_description(&self) -> &str {
+            ""
+        }
+
+        fn delete_question(&self, name: &str) -> String {
+            format!("Host asks about {name}.")
+        }
+    }
+
+    /// A host that remembers the comment lines read from imported `.pat` text.
+    #[derive(Default)]
+    struct CommentsHost {
+        seen: std::cell::RefCell<Vec<(String, Vec<String>)>>,
+    }
+
+    impl HatchHost for CommentsHost {
+        fn theme(&self) -> HatchTheme {
+            TestHost.theme()
+        }
+
+        fn line_patterns(&self) -> &[LinePattern] {
+            &[]
+        }
+
+        fn pattern_unit(&self) -> PatternUnit {
+            PatternUnit::Millimeters
+        }
+
+        fn pat_description(&self) -> &str {
+            ""
+        }
+
+        fn pat_comments_read(&self, name: &str, comments: &[String]) {
+            self.seen
+                .borrow_mut()
+                .push((name.to_owned(), comments.to_vec()));
+        }
+    }
+
+    /// A host that words its own note under the import clash question.
+    struct ReplaceNoteHost;
+
+    impl HatchHost for ReplaceNoteHost {
+        fn theme(&self) -> HatchTheme {
+            TestHost.theme()
+        }
+
+        fn line_patterns(&self) -> &[LinePattern] {
+            &[]
+        }
+
+        fn pattern_unit(&self) -> PatternUnit {
+            PatternUnit::Millimeters
+        }
+
+        fn pat_description(&self) -> &str {
+            ""
+        }
+
+        fn replace_note(&self, name: &str) -> Option<String> {
+            (name == "Built-in").then(|| "Replacing keeps the old definition in undo.".to_owned())
+        }
+    }
+
+    /// A catalog where every name clashes.
+    struct ReservingAll;
+
+    impl PatternCatalog for ReservingAll {
+        fn patterns(&self) -> &[FillPatternDefData] {
+            &[]
+        }
+
+        fn is_reserved(&self, _name: &str) -> bool {
+            true
+        }
+    }
+
+    /// A host with one replace note per pattern name.
+    struct NamedNotesHost {
+        notes: &'static [(&'static str, &'static str)],
+    }
+
+    impl HatchHost for NamedNotesHost {
+        fn theme(&self) -> HatchTheme {
+            TestHost.theme()
+        }
+
+        fn line_patterns(&self) -> &[LinePattern] {
+            &[]
+        }
+
+        fn pattern_unit(&self) -> PatternUnit {
+            PatternUnit::Millimeters
+        }
+
+        fn pat_description(&self) -> &str {
+            ""
+        }
+
+        fn replace_note(&self, name: &str) -> Option<String> {
+            self.notes
+                .iter()
+                .find(|(pattern, _)| *pattern == name)
+                .map(|(_, note)| (*note).to_owned())
+        }
+    }
+
+    /// Every text string painted in `shapes`, one per line.
+    fn painted_text(shapes: &[egui::epaint::ClippedShape]) -> String {
+        fn walk(shape: &egui::Shape, out: &mut String) {
+            match shape {
+                egui::Shape::Text(text) => {
+                    out.push_str(text.galley.text());
+                    out.push('\n');
+                }
+                egui::Shape::Vec(inner) => inner.iter().for_each(|s| walk(s, out)),
+                _ => {}
+            }
+        }
+        let mut out = String::new();
+        for clipped in shapes {
+            walk(&clipped.shape, &mut out);
+        }
+        out
+    }
+
+    #[test]
+    fn delete_box_paints_what_the_host_says() {
+        let ctx = egui::Context::default();
+        ctx.set_pixels_per_point(1.0);
+        let mut st = ListState {
+            confirm_delete: Some("Brick".into()),
+            ..Default::default()
+        };
+        let mut editor = PatternEditorState::default();
+        let mut events = Vec::new();
+        // Two frames: a window is placed on the first and painted on the second.
+        let mut text = String::new();
+        for _ in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(600.0, 500.0),
+                )),
+                ..Default::default()
+            };
+            let mut frame = ctx.run_ui(input, |ui| {
+                prompts(
+                    ui.ctx(),
+                    &mut st,
+                    &mut editor,
+                    &mut events,
+                    &NamedQuestionHost,
+                );
+            });
+            text = painted_text(&frame.shapes);
+            frame.textures_delta.clear();
+        }
+        assert!(text.contains("Host asks about Brick."), "{text}");
+    }
+
+    fn prompt_text(st: &mut ListState, host: &dyn HatchHost) -> String {
+        let ctx = egui::Context::default();
+        ctx.set_pixels_per_point(1.0);
+        let mut editor = PatternEditorState::default();
+        let mut events = Vec::new();
+        let mut text = String::new();
+        for _ in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(600.0, 500.0),
+                )),
+                ..Default::default()
+            };
+            let mut frame = ctx.run_ui(input, |ui| {
+                prompts(ui.ctx(), st, &mut editor, &mut events, host);
+            });
+            text = painted_text(&frame.shapes);
+            frame.textures_delta.clear();
+        }
+        text
+    }
+
+    #[test]
+    fn import_gives_each_pattern_with_comments_to_the_host() {
+        let host = CommentsHost::default();
+        let text = ";%UNITS=MM
+*ONE, first
+;% one note
+0, 0,0, 0,5
+*TWO, second
+0, 0,0, 0,4
+*THREE, third
+;% three note
+0, 0,0, 0,3
+";
+        let _session = import_session_from_text(text, &NoPatterns, &host).unwrap();
+        assert_eq!(
+            *host.seen.borrow(),
+            vec![
+                ("ONE".to_owned(), vec![";% one note".to_owned()]),
+                ("THREE".to_owned(), vec![";% three note".to_owned()]),
+            ]
+        );
+    }
+
+    #[test]
+    fn replace_note_shows_only_when_the_host_gives_one() {
+        let session = ImportSession::new(
+            vec![ParsedPattern {
+                name: "Built-in".into(),
+                description: String::new(),
+                def: FillPatternDef { lines: Vec::new() },
+                unit: None,
+            }],
+            0,
+            &Reserving,
+        );
+        let mut with_note = ListState {
+            import: Some(session.clone()),
+            ..Default::default()
+        };
+        let text = prompt_text(&mut with_note, &ReplaceNoteHost);
+        assert!(text.contains("Replace it, keep both, or skip"), "{text}");
+        assert!(
+            text.contains("Replacing keeps the old definition in undo."),
+            "{text}"
+        );
+        let mut without_note = ListState {
+            import: Some(session),
+            ..Default::default()
+        };
+        let text = prompt_text(&mut without_note, &TestHost);
+        assert!(text.contains("Replace it, keep both, or skip"), "{text}");
+        assert!(
+            !text.contains("Replacing keeps the old definition in undo."),
+            "{text}"
+        );
+    }
+
+    fn clash_state(names: &[&str]) -> ListState {
+        let patterns = names
+            .iter()
+            .map(|name| ParsedPattern {
+                name: (*name).to_owned(),
+                description: String::new(),
+                def: FillPatternDef { lines: Vec::new() },
+                unit: None,
+            })
+            .collect();
+        ListState {
+            import: Some(ImportSession::new(patterns, 0, &ReservingAll)),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn import_clash_shows_notes_for_every_undecided_clash() {
+        let notes = NamedNotesHost {
+            notes: &[
+                ("ONE", "One note."),
+                ("TWO", "Two is used by one fill."),
+                ("THREE", "Three is used by two fills."),
+            ],
+        };
+        let mut st = clash_state(&["ONE", "TWO", "THREE"]);
+        let text = prompt_text(&mut st, &notes);
+        assert!(text.contains("One note."), "{text}");
+        assert!(text.contains("TWO: Two is used by one fill."), "{text}");
+        assert!(
+            text.contains("THREE: Three is used by two fills."),
+            "{text}"
+        );
+        assert!(!text.contains("ONE: One note."), "{text}");
+
+        let shared = NamedNotesHost {
+            notes: &[
+                ("ONE", "One note."),
+                ("TWO", "Same note."),
+                ("THREE", "Same note."),
+            ],
+        };
+        let mut st = clash_state(&["ONE", "TWO", "THREE"]);
+        let text = prompt_text(&mut st, &shared);
+        assert!(text.contains("One note."), "{text}");
+        assert_eq!(text.matches("Same note.").count(), 1, "{text}");
+        assert!(!text.contains("TWO:"), "{text}");
+        assert!(!text.contains("THREE:"), "{text}");
+
+        let all_same = NamedNotesHost {
+            notes: &[
+                ("ONE", "Same note."),
+                ("TWO", "Same note."),
+                ("THREE", "Same note."),
+            ],
+        };
+        let mut st = clash_state(&["ONE", "TWO", "THREE"]);
+        let text = prompt_text(&mut st, &all_same);
+        assert_eq!(text.matches("Same note.").count(), 1, "{text}");
+        assert!(!text.contains("ONE: Same note."), "{text}");
+        assert!(!text.contains("TWO: Same note."), "{text}");
+        assert!(!text.contains("THREE: Same note."), "{text}");
+    }
+
     #[test]
     fn the_switch_prompt_cannot_choose_apply_while_one_is_in_flight() {
         let mut editor = PatternEditorState::default();
@@ -824,7 +1304,7 @@ mod tests {
 0, 0,0, 0,0.125, 0.5,-0.25
 ";
         let first = |text: &str| {
-            let session = import_session_from_text(text, &NoPatterns).unwrap();
+            let session = import_session_from_text(text, &NoPatterns, &TestHost).unwrap();
             session.into_items().remove(0).0
         };
         let inch = first(&format!(
@@ -891,7 +1371,7 @@ mod tests {
         let text = "*Brick, test
 0, 0,0, 0,0.125, 0.5,-0.25
 ";
-        let session = import_session_from_text(text, &NoPatterns).unwrap();
+        let session = import_session_from_text(text, &NoPatterns, &TestHost).unwrap();
         assert!(session.is_complete());
         match import_event(session) {
             HatchEvent::Import { items } => {

@@ -21,6 +21,8 @@ pub enum SwitchTarget {
     New,
     /// An editable copy of this catalog pattern under a fresh name.
     Copy(String),
+    /// The person's own copy of this pattern of the open drawing.
+    SaveCopy(String),
     /// Close the editor window.
     Close,
 }
@@ -175,6 +177,17 @@ impl ImportSession {
             .iter()
             .position(|c| c.is_none())
             .map(|i| (&self.items[i], left))
+    }
+
+    /// The names of every clashing pattern still awaiting a decision, in file
+    /// order. The first is the one [`pending`](Self::pending) asks about.
+    pub fn pending_names(&self) -> Vec<&str> {
+        self.items
+            .iter()
+            .zip(&self.choices)
+            .filter(|(_, choice)| choice.is_none())
+            .map(|(item, _)| item.name.as_str())
+            .collect()
     }
 
     /// Decides the first undecided clash, or every remaining one with `to_all`.

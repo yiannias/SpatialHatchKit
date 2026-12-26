@@ -34,14 +34,18 @@
 //!   re-tiling check used to verify a conversion is correct (task item 5).
 //! - [`angle_snap`]: drawing-time nearest-exportable-direction snapping and
 //!   the resize revalidation query (2026-09-25 decision (b)).
+//! - [`angle_fit`]: the smallest move that makes every line repeat, and the
+//!   tile shapes that keep an angle exact.
 //!
 //! See `docs/design/2026-09-24_pattern-editor-and-libraries.md`'s
 //! "Implementation notes (core)" section for the API summary and open
 //! design questions this module leaves for a UI agent and for Chris.
 
+pub mod angle_fit;
 pub mod angle_snap;
 pub mod clip;
 pub mod convert;
+mod curve_step;
 pub mod from_def;
 pub mod modify;
 pub mod pat_export;
@@ -52,17 +56,22 @@ pub mod svg_export;
 pub mod tile;
 pub mod trim_extend;
 
+pub use angle_fit::{
+    LineTurn, RepeatFit, TileShape, fit_lines_to_repeat, fit_to_repeat, repeat_steps, tile_shapes_for_angles,
+};
 pub use angle_snap::{
     exportable_directions, is_exportable_direction, snap_directions, snap_segment_end,
     soft_snap_segment_end, validate_exportable,
 };
 pub use convert::{DEFAULT_CHORD_TOLERANCE_MM, to_fill_pattern_def};
 pub use from_def::{
-    CopyTileError, ImportNote, SolidDashReason, tile_from_fill_pattern_def,
-    tile_from_fill_pattern_def_with_notes,
+    CopyTileError, ImportNote, SolidDashReason,
+    tile_from_fill_pattern_def, tile_from_fill_pattern_def_with_notes,
 };
-pub use pat_export::{family_contains_point, pattern_contains_point, pattern_def_to_pat_text};
-pub use pat_import::{ParsedPattern, PatParse, parse_pat_text};
+pub use pat_export::{
+    family_contains_point, pat_text_with_comments, pattern_contains_point, pattern_def_to_pat_text,
+};
+pub use pat_import::{ParsedPattern, PatParse, parse_pat_comments, parse_pat_text};
 pub use resize::{ResizeEdge, TileUnitPreference, resize_edge, snap_length};
 pub use snap::{BoundarySnapPoint, TileEdge, opposite_edge_point};
 pub use svg_export::tile_to_svg;

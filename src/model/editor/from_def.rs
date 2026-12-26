@@ -62,10 +62,19 @@ use crate::model::fill::{FillPatternDef, FillPatternLine};
 
 /// Spacings below this cannot be told apart from float noise.
 pub const MIN_SPACING_MM: f64 = 0.05;
+/// Inch grid (an eighth of an inch) that a tile edge snaps to.
+const INCH_GRID_MM: f64 = 25.4 / 8.0;
+/// Millimetre grid that a tile edge snaps to.
+const MM_GRID_MM: f64 = 0.1;
+/// Furthest a candidate tile edge may move to land on a grid value.
+const SNAP_WINDOW_MM: f64 = 0.05;
 /// Largest tile edge the conversion will build.
 pub const MAX_TILE_MM: f64 = 400.0;
 /// Most lines a converted tile may hold.
 pub const MAX_CHORDS: usize = 600;
+/// Most (width, height) pairs the tile search may check. Each pair is tested
+/// against every family, so this bounds the search's work.
+pub const MAX_CANDIDATE_PAIRS: usize = 250_000;
 /// Most elements a tile may hold when any family is dashed. A dashed tile
 /// draws one element per dash, so a dash that is tiny next to the tile hits
 /// this limit quickly.
@@ -192,10 +201,13 @@ fn family(line: &FillPatternLine) -> Result<Family, CopyTileError> {
 /// must land on lines (`t . normal` a whole number of spacings), and for a
 /// dashed family the dashes must land on dashes (the shift along the line,
 /// after accounting for the line change, a whole number of dash periods).
-fn translation_ok(f: &Family, t: (f64, f64)) -> bool {
+fn translation_ok(f: &Family, t: (f64, f64), repeat: Repeat) -> bool {
     let across = (t.0 * f.normal.0 + t.1 * f.normal.1) / f.spacing;
     let lines = across.round();
-    if (across - lines).abs() > 1e-6 {
+    let shift = t.0.hypot(t.1);
+    if (across - lines).abs() * f.spacing
+        > repeat_tol(f.spacing, shift, repeat, SPACING_ROUNDING_MULTIPLE)
+    {
         return false;
     }
     match &f.dashes {
@@ -203,9 +215,89 @@ fn translation_ok(f: &Family, t: (f64, f64)) -> bool {
         Some(dashes) => {
             let along = ((t.0 - lines * f.step.0) * f.dir.0 + (t.1 - lines * f.step.1) * f.dir.1)
                 / dashes.period;
-            (along - along.round()).abs() <= 1e-6
+            let shift = along.abs() * dashes.period;
+            (along - along.round()).abs() * dashes.period
+                <= repeat_tol(dashes.period, shift, repeat, PERIOD_ROUNDING_MULTIPLE)
         }
     }
+}
+
+/// How closely a family must repeat under a tile.
+///
+/// `Exact` is the check for numbers held in memory: a millionth of the family's
+/// own spacing or dash period. `Rounded(mm)` is for numbers read from a `.pat`
+/// file that are off by `mm` (half a unit of the file's last decimal). It only
+/// applies to lengths many times that rounding, so a fine pattern still has to
+/// repeat exactly.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Repeat {
+    Exact,
+    Rounded(f64),
+}
+
+/// The millimetre slack a repeat check allows for a length `scale` (a spacing
+/// or a dash period) under `repeat`.
+///
+/// `shift` is the length of the repeat being tested. A rounded number that
+/// is off by `d` moves a repeat `k` times as long by about `k` times `d`, so
+/// the slack grows with the shift as well.
+fn repeat_tol(scale: f64, shift: f64, repeat: Repeat, min_multiple: f64) -> f64 {
+    match repeat {
+        Repeat::Rounded(rounding_mm) if scale >= min_multiple * rounding_mm => {
+            rounding_mm * (1.0 + shift / scale)
+        }
+        _ => 1e-6 * scale,
+    }
+}
+
+/// A spacing is checked against the file's rounding only when it is this many
+/// roundings or more: a fine spacing cannot be told apart from its rounding.
+const SPACING_ROUNDING_MULTIPLE: f64 = 1000.0;
+/// Dash periods use a lower multiple, since circle chords have short periods.
+const PERIOD_ROUNDING_MULTIPLE: f64 = 100.0;
+
+/// Whether `v` sits on the inch or millimetre grid (to float precision).
+fn on_grid(v: f64) -> bool {
+    let on = |grid: f64| ((v / grid) - (v / grid).round()).abs() * grid < 1e-6;
+    on(INCH_GRID_MM) || on(MM_GRID_MM)
+}
+
+/// The grid value a candidate edge snaps to, when one lies within
+/// [`SNAP_WINDOW_MM`] and every family still repeats over it. An inch grid
+/// value is preferred to a millimetre one. Otherwise the candidate is kept.
+fn snap_edge(candidate: f64, fams: &[Family], axis: (f64, f64), repeat: Repeat) -> f64 {
+    for grid in [INCH_GRID_MM, MM_GRID_MM] {
+        let snapped = (candidate / grid).round() * grid;
+        if snapped > 0.0
+            && (snapped - candidate).abs() <= SNAP_WINDOW_MM
+            && fams
+                .iter()
+                .all(|f| translation_ok(f, (snapped * axis.0, snapped * axis.1), repeat))
+        {
+            return snapped;
+        }
+    }
+    candidate
+}
+
+/// Every grid value along `axis` that every family repeats over. Only used
+/// on an axis that some family constrains, so the grid cannot flood a tile
+/// the families leave free.
+fn grid_edges(fams: &[Family], axis: (f64, f64), repeat: Repeat) -> Vec<f64> {
+    let mut out = Vec::new();
+    for grid in [INCH_GRID_MM, MM_GRID_MM] {
+        let count = (MAX_TILE_MM / grid).floor() as usize;
+        for n in 1..=count {
+            let v = n as f64 * grid;
+            if fams
+                .iter()
+                .all(|f| translation_ok(f, (v * axis.0, v * axis.1), repeat))
+            {
+                out.push(v);
+            }
+        }
+    }
+    out
 }
 
 /// Translation lengths along one tile axis that can map `f` onto itself.
@@ -236,14 +328,29 @@ fn dedup(mut values: Vec<f64>) -> Vec<f64> {
     values
 }
 
-fn candidate_tiles(fams: &[Family]) -> Vec<(f64, f64)> {
+fn candidate_tiles(fams: &[Family], repeat: Repeat) -> Result<Vec<(f64, f64)>, CopyTileError> {
     let edges = |axis: (f64, f64)| {
-        dedup(
-            fams.iter()
-                .flat_map(|f| axis_candidates(f, axis))
-                .filter(|v| *v <= MAX_TILE_MM)
-                .collect(),
-        )
+        let raw: Vec<f64> = fams
+            .iter()
+            .flat_map(|f| axis_candidates(f, axis))
+            .filter(|v| *v <= MAX_TILE_MM)
+            .collect();
+        if repeat == Repeat::Exact {
+            return dedup(raw);
+        }
+        if raw.is_empty() {
+            return Vec::new();
+        }
+        // A rounded file puts a repeat a hair off its round value, and a
+        // family can need a multiple past the ones tried above. So the
+        // candidates are snapped to round values, and every grid value the
+        // families all repeat over is added.
+        let mut all: Vec<f64> = raw
+            .into_iter()
+            .map(|c| snap_edge(c, fams, axis, repeat))
+            .collect();
+        all.extend(grid_edges(fams, axis, repeat));
+        dedup(all)
     };
     let mut widths = edges((1.0, 0.0));
     let mut heights = edges((0.0, 1.0));
@@ -255,25 +362,38 @@ fn candidate_tiles(fams: &[Family]) -> Vec<(f64, f64)> {
     if heights.is_empty() {
         heights = widths.clone();
     }
+    // Every pair is checked against every family, so the pair count is the
+    // work. A rounded file's tolerance grows with the tile size, which lets
+    // nearly every grid value pass, and the pairs then grow with the square
+    // of the grid (11 million for ANSI31 at 6 decimals). Past the budget the
+    // search is given up, as too large to search, and the next pass runs.
+    if widths.len().saturating_mul(heights.len()) > MAX_CANDIDATE_PAIRS {
+        return Err(CopyTileError::TooLarge);
+    }
     let mut pairs: Vec<(f64, f64)> = widths
         .iter()
         .flat_map(|w| heights.iter().map(move |h| (*w, *h)))
         .filter(|(w, h)| *w <= MAX_TILE_MM && *h <= MAX_TILE_MM)
         .filter(|(w, h)| {
             fams.iter().all(|f| {
-                translation_ok(f, (*w, 0.0))
-                    && translation_ok(f, (0.0, *h))
+                translation_ok(f, (*w, 0.0), repeat)
+                    && translation_ok(f, (0.0, *h), repeat)
                     && is_exportable_direction(f.dir, *w, *h)
             })
         })
         .collect();
+    // Comfortable sizes first, then tiles whose edges are both round values
+    // (so 8 x 4 inches beats a near-miss of it), then the smallest area.
     pairs.sort_by(|a, b| {
         let small = |p: &(f64, f64)| p.0.min(p.1) < COMFORT_TILE_MM;
+        let round =
+            |p: &(f64, f64)| matches!(repeat, Repeat::Rounded(_)) && on_grid(p.0) && on_grid(p.1);
         small(a)
             .cmp(&small(b))
+            .then(round(b).cmp(&round(a)))
             .then((a.0 * a.1).partial_cmp(&(b.0 * b.1)).unwrap())
     });
-    pairs
+    Ok(pairs)
 }
 
 /// Clips the infinite line `normal . p = c` to `[0,w] x [0,h]`.
@@ -474,11 +594,40 @@ fn build_tile(fams: &[Family], w: f64, h: f64, limit: usize) -> Result<PatternTi
     Ok(tile)
 }
 
+/// How far a rounded number can throw a sample off after `span` mm of a
+/// family: each rounded offset or dash is off by up to
+/// `rounding_mm`, and a sample `n` lines or periods away carries
+/// `n` times that error. So the allowance grows with the index the sample
+/// reaches, which is what keeps a short tile from passing on a loose check.
+fn rounding_allowance(f: &Family, span: f64, rounding_mm: f64) -> f64 {
+    let lines = (span / f.spacing).ceil();
+    let periods = f
+        .dashes
+        .as_ref()
+        .map_or(0.0, |d| (span / d.period).ceil());
+    rounding_mm * (1.0 + lines + periods)
+}
+
 /// Both directions, sampled: every drawn element lies on an original family,
 /// and every original piece is reproduced across a block of tiles.
-fn verify(original: &FillPatternDef, tile: &PatternTile) -> bool {
-    const TOL: f64 = 1e-3;
+/// The sampling tolerance of the exact check (the long-standing value).
+const EXACT_VERIFY_TOL_MM: f64 = 1e-3;
+/// `exact_tol` is the sampling tolerance for [`Repeat::Exact`]. A
+/// [`Repeat::Rounded`] check takes its tolerance from the file's rounding.
+fn verify(original: &FillPatternDef, tile: &PatternTile, repeat: Repeat, exact_tol: f64) -> bool {
     let compiled = to_fill_pattern_def(tile, DEFAULT_CHORD_TOLERANCE_MM);
+    let fams = match families(original) {
+        Ok(fams) => fams,
+        Err(_) => return false,
+    };
+    let tile_span = tile.width.hypot(tile.height);
+    let tile_tol = match repeat {
+        Repeat::Exact => exact_tol,
+        Repeat::Rounded(rounding_mm) => fams
+            .iter()
+            .map(|f| rounding_allowance(f, tile_span, rounding_mm))
+            .fold(rounding_mm, f64::max),
+    };
     for element in tile.elements() {
         let samples: Vec<Coordinate> = match element {
             TileElement::Line { p0, p1 } => (0..=4)
@@ -495,20 +644,21 @@ fn verify(original: &FillPatternDef, tile: &PatternTile) -> bool {
         };
         if samples
             .iter()
-            .any(|p| !pattern_contains_point(original, *p, TOL))
+            .any(|p| !pattern_contains_point(original, *p, tile_tol))
         {
             return false;
         }
     }
     // Original -> compiled, over a 3 x 3 block of tiles.
-    let fams = match families(original) {
-        Ok(fams) => fams,
-        Err(_) => return false,
-    };
     let (bw, bh) = (3.0 * tile.width, 3.0 * tile.height);
+    let block_span = bw.hypot(bh);
     for f in &fams {
         let Ok(pieces) = family_pieces(f, bw, bh, usize::MAX) else {
             return false;
+        };
+        let tol = match repeat {
+            Repeat::Exact => exact_tol,
+            Repeat::Rounded(rounding_mm) => rounding_allowance(f, block_span, rounding_mm),
         };
         for piece in &pieces {
             let samples: Vec<Coordinate> = match piece {
@@ -525,7 +675,7 @@ fn verify(original: &FillPatternDef, tile: &PatternTile) -> bool {
             };
             if samples
                 .iter()
-                .any(|p| !pattern_contains_point(&compiled, *p, TOL))
+                .any(|p| !pattern_contains_point(&compiled, *p, tol))
             {
                 return false;
             }
@@ -535,7 +685,7 @@ fn verify(original: &FillPatternDef, tile: &PatternTile) -> bool {
 }
 
 /// The first exact tile for `def` within the search limits.
-fn exact_tile(def: &FillPatternDef) -> Result<PatternTile, CopyTileError> {
+fn exact_tile(def: &FillPatternDef, repeat: Repeat) -> Result<PatternTile, CopyTileError> {
     let fams = families(def)?;
     let dashed = fams.iter().any(|f| f.dashes.is_some());
     let limit = if dashed {
@@ -543,7 +693,7 @@ fn exact_tile(def: &FillPatternDef) -> Result<PatternTile, CopyTileError> {
     } else {
         MAX_CHORDS
     };
-    let candidates = candidate_tiles(&fams);
+    let candidates = candidate_tiles(&fams, repeat)?;
     if candidates.is_empty() {
         return Err(CopyTileError::NoCommonTile);
     }
@@ -553,7 +703,7 @@ fn exact_tile(def: &FillPatternDef) -> Result<PatternTile, CopyTileError> {
     let mut last = CopyTileError::NoCommonTile;
     for (w, h) in candidates.into_iter().take(tried) {
         match build_tile(&fams, w, h, limit) {
-            Ok(tile) if verify(def, &tile) => return Ok(tile),
+            Ok(tile) if verify(def, &tile, repeat, EXACT_VERIFY_TOL_MM) => return Ok(tile),
             Ok(_) => last = CopyTileError::NotExact,
             Err(error) => last = error,
         }
@@ -587,10 +737,89 @@ pub fn tile_from_fill_pattern_def(def: &FillPatternDef) -> Result<PatternTile, C
 
 /// Like [`tile_from_fill_pattern_def`], and also says what the import changed
 /// that the user should know about. Empty notes mean the tile is exact.
+///
+/// The search, and the first tile that passes is returned:
+/// 1. an exact round-size tile;
+/// 2. a round-size tile that repeats within the rounding of a 6 decimal inch
+///    file (1.3e-5 mm, with a safety factor), then 5 decimals, then 4. The
+///    rounded tile is taken when the exact search gives a non-round near miss
+///    within 0.05 mm of it (203.19999 for an 8 inch tile), or when the exact
+///    search fails for lack of a repeat. A round tile far from an exact one
+///    is not taken, so in-memory patterns keep their exact tile;
+/// 3. the exact tile, or the exact search's error and notes.
+///
+/// 4. only when steps 1 to 3 find no tile for a dashed pattern: the same
+///    pattern drawn solid, with an [`ImportNote`] saying so (the HEAD fallback).
+///
+/// Every tile is verified against its own allowance, so a wrong tile is not
+/// returned.
 pub fn tile_from_fill_pattern_def_with_notes(
     def: &FillPatternDef,
 ) -> Result<(PatternTile, Vec<ImportNote>), CopyTileError> {
-    let error = match exact_tile(def) {
+    let exact = exact_tile(def, Repeat::Exact);
+    if let Ok(tile) = &exact {
+        if is_round_size(tile) {
+            return Ok((tile.clone(), Vec::new()));
+        }
+    }
+    // A failed exact search is retried only for dashed defs, which is what a
+    // rounded file looks like. Undashed in-memory lines are refused as before.
+    let rounding_error = match &exact {
+        Ok(_) => true,
+        Err(error) => {
+            matches!(error, CopyTileError::NoCommonTile | CopyTileError::NotExact)
+                && has_dashes(def)
+        }
+    };
+    if rounding_error {
+        for decimals in [6, 5, 4] {
+            let rounding_mm = 0.5 * 10f64.powi(-(decimals as i32)) * 25.4;
+            let Ok(rounded) = exact_tile(def, Repeat::Rounded(ROUNDING_SAFETY_FACTOR * rounding_mm))
+            else {
+                continue;
+            };
+            let near_exact = match &exact {
+                Ok(tile) => near_snap(&rounded, tile),
+                Err(_) => true,
+            };
+            if is_round_size(&rounded) && near_exact {
+                return Ok((rounded, Vec::new()));
+            }
+        }
+    }
+    match exact {
+        Ok(tile) => Ok((tile, Vec::new())),
+        Err(_) => tile_from_def_with_repeat(def, Repeat::Exact),
+    }
+}
+
+/// Whether any family of `def` is dashed. Every family this crate writes to a
+/// `.pat` file carries a dash list (a continuous chord is a dash of its own
+/// length), so a dashed def is one that a rounded file could have produced.
+fn has_dashes(def: &FillPatternDef) -> bool {
+    def.lines.iter().any(|line| !line.dash_lengths.is_empty())
+}
+
+/// Whether `rounded` is a snapped copy of `exact`: each edge within 0.05 mm.
+fn near_snap(rounded: &PatternTile, exact: &PatternTile) -> bool {
+    (rounded.width - exact.width).abs() <= SNAP_WINDOW_MM
+        && (rounded.height - exact.height).abs() <= SNAP_WINDOW_MM
+}
+
+/// Whether both edges of `tile` sit on a round inch or millimetre value.
+fn is_round_size(tile: &PatternTile) -> bool {
+    on_grid(tile.width) && on_grid(tile.height)
+}
+
+/// How many roundings a repeat check allows for. A repeat's error adds up
+/// over an offset, an origin and a dash, so one rounding is too tight.
+const ROUNDING_SAFETY_FACTOR: f64 = 4.0;
+
+fn tile_from_def_with_repeat(
+    def: &FillPatternDef,
+    repeat: Repeat,
+) -> Result<(PatternTile, Vec<ImportNote>), CopyTileError> {
+    let error = match exact_tile(def, repeat) {
         Ok(tile) => return Ok((tile, Vec::new())),
         Err(error) => error,
     };
@@ -608,7 +837,7 @@ pub fn tile_from_fill_pattern_def_with_notes(
         }
         _ => return Err(error),
     };
-    let tile = exact_tile(&without_dashes(def)).map_err(|_| error)?;
+    let tile = exact_tile(&without_dashes(def), Repeat::Exact).map_err(|_| error)?;
     let notes = dashed
         .into_iter()
         .map(|family_index| ImportNote::DashesDrawnSolid {
@@ -687,7 +916,7 @@ mod tests {
             let tile = tile_from_fill_pattern_def(&source)
                 .unwrap_or_else(|e| panic!("angle {angle} spacing {spacing}: {e}"));
             assert!(!tile.elements().is_empty());
-            assert!(verify(&source, &tile));
+            assert!(verify(&source, &tile, Repeat::Exact, EXACT_VERIFY_TOL_MM));
         }
     }
 
@@ -949,4 +1178,340 @@ mod tests {
         assert!(tile.elements().len() <= MAX_DASH_ELEMENTS);
         import_round_trip(&without_dashes(&source));
     }
+
+    /// A tile of the common 8 x 4 inch size with the given drawn elements.
+    fn inch_tile(elements: Vec<TileElement>) -> PatternTile {
+        let mut tile = PatternTile::new_rectangular(203.2, 101.6);
+        for element in elements {
+            tile.try_add(element).expect("element fits the tile");
+        }
+        tile
+    }
+
+    /// Exports `tile` to lines, imports them back, and checks the reopened
+    /// tile draws the same points over one tile and a 3 x 3 block.
+    fn reopen_round_trip(label: &str, tile: &PatternTile) -> PatternTile {
+        reopen_round_trip_at(label, tile, DEFAULT_CHORD_TOLERANCE_MM)
+    }
+
+    /// Like [`reopen_round_trip`], with the arc chord tolerance given.
+    fn reopen_round_trip_at(label: &str, tile: &PatternTile, tolerance_mm: f64) -> PatternTile {
+        let source = to_fill_pattern_def(tile, tolerance_mm);
+        let reopened = tile_from_fill_pattern_def(&source)
+            .unwrap_or_else(|e| panic!("{label}: reopen failed with {e:?}: {e}"));
+        eprintln!(
+            "{label}: reopened {} x {} mm with {} elements",
+            reopened.width,
+            reopened.height,
+            reopened.elements().len()
+        );
+        let copy = to_fill_pattern_def(&reopened, tolerance_mm);
+        let (w, h) = (reopened.width, reopened.height);
+        assert_same_drawing(&source, &copy, w, h);
+        assert_same_drawing(&source, &copy, 3.0 * w, 3.0 * h);
+        reopened
+    }
+
+    #[test]
+    fn fine_tolerance_circle_reopens_at_the_eight_by_four_inch_size() {
+        // A 0.01 mm chord tolerance steps the circle into 900 chords. Some
+        // of them used to come out just off every exportable direction, so
+        // no rectangular tile could repeat them.
+        let tile = inch_tile(vec![TileElement::Arc {
+            center: Coordinate::new(101.6, 50.8),
+            radius: 30.0,
+            start_angle: 0.0,
+            end_angle: std::f64::consts::TAU,
+        }]);
+        let reopened = reopen_round_trip_at("circle r30 at 0.01 mm", &tile, 0.01);
+        assert!((reopened.width - 203.2).abs() < 1e-6);
+        assert!((reopened.height - 101.6).abs() < 1e-6);
+    }
+
+    #[test]
+    fn circle_tile_reopens_at_the_eight_by_four_inch_size() {
+        let tile = inch_tile(vec![TileElement::Arc {
+            center: Coordinate::new(101.6, 50.8),
+            radius: 30.0,
+            start_angle: 0.0,
+            end_angle: std::f64::consts::TAU,
+        }]);
+        reopen_round_trip("circle r30", &tile);
+    }
+
+    #[test]
+    fn fine_tolerance_circle_and_slope_line_reopen_together() {
+        let tile = inch_tile(vec![
+            TileElement::Arc {
+                center: Coordinate::new(101.6, 50.8),
+                radius: 30.0,
+                start_angle: 0.0,
+                end_angle: std::f64::consts::TAU,
+            },
+            TileElement::Line {
+                p0: Coordinate::new(0.0, 0.0),
+                p1: Coordinate::new(203.2, 40.64),
+            },
+        ]);
+        let reopened = reopen_round_trip_at("circle plus slope at 0.01 mm", &tile, 0.01);
+        assert!((reopened.width - 203.2).abs() < 1e-6);
+        assert!((reopened.height - 101.6).abs() < 1e-6);
+    }
+
+    #[test]
+    fn steep_slope_line_reopens_at_the_eight_by_four_inch_size() {
+        // Slope 1:5 across the whole tile width.
+        let tile = inch_tile(vec![TileElement::Line {
+            p0: Coordinate::new(0.0, 0.0),
+            p1: Coordinate::new(203.2, 40.64),
+        }]);
+        reopen_round_trip("slope 1:5", &tile);
+    }
+
+    #[test]
+    fn circle_and_slope_line_together_reopen() {
+        let tile = inch_tile(vec![
+            TileElement::Arc {
+                center: Coordinate::new(101.6, 50.8),
+                radius: 30.0,
+                start_angle: 0.0,
+                end_angle: std::f64::consts::TAU,
+            },
+            TileElement::Line {
+                p0: Coordinate::new(0.0, 0.0),
+                p1: Coordinate::new(203.2, 40.64),
+            },
+        ]);
+        reopen_round_trip("circle plus slope 1:5", &tile);
+    }
+
+    #[test]
+    fn straight_axis_lines_still_reopen_at_the_eight_by_four_inch_size() {
+        let tile = inch_tile(vec![
+            TileElement::Line {
+                p0: Coordinate::new(0.0, 25.4),
+                p1: Coordinate::new(203.2, 25.4),
+            },
+            TileElement::Line {
+                p0: Coordinate::new(50.8, 0.0),
+                p1: Coordinate::new(50.8, 101.6),
+            },
+        ]);
+        let reopened = reopen_round_trip("axis lines", &tile);
+        assert_eq!((reopened.width, reopened.height), (203.2, 101.6));
+    }
+
+    /// Scales every number of a family list (positions, offsets, dashes) by
+    /// `factor`. Used to go between millimetres and inches.
+    fn scale_def(def: &FillPatternDef, factor: f64) -> FillPatternDef {
+        FillPatternDef {
+            lines: def
+                .lines
+                .iter()
+                .map(|line| FillPatternLine {
+                    angle: line.angle,
+                    origin: Coordinate::new(line.origin.x() * factor, line.origin.y() * factor),
+                    offset: Coordinate::new(line.offset.x() * factor, line.offset.y() * factor),
+                    dash_lengths: line.dash_lengths.iter().map(|d| d * factor).collect(),
+                })
+                .collect(),
+        }
+    }
+
+    /// Rounds every number of a `.pat` text to `decimals` places, as a file
+    /// saved with that many decimals would hold them. Header lines stay.
+    fn round_pat_numbers(text: &str, decimals: usize) -> String {
+        let mut out = String::new();
+        for line in text.lines() {
+            if line.is_empty() || line.starts_with('*') || line.starts_with(';') {
+                out.push_str(line);
+            } else {
+                let fields: Vec<String> = line
+                    .split(',')
+                    .map(|field| {
+                        let v: f64 = field.trim().parse().expect("a number");
+                        format!("{v:.decimals$}")
+                    })
+                    .collect();
+                out.push_str(&fields.join(", "));
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    /// One pass of the user's loop: the tile is written as inch `.pat` text
+    /// (millimetres divided by 25.4), read back, and converted to millimetres.
+    /// `decimals` rounds the file's numbers first, when given.
+    fn inch_pass(
+        tile: &PatternTile,
+        decimals: Option<usize>,
+    ) -> Result<PatternTile, CopyTileError> {
+        let inches = scale_def(
+            &to_fill_pattern_def(tile, DEFAULT_CHORD_TOLERANCE_MM),
+            1.0 / 25.4,
+        );
+        let mut text = crate::model::editor::pattern_def_to_pat_text(
+            "RT",
+            "",
+            &inches,
+            Some(crate::model::PatternUnit::Inches),
+        );
+        if let Some(decimals) = decimals {
+            text = round_pat_numbers(&text, decimals);
+        }
+        let parsed = crate::model::editor::parse_pat_text(&text);
+        let def = scale_def(&parsed.patterns[0].def, 25.4);
+        tile_from_fill_pattern_def(&def)
+    }
+
+    fn assert_eight_by_four(label: &str, tile: &PatternTile) {
+        assert!(
+            (tile.width - 203.2).abs() < 1e-9 && (tile.height - 101.6).abs() < 1e-9,
+            "{label}: tile is {} x {} mm, expected 203.2 x 101.6",
+            tile.width,
+            tile.height
+        );
+    }
+
+    /// The circle from the bug report: center (2.34, 2.5) in, radius 1.1 in.
+    fn bug_circle_tile() -> PatternTile {
+        inch_tile(vec![TileElement::Arc {
+            center: Coordinate::new(2.34 * 25.4, 2.5 * 25.4),
+            radius: 1.1 * 25.4,
+            start_angle: 0.0,
+            end_angle: std::f64::consts::TAU,
+        }])
+    }
+
+    fn slope_element() -> TileElement {
+        TileElement::Line {
+            p0: Coordinate::new(0.0, 0.0),
+            p1: Coordinate::new(203.2, 40.64),
+        }
+    }
+
+    #[test]
+    fn inch_round_trip_keeps_the_eight_by_four_size_on_every_pass() {
+        let cases = [
+            ("circle", inch_tile(bug_circle_tile().elements().to_vec())),
+            ("slope 1:5", inch_tile(vec![slope_element()])),
+            (
+                "circle and slope",
+                inch_tile({
+                    let mut all = bug_circle_tile().elements().to_vec();
+                    all.push(slope_element());
+                    all
+                }),
+            ),
+            (
+                "axis lines",
+                inch_tile(vec![
+                    TileElement::Line {
+                        p0: Coordinate::new(0.0, 25.4),
+                        p1: Coordinate::new(203.2, 25.4),
+                    },
+                    TileElement::Line {
+                        p0: Coordinate::new(50.8, 0.0),
+                        p1: Coordinate::new(50.8, 101.6),
+                    },
+                ]),
+            ),
+        ];
+        for (label, tile) in &cases {
+            let first = inch_pass(tile, None)
+                .unwrap_or_else(|e| panic!("{label}: first pass failed: {e}"));
+            assert_eight_by_four(&format!("{label}, first pass"), &first);
+            let second = inch_pass(&first, None)
+                .unwrap_or_else(|e| panic!("{label}: second pass failed: {e}"));
+            assert_eight_by_four(&format!("{label}, second pass"), &second);
+            let third = inch_pass(&second, None)
+                .unwrap_or_else(|e| panic!("{label}: third pass failed: {e}"));
+            assert_eight_by_four(&format!("{label}, third pass"), &third);
+        }
+    }
+
+    #[test]
+    fn inch_file_rounded_to_six_five_and_four_decimals_reads_the_circle() {
+        for decimals in [6, 5, 4] {
+            let tile = inch_pass(&bug_circle_tile(), Some(decimals))
+                .unwrap_or_else(|e| panic!("circle at {decimals} decimals: {e}"));
+            assert_eight_by_four(&format!("circle at {decimals} decimals"), &tile);
+        }
+    }
+
+    #[test]
+    fn inch_file_rounded_to_six_and_five_decimals_reads_the_slope() {
+        for decimals in [6, 5] {
+            let tile = inch_pass(&inch_tile(vec![slope_element()]), Some(decimals))
+                .unwrap_or_else(|e| panic!("slope at {decimals} decimals: {e}"));
+            assert_eight_by_four(&format!("slope at {decimals} decimals"), &tile);
+        }
+    }
+
+    #[test]
+    fn inch_file_rounded_to_four_decimals_reads_the_slope() {
+        // At 4 decimals each inch number is only good to about 0.0013 mm. The
+        // dashes must still repeat, so the tile is the 8 by 4 inch one. The old
+        // reader opened a 40.64 mm tile, drawn solid.
+        let tile = inch_pass(&inch_tile(vec![slope_element()]), Some(4))
+            .unwrap_or_else(|e| panic!("slope at 4 decimals: {e}"));
+        assert_eight_by_four("slope at 4 decimals", &tile);
+    }
+
+    #[test]
+    fn millimetre_file_rounded_to_four_decimals_reads_the_circle() {
+        let text = crate::model::editor::pattern_def_to_pat_text(
+            "MM",
+            "",
+            &to_fill_pattern_def(&bug_circle_tile(), DEFAULT_CHORD_TOLERANCE_MM),
+            Some(crate::model::PatternUnit::Millimeters),
+        );
+        let text = round_pat_numbers(&text, 4);
+        let parsed = crate::model::editor::parse_pat_text(&text);
+        // Millimetres rounded to 4 decimals: half a unit is 0.00005 mm.
+        let tile = tile_from_fill_pattern_def(&parsed.patterns[0].def)
+            .unwrap_or_else(|e| panic!("mm circle at 4 decimals: {e}"));
+        assert_eight_by_four("mm circle at 4 decimals", &tile);
+    }
+
+    /// The 4 decimal inch slope, read through the old entry point, never opens
+    /// as the 40.64 mm solid tile the old reader drew. It opens 8 by 4 inches.
+    #[test]
+    fn four_decimal_slope_never_opens_as_the_forty_point_six_four_solid_tile() {
+        let tile = inch_pass(&inch_tile(vec![slope_element()]), Some(4))
+            .unwrap_or_else(|e| panic!("slope at 4 decimals: {e}"));
+        assert!((tile.width - 40.64).abs() > 1e-6, "opened as 40.64 mm wide");
+        assert_eight_by_four("slope at 4 decimals", &tile);
+    }
+
+    /// Dashes whose numbers do not repeat (one dash off by 0.01 mm) are drawn
+    /// solid, with a note, as at HEAD. This happens only after the rounded
+    /// search has also failed to find a tile.
+    #[test]
+    fn dashes_that_do_not_repeat_are_drawn_solid_with_a_note() {
+        let mut def = to_fill_pattern_def(&inch_tile(vec![slope_element()]), DEFAULT_CHORD_TOLERANCE_MM);
+        for line in &mut def.lines {
+            if let Some(first) = line.dash_lengths.first_mut() {
+                *first += 0.01;
+            }
+        }
+        let (_, notes) = tile_from_fill_pattern_def_with_notes(&def)
+            .expect("a non-repeating dash imports solid, not refused");
+        assert!(
+            notes.iter().any(|n| matches!(n, ImportNote::DashesDrawnSolid { .. })),
+            "the solid import must carry a DashesDrawnSolid note"
+        );
+    }
+
+    /// A 7 decimal inch file is read as the exact 8 by 4 inch tile.
+    #[test]
+    fn inch_file_rounded_to_seven_decimals_reads_the_circle() {
+        let tile = inch_pass(&bug_circle_tile(), Some(7))
+            .unwrap_or_else(|e| panic!("circle at 7 decimals: {e}"));
+        assert_eight_by_four("circle at 7 decimals", &tile);
+    }
 }
+
+#[cfg(test)]
+mod fine_pattern_tests;

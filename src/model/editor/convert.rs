@@ -33,9 +33,12 @@
 //! add for that -- an appended, `#[serde(default)]` `Option<PatternTile>`
 //! next to `FillPatternDefData`, never touching `FillPatternDef` itself.
 
+use super::curve_step::{bezier_points, sampling_error, step_curve};
 use super::tile::{PatternTile, TileElement};
 use crate::model::Coordinate;
 use crate::model::fill::{FillPatternDef, FillPatternLine};
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::f64::consts::PI;
 
 /// One straight chord, the unit both arc segmentation and line-family
@@ -164,7 +167,7 @@ fn point_on_circle(center: Coordinate, radius: f64, angle: f64) -> Coordinate {
 
 /// Squared-distance-minimizing point-to-segment distance -- the primitive
 /// `max_deviation_from_polyline` samples against.
-fn distance_to_segment(p: Coordinate, a: Coordinate, b: Coordinate) -> f64 {
+pub(super) fn distance_to_segment(p: Coordinate, a: Coordinate, b: Coordinate) -> f64 {
     let abx = b.x() - a.x();
     let aby = b.y() - a.y();
     let len_sq = abx * abx + aby * aby;
@@ -211,12 +214,23 @@ fn circular_diff_mod_pi(a: f64, b: f64) -> f64 {
     d.min(PI - d)
 }
 
-fn chord_direction_exportable(p0: Coordinate, p1: Coordinate, width: f64, height: f64) -> bool {
+pub(super) fn chord_direction_exportable(p0: Coordinate, p1: Coordinate, width: f64, height: f64) -> bool {
     let d = (p1.x() - p0.x(), p1.y() - p0.y());
-    if d.0.hypot(d.1) < 1e-9 {
+    let len = d.0.hypot(d.1);
+    if len < 1e-9 {
         return true; // degenerate (zero-length) -- nothing to export, don't block on it
     }
-    is_direction_exportable(d, width, height, EXPORTABLE_MAX_K)
+    // The angle test expects a unit direction. A raw chord vector would make
+    // the tolerance depend on the chord length. The test is exact, not the
+    // loose lattice tolerance, so the stepper only keeps chords that repeat.
+    commensurate_lattice_vector_within(
+        (d.0 / len, d.1 / len),
+        width,
+        height,
+        EXPORTABLE_MAX_K,
+        EXACT_ANGLE_RAD,
+    )
+    .is_some()
 }
 
 /// How many of `dirs` `find_bridge` tries per endpoint before giving up on
@@ -232,7 +246,7 @@ const BRIDGE_CANDIDATE_LIMIT: usize = 40;
 
 /// Two lines, `p0 + s*d0` and `p1 + t*d1`, intersected -- `None` if
 /// parallel (no bridge possible through that direction pair).
-fn line_intersection(
+pub(super) fn line_intersection(
     p0: Coordinate,
     d0: (f64, f64),
     p1: Coordinate,
@@ -420,46 +434,183 @@ fn stepped_arc_chords(
     )
 }
 
-/// Every element in the tile, reduced to straight chords -- lines pass
-/// through unchanged, arcs are stepped per `chord_tolerance_mm` and the
-/// tile's own commensurate directions (`stepped_arc_chords`).
-fn tile_to_chords(tile: &PatternTile, chord_tolerance_mm: f64) -> Vec<Chord> {
-    let mut chords = Vec::new();
-    for element in tile.elements() {
-        match element {
-            TileElement::Spline { .. } | TileElement::Sketch { .. } => {
-                chords.extend(
-                    element
-                        .stroke_points(chord_tolerance_mm)
-                        .windows(2)
-                        .filter(|pair| pair[0] != pair[1])
-                        .map(|pair| Chord {
-                            p0: pair[0],
-                            p1: pair[1],
-                        }),
-                );
-            }
-            // Points are not chords; `to_fill_pattern_def` emits them as
-            // zero-length-dash families.
-            TileElement::Point { .. } => {}
-            TileElement::Line { p0, p1 } => chords.push(Chord { p0: *p0, p1: *p1 }),
-            TileElement::Arc {
-                center,
-                radius,
-                start_angle,
-                end_angle,
-            } => chords.extend(stepped_arc_chords(
-                *center,
-                *radius,
-                *start_angle,
-                *end_angle,
-                tile.width,
-                tile.height,
-                chord_tolerance_mm,
-            )),
+/// One element reduced to straight chords: a line passes through unchanged,
+/// an arc is stepped by `stepped_arc_chords`, and a spline or sketch by
+/// `curve_step`. Every curve chord runs in a direction that repeats on the
+/// tile.
+fn element_chords(
+    element: &TileElement,
+    width: f64,
+    height: f64,
+    chord_tolerance_mm: f64,
+) -> Vec<Chord> {
+    let joined = |joints: Vec<Coordinate>| {
+        joints
+            .windows(2)
+            .filter(|pair| pair[0] != pair[1])
+            .map(|pair| Chord {
+                p0: pair[0],
+                p1: pair[1],
+            })
+            .collect()
+    };
+    match element {
+        TileElement::Spline { .. } | TileElement::Sketch { .. } => {
+            joined(curve_joints(element, width, height, chord_tolerance_mm))
         }
+        // Points are not chords; `to_fill_pattern_def` emits them as
+        // zero-length-dash families.
+        TileElement::Point { .. } => Vec::new(),
+        TileElement::Line { p0, p1 } => vec![Chord { p0: *p0, p1: *p1 }],
+        TileElement::Arc {
+            center,
+            radius,
+            start_angle,
+            end_angle,
+        } => stepped_arc_chords(
+            *center,
+            *radius,
+            *start_angle,
+            *end_angle,
+            width,
+            height,
+            chord_tolerance_mm,
+        ),
     }
-    chords
+}
+
+/// How many joint points of stepped curves are remembered, over all curves
+/// (about 16 bytes each). Far more than one tile holds, even one imported from
+/// an SVG with thousands of curves.
+const REMEMBERED_JOINTS: usize = 1_000_000;
+
+/// A curve, the tile size, and the tolerance, as exact numbers.
+type CurveKey = (bool, Vec<u64>);
+
+struct Stepped {
+    joints: Vec<Coordinate>,
+    last_used: u64,
+}
+
+/// The stepped curves kept, dropping the least recently used when full.
+#[derive(Default)]
+struct SteppedCurves {
+    curves: HashMap<CurveKey, Stepped>,
+    joints: usize,
+    clock: u64,
+}
+
+impl SteppedCurves {
+    fn get(&mut self, key: &CurveKey) -> Option<Vec<Coordinate>> {
+        self.clock += 1;
+        let found = self.curves.get_mut(key)?;
+        found.last_used = self.clock;
+        Some(found.joints.clone())
+    }
+
+    fn insert(&mut self, key: CurveKey, joints: Vec<Coordinate>, budget: usize) {
+        // Each entry counts at least 1, so empty answers are bounded too.
+        let cost = |joints: &Vec<Coordinate>| joints.len() + 1;
+        self.clock += 1;
+        self.joints += cost(&joints);
+        let stepped = Stepped {
+            joints,
+            last_used: self.clock,
+        };
+        if let Some(replaced) = self.curves.insert(key, stepped) {
+            self.joints -= cost(&replaced.joints);
+        }
+        if self.joints <= budget {
+            return;
+        }
+        // Drop the oldest down to three quarters, so this sort is rare.
+        let mut used: Vec<(u64, usize)> = self
+            .curves
+            .values()
+            .map(|c| (c.last_used, cost(&c.joints)))
+            .collect();
+        used.sort_unstable();
+        let mut oldest_kept = 0;
+        for (last_used, cost) in used {
+            if self.joints <= budget / 4 * 3 {
+                break;
+            }
+            self.joints -= cost;
+            oldest_kept = last_used + 1;
+        }
+        self.curves.retain(|_, c| c.last_used >= oldest_kept);
+    }
+}
+
+thread_local! {
+    static STEPPED: RefCell<SteppedCurves> = RefCell::default();
+    /// How many curves this thread has stepped, to test what is remembered.
+    #[cfg(test)]
+    static STEPPINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The joints of a spline or sketch stepped by `curve_step`. The editor asks
+/// again for the same curve on every check and redraw, so the answers are
+/// kept.
+fn curve_joints(element: &TileElement, width: f64, height: f64, tolerance: f64) -> Vec<Coordinate> {
+    let tolerance = tolerance.max(0.001);
+    let points: &[Coordinate] = match element {
+        TileElement::Spline { control } => control,
+        TileElement::Sketch { points } => points,
+        _ => return Vec::new(),
+    };
+    let spline = matches!(element, TileElement::Spline { .. });
+    let numbers = [width, height, tolerance]
+        .into_iter()
+        .chain(points.iter().flat_map(|p| [p.x(), p.y()]))
+        .map(f64::to_bits)
+        .collect();
+    let key: CurveKey = (spline, numbers);
+    if let Some(joints) = STEPPED.with_borrow_mut(|known| known.get(&key)) {
+        return joints;
+    }
+    #[cfg(test)]
+    STEPPINGS.set(STEPPINGS.get() + 1);
+    let joints = match element {
+        TileElement::Spline { control } => {
+            let sampling = sampling_error(tolerance);
+            let points = bezier_points(control, sampling);
+            step_curve(&points, sampling, width, height, tolerance)
+        }
+        _ => step_curve(points, 0.0, width, height, tolerance),
+    };
+    STEPPED.with_borrow_mut(|known| known.insert(key, joints.clone(), REMEMBERED_JOINTS));
+    joints
+}
+
+/// Whether every piece of a curve (arc, spline, or sketch) repeats on a
+/// `width` x `height` tile, so that none of them would be written with the
+/// "never again" gap. The safety net behind `angle_snap::validate_exportable`.
+pub(super) fn curve_repeats(element: &TileElement, width: f64, height: f64) -> bool {
+    element_chords(element, width, height, DEFAULT_CHORD_TOLERANCE_MM)
+        .iter()
+        .all(|chord| chord_repeats(chord, width, height))
+}
+
+fn chord_repeats(chord: &Chord, width: f64, height: f64) -> bool {
+    let (dx, dy) = (chord.p1.x() - chord.p0.x(), chord.p1.y() - chord.p0.y());
+    let length = dx.hypot(dy);
+    length < 1e-9
+        || commensurate_lattice_vector(
+            (dx / length, dy / length),
+            width,
+            height,
+            EXPORTABLE_MAX_K,
+        )
+        .is_some()
+}
+
+/// Every element in the tile, reduced to straight chords.
+fn tile_to_chords(tile: &PatternTile, chord_tolerance_mm: f64) -> Vec<Chord> {
+    tile.elements()
+        .iter()
+        .flat_map(|element| element_chords(element, tile.width, tile.height, chord_tolerance_mm))
+        .collect()
 }
 
 /// Searches small integer combinations `(r, s)` for a tile-lattice
@@ -473,6 +624,25 @@ pub(crate) fn commensurate_lattice_vector(
     width: f64,
     height: f64,
     max_k: i32,
+) -> Option<(f64, f64)> {
+    commensurate_lattice_vector_within(direction, width, height, max_k, ANGLE_EPSILON_RAD)
+}
+
+/// Angle tolerance for a direction to count as exactly commensurate. A
+/// chord that matches a lattice vector only within `ANGLE_EPSILON_RAD` has a
+/// period vector that is slightly off its own direction. That error grows
+/// with the period, so over a long period the family misses the tile
+/// lattice (a 0.01 mm circle has periods near 2000 mm).
+const EXACT_ANGLE_RAD: f64 = 1e-9;
+
+/// [`commensurate_lattice_vector`] with the angle tolerance given. The
+/// direction must be a unit vector; the parallel test assumes one.
+fn commensurate_lattice_vector_within(
+    direction: (f64, f64),
+    width: f64,
+    height: f64,
+    max_k: i32,
+    tolerance_rad: f64,
 ) -> Option<(f64, f64)> {
     let mut best: Option<(i32, i32)> = None;
     for r in -max_k..=max_k {
@@ -491,7 +661,7 @@ pub(crate) fn commensurate_lattice_vector(
             // to some display precision), tight enough not to false-match
             // unrelated angles.
             let cross = direction.0 * v.1 - direction.1 * v.0;
-            if (cross / len).abs() > 2e-4 {
+            if (cross / len).abs() > tolerance_rad {
                 continue;
             }
             let score = r.abs() + s.abs();
@@ -503,6 +673,64 @@ pub(crate) fn commensurate_lattice_vector(
     best.map(|(r, s)| (r as f64 * width, s as f64 * height))
 }
 
+fn gcd_i64(a: i64, b: i64) -> i64 {
+    if b == 0 { a } else { gcd_i64(b, a % b) }
+}
+
+/// Extended Euclid: returns `(x, y)` with `a*x + b*y == 1`. Only called with
+/// coprime `a` and `b`.
+fn bezout_pair(a: i64, b: i64) -> (i64, i64) {
+    fn ext_gcd(a: i64, b: i64) -> (i64, i64, i64) {
+        if b == 0 {
+            (a.abs(), a.signum(), 0)
+        } else {
+            let (g, x, y) = ext_gcd(b, a % b);
+            (g, y, x - (a / b) * y)
+        }
+    }
+    let (_, x, y) = ext_gcd(a, b);
+    (x, y)
+}
+
+/// Integer coefficients `(r, s)` of a repeat vector `(lx, ly) = (r*width,
+/// s*height)`, divided by their gcd so the vector is the shortest repeat
+/// along its line.
+fn reduced_lattice_coefficients(lx: f64, ly: f64, width: f64, height: f64) -> (i64, i64) {
+    let r = (lx / width).round() as i64;
+    let s = (ly / height).round() as i64;
+    let g = gcd_i64(r.abs(), s.abs()).max(1);
+    (r / g, s / g)
+}
+
+/// Offset `(u*width, v*height)` for a family whose period vector is
+/// `(r*width, s*height)`, where `(r, s)` is already reduced (gcd 1). The two
+/// vectors then form a basis of the tile lattice (determinant +/-1), so the
+/// family covers every tile translate exactly once. Keeps the axis choices
+/// that already work: `(width, 0)` when `|s| == 1`, else `(0, height)` when
+/// `|r| == 1`. Otherwise solves `r*v - s*u == 1` and shifts the solution
+/// along `(r, s)` so the offset's component along the line is as close to
+/// zero as possible.
+fn family_offset(r: i64, s: i64, width: f64, height: f64) -> (f64, f64) {
+    if s.abs() == 1 {
+        return (width, 0.0);
+    }
+    if r.abs() == 1 {
+        return (0.0, height);
+    }
+    let (x, y) = bezout_pair(r, s); // r*x + s*y == 1
+    // (u, v) = (-y, x) gives r*v - s*u == 1.
+    let (mut u, mut v) = (-y, x);
+    let (lx, ly) = (r as f64 * width, s as f64 * height);
+    let len = lx.hypot(ly);
+    let along = (u as f64 * width * lx + v as f64 * height * ly) / len;
+    // Adding k*(r, s) keeps r*v - s*u == 1 and moves the along-line
+    // component by exactly k*len.
+    let k = (-along / len).round() as i64;
+    u += k * r;
+    v += k * s;
+    (u as f64 * width, v as f64 * height)
+}
+
 /// Builds one PAT-style line family reproducing `chord`'s position under
 /// the tile's rectangular repeat lattice (translations by `(width, 0)` and
 /// `(0, height)`), when the chord's direction is commensurate with the
@@ -510,24 +738,23 @@ pub(crate) fn commensurate_lattice_vector(
 ///
 /// **How this is exact, not an approximation, for the commensurate case:**
 /// `hatch_line_segments` (`crates/sdb_render/src/mesh.rs`) renders a
-/// family as infinite lines at `base = origin + offset*index` for every
-/// integer `index`, each carrying `dash_lengths` cycling periodically
-/// along `direction`. Set `dash_lengths = [chord_len, -(C - chord_len)]`
-/// (one "on" dash of exactly the chord, starting at `origin`, then "off"
-/// for the rest of a period `C`) where `C*direction` equals a tile-lattice
-/// vector `(rW, sH)` found by `commensurate_lattice_vector` -- i.e. moving
-/// one full dash period *is* a valid tile-repeat translation. And set
-/// `offset` to whichever tile axis vector (`(W,0)` or `(0,H)`) is *not*
-/// parallel to `direction` -- also a lattice vector. Then the set of "on"
-/// points the family draws is `{origin + i*offset + k*(rW,sH) : i,k in Z}`.
-/// Since `offset` and `(rW,sH)` are two non-parallel tile-lattice vectors,
-/// every integer combination `i*offset + k*(rW,sH)` is itself a
-/// tile-lattice vector, and -- because a 2D lattice generated by two
-/// independent primitive-axis-derived vectors this way always spans the
-/// *same* full lattice `{(mW, nH) : m,n in Z}` when one of the two is a
-/// bare axis vector -- the union covers every `(mW, nH)` translate of the
-/// chord exactly once each, no gaps, no duplicates missed. Verified
-/// directly (not just argued) by `pat_export`'s re-tiling sample test.
+/// family as infinite lines at `origin + offset*index` for every integer
+/// `index`, each carrying `dash_lengths` repeating along `direction`. The
+/// period is the length of the repeat vector `(r*W, s*H)` found by
+/// `commensurate_lattice_vector`, with `(r, s)` divided by their gcd so the
+/// vector is the shortest one along its line. The dashes are
+/// `[chord_len, -(period - chord_len)]`: one "on" dash exactly on the chord,
+/// then a gap, so one full period is a valid tile-repeat translation.
+///
+/// The offset is `(u*W, v*H)` with `r*v - s*u == 1` (see `family_offset`).
+/// That makes `offset` and `(r*W, s*H)` a basis of the tile lattice: every
+/// `i*offset + k*(r*W, s*H)` is a lattice translation, and every lattice
+/// translation `(m*W, n*H)` is reached exactly once. So the family draws the
+/// chord at every tile translate, with no gaps and no duplicates. The
+/// offset is not always a bare axis vector. It is one only when `|s| == 1`
+/// or `|r| == 1`; otherwise it is a non-axis lattice vector. Checked by the
+/// tile-area and translate tests in this module, and by `pat_export`'s
+/// re-tiling tests.
 ///
 /// Non-commensurate angles (direction not parallel to any `(rW, sH)`
 /// within `max_k`) have no exact single-family answer -- see the
@@ -549,7 +776,17 @@ fn chord_to_family(chord: &Chord, width: f64, height: f64) -> FillPatternLine {
     let direction = (dx / chord_len, dy / chord_len);
     let angle = dy.atan2(dx);
 
-    let lattice = commensurate_lattice_vector(direction, width, height, EXPORTABLE_MAX_K);
+    // An exact match first: its period vector is exactly parallel to the
+    // chord. The loose match is only a fallback for chords that were not
+    // made exact (a line drawn at a nearly exportable angle).
+    let lattice = commensurate_lattice_vector_within(
+        direction,
+        width,
+        height,
+        EXPORTABLE_MAX_K,
+        EXACT_ANGLE_RAD,
+    )
+    .or_else(|| commensurate_lattice_vector(direction, width, height, EXPORTABLE_MAX_K));
 
     let axis_a = (width, 0.0);
     let axis_b = (0.0, height);
@@ -568,10 +805,12 @@ fn chord_to_family(chord: &Chord, width: f64, height: f64) -> FillPatternLine {
         (0.0, height.max(1e-6))
     };
 
-    let dash_lengths = match lattice {
+    let (offset, dash_lengths) = match lattice {
         Some((lx, ly)) => {
-            let period = lx.hypot(ly);
-            if period > chord_len + 1e-9 {
+            let (r, s) = reduced_lattice_coefficients(lx, ly, width, height);
+            let offset = family_offset(r, s, width, height);
+            let period = (r as f64 * width).hypot(s as f64 * height);
+            let dashes = if period > chord_len + 1e-9 {
                 vec![chord_len, -(period - chord_len)]
             } else {
                 // The period collapsed onto (or inside) the chord itself
@@ -579,13 +818,17 @@ fn chord_to_family(chord: &Chord, width: f64, height: f64) -> FillPatternLine {
                 // needed since the next copy starts exactly where this
                 // one ends.
                 Vec::new()
-            }
+            };
+            (offset, dashes)
         }
         // No commensurate period found within MAX_K: emit a single
         // occurrence per family line by using a period far larger than
         // any tile could plausibly need to repeat within (documented
         // limitation, see this fn's doc comment).
-        None => vec![chord_len, -(1_000_000.0 * (width.max(height).max(1.0)))],
+        None => (
+            offset,
+            vec![chord_len, -(1_000_000.0 * (width.max(height).max(1.0)))],
+        ),
     };
 
     FillPatternLine {
@@ -630,6 +873,40 @@ pub fn to_fill_pattern_def(tile: &PatternTile, chord_tolerance_mm: f64) -> FillP
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hundreds_of_curves_are_each_stepped_once() {
+        let mut tile = PatternTile::new_square(127.0);
+        for i in 0..300 {
+            let (x, y) = (2.0 + (i % 20) as f64 * 6.0, 2.0 + (i / 20) as f64 * 6.0);
+            tile.try_add(TileElement::Sketch {
+                points: vec![Coordinate::new(x, y), Coordinate::new(x + 3.0, y + 1.1)],
+            })
+            .unwrap();
+        }
+        let before = STEPPINGS.get();
+        let first = to_fill_pattern_def(&tile, DEFAULT_CHORD_TOLERANCE_MM);
+        assert_eq!(STEPPINGS.get() - before, 300);
+        for _ in 0..2 {
+            assert_eq!(to_fill_pattern_def(&tile, DEFAULT_CHORD_TOLERANCE_MM), first);
+        }
+        assert_eq!(STEPPINGS.get() - before, 300);
+    }
+
+    #[test]
+    fn a_full_cache_drops_the_least_recently_used_curve() {
+        let key = |n: u64| (false, vec![n]);
+        let joints = || vec![Coordinate::new(0.0, 0.0); 9]; // costs 10
+        let mut known = SteppedCurves::default();
+        for n in 0..4 {
+            known.insert(key(n), joints(), 40);
+        }
+        assert!(known.get(&key(0)).is_some()); // now the newest
+        known.insert(key(4), joints(), 40);
+        let kept: Vec<u64> = (0..5).filter(|n| known.get(&key(*n)).is_some()).collect();
+        assert_eq!(kept, [0, 3, 4]);
+        assert_eq!(known.joints, 30);
+    }
 
     #[test]
     fn stepped_arc_chords_endpoints_match_the_arc_exactly() {
@@ -770,5 +1047,128 @@ mod tests {
             commensurate_lattice_vector((1.0 / 2f64.sqrt(), 1.0 / 2f64.sqrt()), 10.0, 10.0, 12);
         let (lx, ly) = found.expect("45 degrees on a square tile is commensurate");
         assert!((lx.hypot(ly) - 10.0 * 2f64.sqrt()).abs() < 1e-6);
+    }
+
+    fn gcd(a: i32, b: i32) -> i32 {
+        if b == 0 { a.abs() } else { gcd(b, a % b) }
+    }
+
+    /// A 0.1 mm chord starting at `origin`, running in the tile-lattice
+    /// direction `(r*width, s*height)`.
+    fn short_chord_in_direction(r: i32, s: i32, width: f64, height: f64, origin: Coordinate) -> Chord {
+        let (vx, vy) = (r as f64 * width, s as f64 * height);
+        let len = vx.hypot(vy);
+        Chord {
+            p0: origin,
+            p1: Coordinate::new(origin.x() + 0.1 * vx / len, origin.y() + 0.1 * vy / len),
+        }
+    }
+
+    /// Relative error of the "one family period per tile area" rule: a
+    /// family's lattice (offset, period vector) must cover the tile lattice
+    /// exactly once, so period * spacing == width * height.
+    fn family_area_error(line: &FillPatternLine, width: f64, height: f64) -> f64 {
+        assert!(
+            !line.dash_lengths.is_empty(),
+            "family has no dashes, so its period is unknown here"
+        );
+        let period: f64 = line.dash_lengths.iter().map(|d| d.abs()).sum();
+        let normal = (-line.angle.sin(), line.angle.cos());
+        let spacing = (line.offset.x() * normal.0 + line.offset.y() * normal.1).abs();
+        (period * spacing - width * height).abs() / (width * height)
+    }
+
+    #[test]
+    fn every_exportable_direction_satisfies_the_tile_area_rule() {
+        for &(w, h) in &[(10.0, 10.0), (203.2, 101.6)] {
+            for r in -12i32..=12 {
+                for s in -12i32..=12 {
+                    if (r, s) == (0, 0) || gcd(r.abs(), s.abs()) != 1 {
+                        continue;
+                    }
+                    let chord = short_chord_in_direction(r, s, w, h, Coordinate::new(0.0, 0.0));
+                    let line = chord_to_family(&chord, w, h);
+                    let err = family_area_error(&line, w, h);
+                    assert!(
+                        err <= 1e-6,
+                        "tile {w}x{h}, direction ({r},{s}): period*spacing is off from W*H by relative {err} (offset {:?}, dashes {:?})",
+                        line.offset,
+                        line.dash_lengths
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn chord_midpoint_reappears_at_every_tile_translate() {
+        for &(w, h) in &[(10.0, 10.0), (203.2, 101.6)] {
+            for &(r, s) in &[(1, 5), (3, 2), (2, 7)] {
+                let chord = short_chord_in_direction(r, s, w, h, Coordinate::new(3.0, 4.0));
+                let mid = Coordinate::new(
+                    (chord.p0.x() + chord.p1.x()) / 2.0,
+                    (chord.p0.y() + chord.p1.y()) / 2.0,
+                );
+                let def = FillPatternDef {
+                    lines: vec![chord_to_family(&chord, w, h)],
+                };
+                for m in -3..=3 {
+                    for n in -3..=3 {
+                        let q = Coordinate::new(mid.x() + m as f64 * w, mid.y() + n as f64 * h);
+                        assert!(
+                            super::super::pat_export::pattern_contains_point(&def, q, 1e-6),
+                            "tile {w}x{h}, direction ({r},{s}): midpoint missing at translate ({m},{n}) = {q:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn arc_families_satisfy_the_tile_area_rule_on_an_8_by_4_inch_tile() {
+        let (w, h) = (203.2, 101.6);
+        let mut tile = PatternTile::new_rectangular(w, h);
+        tile.try_add(TileElement::Arc {
+            center: Coordinate::new(w / 2.0, h / 2.0),
+            radius: 30.0,
+            start_angle: 0.0,
+            end_angle: 2.0 * PI,
+        })
+        .unwrap();
+        let def = to_fill_pattern_def(&tile, DEFAULT_CHORD_TOLERANCE_MM);
+        assert!(def.lines.len() > 1, "a circle should segment into several families");
+        for line in &def.lines {
+            let err = family_area_error(line, w, h);
+            assert!(
+                err <= 1e-6,
+                "arc family at angle {} has relative area error {err} (offset {:?}, dashes {:?})",
+                line.angle,
+                line.offset,
+                line.dash_lengths
+            );
+        }
+    }
+
+    #[test]
+    fn slanted_line_with_large_s_round_trips_through_import() {
+        let mut tile = PatternTile::new_square(10.0);
+        tile.try_add(TileElement::Line {
+            p0: Coordinate::new(0.0, 0.0),
+            p1: Coordinate::new(2.0, 10.0),
+        })
+        .unwrap();
+        let def = to_fill_pattern_def(&tile, DEFAULT_CHORD_TOLERANCE_MM);
+        let back = super::super::from_def::tile_from_fill_pattern_def(&def)
+            .expect("a steep slanted line should import back");
+        let want = Coordinate::new(1.0, 5.0);
+        let found = back.elements().iter().any(|e| match e {
+            TileElement::Line { p0, p1 } => {
+                ((p0.x() + p1.x()) / 2.0 - want.x()).abs() < 1e-6
+                    && ((p0.y() + p1.y()) / 2.0 - want.y()).abs() < 1e-6
+            }
+            _ => false,
+        });
+        assert!(found, "no imported line has midpoint {want:?}: {:?}", back.elements());
     }
 }
