@@ -516,8 +516,8 @@ pub trait HatchHost {
 
     /// Whether the host can read an SVG pattern -- only SDB's own export
     /// dialect is meant: an arbitrary SVG has no repeat tile and is refused
-    /// by the host's reader, not half-read. The import dialog offers the
-    /// SVG filter only when this is `true`.
+    /// by the host's reader, not half-read. The "Import from…" picker offers
+    /// SVG either way; `true` means the host reads it as a whole pattern.
     fn can_import_svg(&self) -> bool {
         false
     }

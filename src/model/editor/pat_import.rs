@@ -178,6 +178,8 @@ pub fn parse_pat_comments(text: &str) -> Vec<(String, Vec<String>)> {
     // (name, comments so far, whether a usable pattern line has been seen)
     let mut current: Option<(String, Vec<String>, bool)> = None;
     let mut seen_header = false;
+    // `;%` comments above the first header; they belong to the first pattern.
+    let mut pre_header: Vec<String> = Vec::new();
     let finish = |current: &mut Option<(String, Vec<String>, bool)>,
                   out: &mut Vec<(String, Vec<String>)>| {
         if let Some((name, comments, usable)) = current.take()
@@ -195,8 +197,12 @@ pub fn parse_pat_comments(text: &str) -> Vec<(String, Vec<String>)> {
                 Some((key, _)) => key.trim().eq_ignore_ascii_case("units"),
                 None => rest.trim().eq_ignore_ascii_case("units"),
             };
-            if !is_units && let Some((_, comments, _)) = current.as_mut() {
-                comments.push(raw.to_owned());
+            if !is_units {
+                match current.as_mut() {
+                    Some((_, comments, _)) => comments.push(raw.to_owned()),
+                    None if !seen_header => pre_header.push(raw.to_owned()),
+                    None => {}
+                }
             }
             continue;
         }
@@ -206,6 +212,11 @@ pub fn parse_pat_comments(text: &str) -> Vec<(String, Vec<String>)> {
         }
         if let Some(header) = line.strip_prefix('*') {
             finish(&mut current, &mut out);
+            let leading = if seen_header {
+                Vec::new()
+            } else {
+                std::mem::take(&mut pre_header)
+            };
             seen_header = true;
             let name = match header.split_once(',') {
                 Some((name, _)) => name.trim(),
@@ -214,7 +225,7 @@ pub fn parse_pat_comments(text: &str) -> Vec<(String, Vec<String>)> {
             if name.is_empty() {
                 continue;
             }
-            current = Some((name.to_owned(), Vec::new(), false));
+            current = Some((name.to_owned(), leading, false));
             continue;
         }
         let Some((_, _, usable)) = current.as_mut() else {
@@ -289,7 +300,11 @@ mod tests {
             vec![
                 (
                     "FIRST".to_owned(),
-                    vec![";% first one".to_owned(), ";% first two".to_owned()]
+                    vec![
+                        ";% file note".to_owned(),
+                        ";% first one".to_owned(),
+                        ";% first two".to_owned(),
+                    ]
                 ),
                 ("SECOND".to_owned(), vec![";% second note".to_owned()]),
                 ("THIRD".to_owned(), Vec::new()),
@@ -302,6 +317,35 @@ mod tests {
             .map(|pattern| pattern.name.as_str())
             .collect();
         assert_eq!(names, parsed_names);
+    }
+
+    #[test]
+    fn file_top_comments_go_to_first_pattern_only() {
+        let text = ";;plain note
+;%MM_PER_UNIT=304.8
+;%UNITS
+;%UNITS=MM
+;% top note
+*FIRST
+;% own note
+0,0,0,0,5
+*SECOND
+0,0,0,0,4
+";
+        assert_eq!(
+            parse_pat_comments(text),
+            vec![
+                (
+                    "FIRST".to_owned(),
+                    vec![
+                        ";%MM_PER_UNIT=304.8".to_owned(),
+                        ";% top note".to_owned(),
+                        ";% own note".to_owned(),
+                    ]
+                ),
+                ("SECOND".to_owned(), Vec::new()),
+            ]
+        );
     }
 
     #[test]
