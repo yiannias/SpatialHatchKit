@@ -88,6 +88,14 @@ enum PointerGesture {
     Resize(ResizeEdge),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TypedEntryKind {
+    Distance,
+    Angle,
+}
+
+const INVALID_TYPED_LENGTH_HINT: &str = "That is not a number";
+
 /// The live preview of Move, Copy, Rotate or Mirror at the mouse.
 #[derive(Debug)]
 struct ModifyPreview {
@@ -477,6 +485,10 @@ fn seeded_drawing_assists(ctx: &egui::Context) -> DrawingAssists {
 pub struct PatternEditorState {
     session_id: u64,
     saved: Option<(String, PatternTile, f64)>,
+    /// The name, tile and chord tolerance sent with the Apply in flight, so
+    /// going back to the last saved version while it waits still counts as
+    /// unsaved.
+    submitted: Option<(String, PatternTile, f64)>,
     document_name: Option<String>,
     selected: Vec<usize>,
     /// The element newly drawn and highlighted by `add_one`, while that
@@ -543,6 +555,11 @@ pub struct PatternEditorState {
     /// Whether the running Copy command has already placed a copy from its
     /// base point, so Undo takes that copy back instead of only the base.
     copy_has_placed: bool,
+    /// Numeric distance, radius, or angle being entered at a point prompt.
+    typed_value: String,
+    /// Last visible base-to-cursor length, retained for a typed Rotate guide
+    /// when the pointer leaves the canvas.
+    last_rotation_guide_length: f64,
     /// The host allows a free Line start to move. Set from the host each frame
     /// in `show`.
     free_line_start_moves: bool,
@@ -784,6 +801,7 @@ impl PatternEditorState {
         Self {
             session_id: NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed),
             saved: None,
+            submitted: None,
             document_name: None,
             selected: Vec::new(),
             selection_highlight: None,
@@ -819,6 +837,8 @@ impl PatternEditorState {
             pending_points: Vec::new(),
             pending_start_free: false,
             copy_has_placed: false,
+            typed_value: String::new(),
+            last_rotation_guide_length: 0.0,
             free_line_start_moves: false,
             hatch_angles: None,
             angle_note: None,
@@ -927,6 +947,9 @@ impl PatternEditorState {
     /// one; otherwise it steps back through the finished changes. Returns
     /// whether anything changed.
     pub fn undo(&mut self) -> bool {
+        if self.tool == PatternEditorTool::Line {
+            self.typed_value.clear();
+        }
         let copy_undoes_step = self.tool == PatternEditorTool::Copy && self.copy_has_placed;
         if !self.pending_points.is_empty()
             && !(self.tool == PatternEditorTool::Line && self.pending_points.len() >= 2)
@@ -1107,9 +1130,11 @@ impl PatternEditorState {
     /// Whether the draft differs from what was last applied (or loaded). The
     /// pattern list asks before it throws such a draft away.
     pub fn is_dirty(&self) -> bool {
-        self.saved.as_ref().is_none_or(|(name, tile, tolerance)| {
+        let differs = |(name, tile, tolerance): &(String, PatternTile, f64)| {
             *name != self.name || *tile != self.tile || *tolerance != self.chord_tolerance_mm
-        })
+        };
+        self.saved.as_ref().is_none_or(differs)
+            || (self.apply_in_flight && self.submitted.as_ref().is_some_and(differs))
     }
 
     /// True while an Apply request is still running.
@@ -1135,6 +1160,11 @@ impl PatternEditorState {
     /// The Apply event for the current draft; marks it in flight.
     pub(super) fn begin_apply(&mut self) -> crate::ui::HatchEvent {
         self.apply_in_flight = true;
+        self.submitted = Some((
+            self.name.clone(),
+            self.tile.clone(),
+            self.chord_tolerance_mm,
+        ));
         self.apply_event()
     }
 
@@ -1192,7 +1222,7 @@ impl PatternEditorState {
             return None;
         }
         self.close_after_apply = false;
-        (!self.has_error()).then_some(crate::ui::HatchEvent::Close)
+        (!self.has_error() && !self.is_dirty()).then_some(crate::ui::HatchEvent::Close)
     }
 
     fn apply_event(&self) -> crate::ui::HatchEvent {
@@ -1486,6 +1516,147 @@ impl PatternEditorState {
         }
     }
 
+    /// Whether the current prompt accepts a typed distance, radius, or angle.
+    fn typed_entry_kind(&self) -> Option<TypedEntryKind> {
+        match self.tool {
+            PatternEditorTool::Line if !self.pending_points.is_empty() => {
+                Some(TypedEntryKind::Distance)
+            }
+            PatternEditorTool::Circle if self.pending_points.len() == 1 => {
+                Some(TypedEntryKind::Distance)
+            }
+            PatternEditorTool::Move | PatternEditorTool::Copy
+                if !self.modify_selecting && self.pending_points.len() == 1 =>
+            {
+                Some(TypedEntryKind::Distance)
+            }
+            PatternEditorTool::Rotate
+                if !self.modify_selecting && self.pending_points.len() == 1 =>
+            {
+                Some(TypedEntryKind::Angle)
+            }
+            _ => None,
+        }
+    }
+
+    /// Point implied by the typed magnitude and the direction the current
+    /// preview shows after the drawing assists have been applied.
+    fn typed_point(
+        &self,
+        cursor: Option<Coordinate>,
+        units: TileUnitPreference,
+    ) -> Option<Coordinate> {
+        let kind = self.typed_entry_kind()?;
+        if !Self::typed_text_is_valid(&self.typed_value, kind) {
+            return None;
+        }
+        let (base, distance, direction) = match kind {
+            TypedEntryKind::Angle => {
+                let value = self.typed_value.parse::<f64>().ok()?;
+                if !value.is_finite() {
+                    return None;
+                }
+                let base = *self.pending_points.first()?;
+                let angle = value.to_radians();
+                return Some(Coordinate::new(
+                    base.x() + angle.cos(),
+                    base.y() + angle.sin(),
+                ));
+            }
+            TypedEntryKind::Distance => {
+                let bare_unit = match units {
+                    TileUnitPreference::Inches => spatial_ui_kit::length_text::BareUnit::Inches,
+                    TileUnitPreference::Centimeters => {
+                        spatial_ui_kit::length_text::BareUnit::Centimeters
+                    }
+                };
+                let distance =
+                    spatial_ui_kit::length_text::parse_length_mm(&self.typed_value, bare_unit)?;
+                if distance <= 0.0 {
+                    return None;
+                }
+                if self.tool == PatternEditorTool::Circle {
+                    let center = *self.pending_points.first()?;
+                    return Some(Coordinate::new(center.x() + distance, center.y()));
+                }
+                let base = *self.pending_points.last()?;
+                let cursor = cursor?;
+                let assisted = if self.tool == PatternEditorTool::Line {
+                    let start_free = self.pending_start_free && self.pending_points.len() == 1;
+                    self.line_start_and_end(base, cursor, start_free).1
+                } else {
+                    self.assist_point(cursor)
+                };
+                (base, distance, assisted)
+            }
+        };
+        let dx = direction.x() - base.x();
+        let dy = direction.y() - base.y();
+        let length = dx.hypot(dy);
+        (length > 1e-9).then(|| {
+            Coordinate::new(
+                base.x() + distance * dx / length,
+                base.y() + distance * dy / length,
+            )
+        })
+    }
+
+    fn typed_text_is_valid(text: &str, kind: TypedEntryKind) -> bool {
+        match kind {
+            TypedEntryKind::Angle => text.parse::<f64>().is_ok_and(f64::is_finite),
+            TypedEntryKind::Distance => spatial_ui_kit::length_text::parse_length_mm(
+                text,
+                spatial_ui_kit::length_text::BareUnit::Inches,
+            )
+            .is_some(),
+        }
+    }
+
+    fn collect_typed_input(&mut self, ctx: &egui::Context) {
+        let Some(_) = self.typed_entry_kind() else {
+            self.typed_value.clear();
+            return;
+        };
+        let events = ctx.input(|input| input.events.clone());
+        for event in events {
+            match event {
+                egui::Event::Text(text) => {
+                    for ch in text.chars() {
+                        if ch.is_whitespace() {
+                            continue;
+                        }
+                        if ch.is_alphabetic() && self.typed_value.is_empty() {
+                            continue;
+                        }
+                        self.typed_value.push(ch);
+                    }
+                }
+                egui::Event::Key {
+                    key: egui::Key::Backspace,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } if modifiers == egui::Modifiers::NONE => {
+                    self.typed_value.pop();
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn accept_typed_value(&mut self, units: TileUnitPreference) -> bool {
+        if self.typed_value.is_empty() {
+            return false;
+        }
+        let Some(point) = self.typed_point(self.hover_point, units) else {
+            self.error = Some(INVALID_TYPED_LENGTH_HINT.into());
+            return true;
+        };
+        self.typed_value.clear();
+        self.click_typed_point(point);
+        true
+    }
+
     /// Whether a first click is free. It is not free when grid snap is on,
     /// when object snap finds an existing point in reach, or when the
     /// boundary snap would move the click. This holds even if the click lands
@@ -1644,6 +1815,10 @@ impl PatternEditorState {
 
     /// Switches the armed tool, first discarding any half-placed element.
     pub fn set_tool(&mut self, tool: PatternEditorTool) {
+        self.typed_value.clear();
+        if tool == PatternEditorTool::Rotate {
+            self.last_rotation_guide_length = 0.0;
+        }
         self.cancel_pending_element();
         self.tool = tool;
         if tool != PatternEditorTool::Select {
@@ -1669,9 +1844,30 @@ impl PatternEditorState {
     }
 
     fn click_tile_with_shift(&mut self, point: Coordinate, shift: bool) {
+        self.click_tile_with_shift_mode(point, shift, true);
+    }
+
+    /// Commits a typed point through the same command and history path as a
+    /// click, without snapping its already-computed location a second time.
+    fn click_typed_point(&mut self, point: Coordinate) {
+        self.click_tile_with_shift_mode(point, false, false);
+    }
+
+    fn click_tile_with_shift_mode(&mut self, point: Coordinate, shift: bool, apply_assists: bool) {
+        self.typed_value.clear();
         self.drop_angle_note();
         let before = self.hatch_angles.map(|_| self.tile.clone());
+        let saved_assists = (!apply_assists).then_some(self.assists);
+        if !apply_assists {
+            self.assists.grid_snap = false;
+            self.assists.ortho = false;
+            self.assists.angle_snap = false;
+            self.assists.object_snap = false;
+        }
         self.handle_tile_click(point, shift);
+        if let Some(assists) = saved_assists {
+            self.assists = assists;
+        }
         let changed = self.tile != self.history_base;
         self.record_step();
         if let Some(before) = before.filter(|_| changed)
@@ -1689,6 +1885,7 @@ impl PatternEditorState {
 
     /// Ends the running command, leaving Select armed and nothing selected.
     fn finish_command(&mut self) {
+        self.typed_value.clear();
         if self.tool != PatternEditorTool::Select {
             self.last_tool = Some(self.tool);
         }
@@ -2100,6 +2297,7 @@ impl PatternEditorState {
     }
 
     fn undo_line_segment(&mut self) {
+        self.typed_value.clear();
         if self.tool != PatternEditorTool::Line || self.pending_points.len() < 2 {
             return;
         }
@@ -2404,8 +2602,14 @@ impl PatternEditorState {
         }
     }
 
-    fn pending_element_preview(&self, point: Coordinate) -> Option<TileElement> {
-        let point = self.assist_point(point);
+    fn pending_element_preview(
+        &self,
+        point: Coordinate,
+        units: TileUnitPreference,
+    ) -> Option<TileElement> {
+        let typed_point = self.typed_point(Some(point), units);
+        let is_typed = typed_point.is_some();
+        let point = typed_point.unwrap_or_else(|| self.assist_point(point));
         match (self.tool, self.pending_points.as_slice()) {
             (PatternEditorTool::Point, []) => Some(TileElement::Point { at: point }),
             (PatternEditorTool::Circle, [center]) => Some(TileElement::Arc {
@@ -2427,8 +2631,12 @@ impl PatternEditorState {
             }),
             (PatternEditorTool::Line, points) if !points.is_empty() => {
                 let start = *points.last().unwrap();
-                let start_free = self.pending_start_free && points.len() == 1;
-                let (start, end) = self.line_start_and_end(start, point, start_free);
+                let (start, end) = if is_typed {
+                    (start, point)
+                } else {
+                    let start_free = self.pending_start_free && points.len() == 1;
+                    self.line_start_and_end(start, point, start_free)
+                };
                 (end != start).then_some(TileElement::Line { p0: start, p1: end })
             }
             // One click so far: the radius or chord the arc will be built on.
@@ -2683,7 +2891,7 @@ impl PatternEditorState {
 
     /// The live preview of Move, Copy, Rotate or Mirror, before the click is
     /// committed.
-    fn modify_preview(&self) -> Option<ModifyPreview> {
+    fn modify_preview(&self, units: TileUnitPreference) -> Option<ModifyPreview> {
         use crate::model::editor::modify::{Modification, transform_element};
         if !self.is_pick_modify_tool() || self.modify_selecting || self.selected.is_empty() {
             return None;
@@ -2694,7 +2902,10 @@ impl PatternEditorState {
                 if self.pending_points.len() != 1 {
                     return None;
                 }
-                let mouse = self.assist_point(self.hover_point?);
+                let hover = self.hover_point?;
+                let mouse = self
+                    .typed_point(Some(hover), units)
+                    .unwrap_or_else(|| self.assist_point(hover));
                 (
                     Modification::Move {
                         delta: Coordinate::new(mouse.x() - base.x(), mouse.y() - base.y()),
@@ -2708,13 +2919,35 @@ impl PatternEditorState {
                 if self.pending_points.len() != 1 {
                     return None;
                 }
-                let mouse = self.assist_point(self.hover_point?);
+                let typed_angle = self.typed_entry_kind() == Some(TypedEntryKind::Angle)
+                    && !self.typed_value.is_empty();
+                let hover = self.hover_point;
+                let mouse = match hover {
+                    Some(hover) => self
+                        .typed_point(Some(hover), units)
+                        .unwrap_or_else(|| self.assist_point(hover)),
+                    None if typed_angle => self.typed_point(None, units)?,
+                    None => return None,
+                };
+                let guide_mouse = if typed_angle {
+                    let angle = (mouse.y() - base.y()).atan2(mouse.x() - base.x());
+                    let length = hover
+                        .map(|hover| base.distance_to(&hover))
+                        .filter(|length| *length > 1e-9)
+                        .unwrap_or(self.last_rotation_guide_length);
+                    Coordinate::new(
+                        base.x() + length * angle.cos(),
+                        base.y() + length * angle.sin(),
+                    )
+                } else {
+                    mouse
+                };
                 (
                     Modification::Rotate {
                         center: base,
                         angle: (mouse.y() - base.y()).atan2(mouse.x() - base.x()),
                     },
-                    [base, mouse],
+                    [base, guide_mouse],
                     false,
                 )
             }
@@ -2761,6 +2994,9 @@ impl PatternEditorState {
             } else {
                 "Line: Specify next point"
             });
+        }
+        if self.tool == PatternEditorTool::Circle && self.pending_points.len() == 1 {
+            return Some("Circle: Specify radius");
         }
         if matches!(
             self.tool,
@@ -2840,7 +3076,12 @@ impl PatternEditorState {
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
-                            ui.label(egui::RichText::new(text).color(visuals.text_color()));
+                            let prompt = if self.typed_value.is_empty() {
+                                text.to_owned()
+                            } else {
+                                format!("{text}  {}", self.typed_value)
+                            };
+                            ui.label(egui::RichText::new(prompt).color(visuals.text_color()));
                             if asking {
                                 if spatial_ui_kit::row_button::row_button(ui, "Yes").clicked() {
                                     answer = Some(true);
@@ -2879,7 +3120,7 @@ impl PatternEditorState {
             }
             PatternEditorTool::Sketch => "Sketch: drag a stroke inside the tile.",
             PatternEditorTool::Arc => self.arc_mode.prompts(),
-            PatternEditorTool::Circle => "Circle: choose center, then radius.",
+            PatternEditorTool::Circle => "Circle: Specify center point",
             PatternEditorTool::Point => "Point: click to place a dot inside the tile.",
             _ => return None,
         })
@@ -3035,7 +3276,9 @@ impl PatternEditorState {
         let pane_border = pane_border_for(ui, host);
         // The pattern name lives in the list (right-click or F2 to rename).
         let keys_blocked = Self::command_input_blocked(ui.ctx());
+        let typed_value_was_nonempty = !self.typed_value.is_empty();
         if !keys_blocked {
+            self.collect_typed_input(ui.ctx());
             let escape = ui.input(|input| input.key_pressed(egui::Key::Escape));
             if escape && self.hatch_help_open && self.hatch_angles.is_some() {
                 self.hatch_help_open = false;
@@ -3068,16 +3311,21 @@ impl PatternEditorState {
                 let confirm = ui.input(|input| {
                     input.key_pressed(egui::Key::Enter) || input.key_pressed(egui::Key::Space)
                 });
-                if confirm {
+                if confirm && !self.accept_typed_value(units) {
                     self.command_confirm();
                 }
+                let typed_is_empty = self.typed_value.is_empty();
                 if ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Y)) {
                     self.command_letter(true);
                 }
-                if ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::N)) {
+                if ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::N))
+                    && typed_is_empty
+                {
                     self.command_letter(false);
                 }
-                if ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::C)) {
+                if ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::C))
+                    && typed_is_empty
+                {
                     self.command_line_letter(true);
                 }
                 if ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::U)) {
@@ -3087,9 +3335,12 @@ impl PatternEditorState {
                     self.select_all();
                 }
             }
-            if ui.input(|input| {
-                input.key_pressed(egui::Key::Delete) || input.key_pressed(egui::Key::Backspace)
-            }) {
+            if !typed_value_was_nonempty
+                && self.typed_value.is_empty()
+                && ui.input(|input| {
+                    input.key_pressed(egui::Key::Delete) || input.key_pressed(egui::Key::Backspace)
+                })
+            {
                 self.delete_selected();
             }
             // Command is Ctrl on Windows and Linux, Cmd on Mac. Redo's Shift
@@ -3177,10 +3428,14 @@ impl PatternEditorState {
                         + 2.0 * spatial_ui_kit::ribbon::GAP;
                     self.tile_canvas(ui, host, rect, &response, units);
                     if response.secondary_clicked() && !Self::command_input_blocked(ui.ctx()) {
-                        self.command_confirm();
+                        if !self.accept_typed_value(units) {
+                            self.command_confirm();
+                        }
                     }
                     self.modify_prompt(ui.ctx(), rect);
-                    if let Some(hint) = self.tool_hint() {
+                    if self.modify_prompt_text().is_none()
+                        && let Some(hint) = self.tool_hint()
+                    {
                         ui.painter().with_clip_rect(rect.shrink(4.0)).text(
                             rect.left_bottom() + egui::vec2(14.0, -10.0),
                             egui::Align2::LEFT_BOTTOM,
@@ -3241,7 +3496,12 @@ impl PatternEditorState {
             return;
         }
         if let Some(error) = &self.error {
-            ui.colored_label(ui.visuals().error_fg_color, error);
+            let ink = if error == INVALID_TYPED_LENGTH_HINT {
+                ui.visuals().warn_fg_color
+            } else {
+                ui.visuals().error_fg_color
+            };
+            ui.colored_label(ink, error);
         }
         // The note sits directly under the error slot and is styled as a warning
         // rather than an error: the Apply succeeded and this is the one follow-up
@@ -3352,7 +3612,7 @@ impl PatternEditorState {
                 None => {}
             }
         }
-        let modify_preview = self.modify_preview();
+        let modify_preview = self.modify_preview(units);
         let shift_held = ui.input(|input| {
             input.modifiers.shift
                 || input.events.iter().any(|event| {
@@ -3564,7 +3824,7 @@ impl PatternEditorState {
             );
         }
         if let Some(point) = self.hover_point {
-            if let Some(candidate) = self.pending_element_preview(point) {
+            if let Some(candidate) = self.pending_element_preview(point, units) {
                 let old_point_count = self.tile.boundary_points().len();
                 let mut candidate_tile = self.tile.clone();
                 // What would actually be committed: the part inside the tile.
@@ -3707,6 +3967,15 @@ impl PatternEditorState {
         } else {
             None
         };
+        if self.tool == PatternEditorTool::Rotate
+            && self.pending_points.len() == 1
+            && let (Some(base), Some(hover)) = (self.pending_points.first(), self.hover_point)
+        {
+            let length = base.distance_to(&hover);
+            if length > 1e-9 {
+                self.last_rotation_guide_length = length;
+            }
+        }
         if let Some(boxed) = self.selection_box.as_mut()
             && !boxed.dragging
             && let Some(hover) = self.hover_point
@@ -4006,6 +4275,7 @@ impl PatternEditorState {
         };
         let x_color = cursor_look_color(ui, surface, look.x);
         let y_color = cursor_look_color(ui, surface, look.y);
+        let pick_box_color = cursor_look_color(ui, surface, look.pick_box_color);
         // On the snapped point when a snap holds the cursor, as the drawn
         // line is. A pickbox asks for objects, so its cursor stays raw.
         let pos = if self.wants_pickbox() {
@@ -4064,7 +4334,7 @@ impl PatternEditorState {
             cursor_painter.rect_stroke(
                 box_rect,
                 0.0,
-                egui::Stroke::new(1.0, x_color),
+                egui::Stroke::new(1.0, pick_box_color),
                 egui::StrokeKind::Middle,
             );
         };
@@ -4826,17 +5096,18 @@ fn dont_show_again_box(ui: &mut egui::Ui, suppress: &mut bool) -> egui::Response
 /// where nothing was lost or refused for good are guidance, so they read in
 /// the warning color; real refusals stay in the error color.
 fn footer_error_ink(ui: &egui::Ui, text: &str) -> egui::Color32 {
-    if [
-        SELECT_GEOMETRY_BEFORE_MODIFYING,
-        SELECT_GEOMETRY_FIRST,
-        NO_EXTENSION_REACHES,
-        POINT_CANNOT_BE_TRIMMED_OR_EXTENDED,
-        CLOSED_CIRCLE_HAS_NO_ENDPOINT,
-        EDGE_DOES_NOT_CUT,
-        CHOOSE_CUTTING_EDGE,
-        CHOOSE_CUTTING_EDGE_OR_BOUNDARY,
-    ]
-    .contains(&text)
+    if text == INVALID_TYPED_LENGTH_HINT
+        || [
+            SELECT_GEOMETRY_BEFORE_MODIFYING,
+            SELECT_GEOMETRY_FIRST,
+            NO_EXTENSION_REACHES,
+            POINT_CANNOT_BE_TRIMMED_OR_EXTENDED,
+            CLOSED_CIRCLE_HAS_NO_ENDPOINT,
+            EDGE_DOES_NOT_CUT,
+            CHOOSE_CUTTING_EDGE,
+            CHOOSE_CUTTING_EDGE_OR_BOUNDARY,
+        ]
+        .contains(&text)
     {
         ui.visuals().warn_fg_color
     } else {
@@ -5104,6 +5375,7 @@ fn render_viewport_impl(
         egui::Id::unique("hatch_pattern_editor_window"),
         saved_zoom,
     )
+    .even_margins(host.even_margins())
     .footer(spatial_ui_kit::manager_window::Footer {
         leading: None,
         close: "Close",
@@ -5145,8 +5417,19 @@ fn render_viewport_impl(
             } else {
                 list_notice.as_ref()
             };
-            let save = body.side(ui, |ui| {
+            let (save, _pane) = body.side(ui, |ui| {
                 drawing_patterns::large_view(ui, entry, surface, notice, pane_border)
+            });
+            #[cfg(test)]
+            ui.data_mut(|d| {
+                d.insert_temp(
+                    drawn_layout_id(),
+                    DrawnLayout {
+                        parts: body.parts(),
+                        preview: egui::Rect::ZERO,
+                        canvas: _pane,
+                    },
+                )
             });
             if save {
                 let name = entry.name.clone();
@@ -6258,11 +6541,15 @@ mod existing_pattern_tests {
     #[derive(Clone, Debug, PartialEq, Default)]
     struct TestCatalog {
         patterns: Vec<FillPatternDefData>,
+        drawing: Option<Vec<FillPatternDefData>>,
     }
 
     impl PatternCatalog for TestCatalog {
         fn patterns(&self) -> &[FillPatternDefData] {
             &self.patterns
+        }
+        fn drawing_patterns(&self) -> Option<&[FillPatternDefData]> {
+            self.drawing.as_deref()
         }
     }
 
@@ -6667,6 +6954,35 @@ mod existing_pattern_tests {
         }
         fn pane_borders(&self) -> bool {
             true
+        }
+    }
+
+    /// A host that asks for the window's even 14-point margins.
+    struct EvenMarginsHost {
+        lines: Vec<LinePattern>,
+    }
+
+    impl HatchHost for EvenMarginsHost {
+        fn theme(&self) -> HatchTheme {
+            test_host(false).theme()
+        }
+        fn line_patterns(&self) -> &[LinePattern] {
+            &self.lines
+        }
+        fn pattern_unit(&self) -> PatternUnit {
+            PatternUnit::Millimeters
+        }
+        fn pat_description(&self) -> &str {
+            "test host"
+        }
+        fn even_margins(&self) -> bool {
+            true
+        }
+    }
+
+    fn even_margins_host() -> EvenMarginsHost {
+        EvenMarginsHost {
+            lines: test_lines(),
         }
     }
 
@@ -7305,6 +7621,7 @@ mod existing_pattern_tests {
                 solid: true,
                 meta: Default::default(),
             }],
+            drawing: None,
         };
         let req = request_for(Some("Solid Fill"), false);
         let host = footer_host(false);
@@ -7928,6 +8245,7 @@ mod existing_pattern_tests {
         assert_eq!(state.finish_ok(), None);
         assert!(state.press_ok().is_empty());
         state.apply_in_flight = false;
+        state.mark_saved();
         assert_eq!(state.finish_ok(), Some(HatchEvent::Close));
         assert_eq!(state.finish_ok(), None, "the close is sent once");
 
@@ -7938,6 +8256,77 @@ mod existing_pattern_tests {
         state.error = Some("There is already a pattern named \"X\"".into());
         assert_eq!(state.finish_ok(), None);
         assert!(!state.close_after_apply);
+    }
+
+    /// OK does not close when the person kept editing while the Apply was in
+    /// flight: the answer records the submitted tile as saved, the newer draft
+    /// stays, and the next OK sends Apply again.
+    #[test]
+    fn ok_keeps_a_draft_changed_while_the_apply_was_in_flight() {
+        let mut draft = PatternEditorState::default();
+        draft.mark_saved();
+        draft.tile = PatternTile::new_square(25.0);
+        let submitted = draft.tile.clone();
+        let [HatchEvent::Apply { .. }] = draft.press_ok().as_slice() else {
+            panic!("a changed draft must send Apply first");
+        };
+        let changed = PatternTile::new_square(35.0);
+        draft.tile = changed.clone();
+        let ctx = egui::Context::default();
+        let session_id = draft.session_id;
+        let name = draft.name.clone();
+        let tolerance = draft.chord_tolerance_mm;
+        ctx.data_mut(|data| {
+            data.insert_temp(egui::Id::unique(SESSION_ID), (name.clone(), draft));
+        });
+        apply_result(&ctx, session_id, &submitted, tolerance, Ok(name));
+        let mut draft = state(&ctx);
+        assert_eq!(draft.tile, changed, "the success keeps the newer draft");
+        assert_eq!(draft.finish_ok(), None, "the newer edit must not close");
+        let events = draft.press_ok();
+        let [HatchEvent::Apply { tile, .. }] = events.as_slice() else {
+            panic!("a second OK must send Apply again: {events:?}");
+        };
+        assert_eq!(tile, &changed);
+    }
+
+    /// Going back to the saved version while an Apply is in flight is still
+    /// unsaved: closing asks first instead of discarding the incoming save.
+    #[test]
+    fn going_back_to_the_saved_version_during_an_apply_is_still_dirty() {
+        let ctx = egui::Context::default();
+        let library = library_with_tile();
+        let mut time = 0.0;
+        let req = request_for(Some("Drawn Tile"), false);
+        settle_list(&ctx, &req, &library, &mut time, 3);
+        let saved_tile = state(&ctx).tile.clone();
+        make_dirty(&ctx);
+        let (out, _) = frame_with(&ctx, &req, &library, &mut time, Vec::new());
+        let apply = text_center(&out, "Apply");
+        out.drop_without_applying_deltas();
+        let asked = click_at(&ctx, &req, &library, &mut time, apply);
+        assert!(
+            asked
+                .iter()
+                .any(|event| matches!(event, HatchEvent::Apply { .. })),
+            "Apply was sent: {asked:?}"
+        );
+        assert!(state(&ctx).apply_in_flight());
+        // The person undoes or Resets to the saved tile before the answer.
+        edit_open_state(&ctx, |draft| draft.tile = saved_tile);
+        let draft = state(&ctx);
+        assert_eq!(
+            draft.tile,
+            *library.patterns[0].source_tile.as_ref().unwrap()
+        );
+        assert!(
+            draft.is_dirty(),
+            "the submitted tile differs from the draft, so it is still unsaved"
+        );
+        assert!(
+            !request_close(&ctx),
+            "the incoming save would be lost: ask first"
+        );
     }
 
     #[test]
@@ -8039,6 +8428,7 @@ mod existing_pattern_tests {
                 solid: true,
                 meta: Default::default(),
             }],
+            drawing: None,
         };
         let before = library.clone();
         let output = render(&ctx, Some("Solid"), &library);
@@ -8152,6 +8542,7 @@ mod existing_pattern_tests {
                 solid: false,
                 meta: Default::default(),
             }],
+            drawing: None,
         }
     }
 
@@ -8194,17 +8585,35 @@ mod existing_pattern_tests {
         frames: usize,
         screen_size: egui::Vec2,
     ) -> egui::FullOutput {
+        run_frames_at(ctx, request, library, host, frames, screen_size, &[])
+    }
+
+    /// Runs the editor viewport for `frames` frames with the chosen host and
+    /// screen, feeding `events[frame]` on the matching frame. Returns the last
+    /// frame's output; earlier frames are dropped without applying deltas.
+    fn run_frames_at(
+        ctx: &egui::Context,
+        request: &HatchEditorRequest,
+        library: &TestCatalog,
+        host: &dyn HatchHost,
+        frames: usize,
+        screen_size: egui::Vec2,
+        events: &[Vec<egui::Event>],
+    ) -> egui::FullOutput {
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, screen_size);
         spatial_ui_kit::theme::apply_text_scale(ctx, spatial_ui_kit::theme::TextScale::default());
         // Later than any earlier frame: input time must not go back.
         let start = ctx.input(|input| input.time);
-        let mut out = None;
+        let mut out: Option<egui::FullOutput> = None;
         for frame in 0..frames {
-            drop(out.take());
+            if let Some(previous) = out.take() {
+                previous.drop_without_applying_deltas();
+            }
             out = Some(spatial_ui_kit::layout_output(ctx.run_ui(
                 egui::RawInput {
                     time: Some(start + (frame as f64 + 1.0) / 60.0),
                     screen_rect: Some(screen),
+                    events: events.get(frame).cloned().unwrap_or_default(),
                     ..Default::default()
                 },
                 |ui| {
@@ -8534,6 +8943,54 @@ mod existing_pattern_tests {
         }
     }
 
+    /// A draft cannot be renamed while its Apply waits for an answer: the edit
+    /// box stays open with the reason, and the name sent is kept.
+    #[test]
+    fn a_rename_is_refused_while_an_apply_is_in_flight() {
+        let ctx = egui::Context::default();
+        let library = library_with_tile();
+        let mut time = 0.0;
+        let req = request_for(None, false);
+        settle_list(&ctx, &req, &library, &mut time, 3);
+        edit_open_state(&ctx, |draft| draft.tile = PatternTile::new_square(25.0));
+        let original = state(&ctx).name;
+        let (out, _) = frame_with(&ctx, &req, &library, &mut time, Vec::new());
+        let apply = text_center(&out, "Apply");
+        out.drop_without_applying_deltas();
+        let asked = click_at(&ctx, &req, &library, &mut time, apply);
+        assert!(
+            asked
+                .iter()
+                .any(|event| matches!(event, HatchEvent::Apply { .. })),
+            "Apply was sent: {asked:?}"
+        );
+        assert!(state(&ctx).apply_in_flight());
+        spatial_ui_kit::style_list::start_rename(&ctx, crate::ui::list::RENAME_KEY, &original);
+        settle_list(&ctx, &req, &library, &mut time, 3);
+        frame_with(
+            &ctx,
+            &req,
+            &library,
+            &mut time,
+            vec![egui::Event::Text("Zebra".into())],
+        )
+        .0
+        .drop_without_applying_deltas();
+        press_key(&ctx, &req, &library, &mut time, egui::Key::Enter);
+        assert_eq!(state(&ctx).name, original, "the rename must be refused");
+        assert!(spatial_ui_kit::style_list::rename_is_open(
+            &ctx,
+            crate::ui::list::RENAME_KEY
+        ));
+        let (out, _) = frame_with(&ctx, &req, &library, &mut time, Vec::new());
+        assert!(
+            visible_text(&out).contains("Still saving. Try again in a moment."),
+            "{}",
+            visible_text(&out)
+        );
+        out.drop_without_applying_deltas();
+    }
+
     /// Copy opens a draft of the pattern and starts renaming its row at once.
     #[test]
     fn copy_starts_a_rename_on_the_new_draft() {
@@ -8694,6 +9151,7 @@ mod existing_pattern_tests {
         // takes, which has no drawn source to reopen.
         let library = TestCatalog {
             patterns: vec![hatch_entry("Brick")],
+            drawing: None,
         };
         let before = library.clone();
         let output = render(&ctx, Some("Brick"), &library);
@@ -8722,6 +9180,7 @@ mod existing_pattern_tests {
         let ctx = egui::Context::default();
         let mut library = TestCatalog {
             patterns: vec![hatch_entry("Brick")],
+            drawing: None,
         };
         library.patterns.push(hatch_entry("Brick copy"));
         render(&ctx, Some("Brick"), &library);
@@ -8954,6 +9413,99 @@ mod existing_pattern_tests {
             parts.footer,
             egui::Rect::from_min_max(egui::pos2(0.0, 644.0), egui::pos2(1100.0, 700.0)),
             "the footer is the window's bottom 56"
+        );
+    }
+
+    /// With even margins on, the two frames and the last footer button sit 14
+    /// from the window's edges, and the footer is 62 high.
+    fn assert_even_window_edges(layout: &DrawnLayout, output: &egui::FullOutput) {
+        let parts = layout.parts;
+        assert!(
+            (parts.list.left() - 14.0).abs() < 0.5,
+            "the left frame is 14 from the window's left edge: {:?}",
+            parts.list
+        );
+        assert!(
+            (parts.side.right() - (MOCK_SCREEN.x - 14.0)).abs() < 0.5,
+            "the right frame is 14 from the window's right edge: {:?}",
+            parts.side
+        );
+        assert!(
+            (parts.footer.top() - (MOCK_SCREEN.y - 62.0)).abs() < 0.5,
+            "the footer is 62 high: {:?}",
+            parts.footer
+        );
+        let rows = text_rows(output);
+        let apply = text_named(&rows, "Apply");
+        assert!(
+            (apply.center().x - (MOCK_SCREEN.x - 14.0 - 60.0)).abs() < 1.0,
+            "Apply's right edge is 14 from the right: {apply:?}"
+        );
+        assert!(
+            (apply.center().y - (MOCK_SCREEN.y - 14.0 - 17.0)).abs() < 1.0,
+            "Apply's bottom edge is 14 from the bottom: {apply:?}"
+        );
+    }
+
+    #[test]
+    fn even_margins_put_the_frames_and_the_panes_evenly_inside_the_window() {
+        let ctx = egui::Context::default();
+        ctx.set_pixels_per_point(1.0);
+        let library = library_with_tile();
+        let host = even_margins_host();
+        let out = run_footer_frames(
+            &ctx,
+            &request_for(Some("Drawn Tile"), false),
+            &library,
+            &host,
+            3,
+        );
+        let layout = drawn(&ctx);
+        assert_even_window_edges(&layout, &out);
+        out.drop_without_applying_deltas();
+        let side = layout.parts.side;
+        let left_gap = layout.preview.left() - side.left();
+        let right_gap = side.right() - layout.canvas.right();
+        assert!(
+            (left_gap - right_gap).abs() < 0.5,
+            "the drawing panes sit {left_gap} from the side frame at the left and {right_gap} at the right: {:?} in {side:?}",
+            layout.canvas
+        );
+    }
+
+    #[test]
+    fn even_margins_keep_the_large_view_drawing_pane_even_in_the_side() {
+        let ctx = egui::Context::default();
+        ctx.set_pixels_per_point(1.0);
+        let mut library = library_with_tile();
+        library.drawing = Some(vec![hatch_entry("ANSI31")]);
+        let host = even_margins_host();
+        let req = request_for(Some("Drawn Tile"), false);
+        let setup = run_frames_at(&ctx, &req, &library, &host, 3, MOCK_SCREEN, &[]);
+        let at = text_named(&text_rows(&setup), "ANSI31").center();
+        setup.drop_without_applying_deltas();
+        let click = [
+            vec![egui::Event::PointerMoved(at)],
+            vec![pointer_button(at, true)],
+            vec![pointer_button(at, false)],
+        ];
+        let clicked = run_frames_at(&ctx, &req, &library, &host, 3, MOCK_SCREEN, &click);
+        clicked.drop_without_applying_deltas();
+        let out = run_frames_at(&ctx, &req, &library, &host, 3, MOCK_SCREEN, &[]);
+        assert!(
+            visible_text(&out).contains("From this drawing. Look only."),
+            "the drawing's pattern opens large"
+        );
+        let layout = drawn(&ctx);
+        assert_even_window_edges(&layout, &out);
+        out.drop_without_applying_deltas();
+        let side = layout.parts.side;
+        let left_gap = layout.canvas.left() - side.left();
+        let right_gap = side.right() - layout.canvas.right();
+        assert!(
+            (left_gap - right_gap).abs() < 0.5,
+            "the large drawing pane sits {left_gap} from the side frame at the left and {right_gap} at the right: {:?} in {side:?}",
+            layout.canvas
         );
     }
 
@@ -9392,6 +9944,60 @@ mod existing_pattern_tests {
         );
         assert!(state(&ctx).is_dirty(), "Keep editing keeps the draft");
         assert!(!events.contains(&HatchEvent::Close));
+    }
+
+    /// Choosing Save on the unsaved-changes question never throws away edits
+    /// made after the Apply was sent: the pending close is dropped, and the
+    /// newer draft stays.
+    #[test]
+    fn save_from_the_unsaved_question_keeps_edits_made_before_the_answer() {
+        let ctx = egui::Context::default();
+        let library = library_with_tile();
+        let mut time = 0.0;
+        let req = request_for(Some("Drawn Tile"), false);
+        settle_list(&ctx, &req, &library, &mut time, 3);
+        make_dirty(&ctx);
+        assert!(!request_close(&ctx), "unsaved changes: ask first");
+        // A new question spends its first frames measuring itself, unseen.
+        settle_list(&ctx, &req, &library, &mut time, 3);
+        let (out, _) = frame_with(&ctx, &req, &library, &mut time, Vec::new());
+        let save = text_center(&out, "Save");
+        out.drop_without_applying_deltas();
+        let asked = click_at(&ctx, &req, &library, &mut time, save);
+        let (session_id, submitted, tolerance) = asked
+            .iter()
+            .find_map(|event| match event {
+                HatchEvent::Apply {
+                    session_id,
+                    tile,
+                    chord_tolerance_mm,
+                    ..
+                } => Some((*session_id, tile.clone(), *chord_tolerance_mm)),
+                _ => None,
+            })
+            .expect("Save sends Apply");
+        // The person keeps editing before the host answers.
+        let changed = PatternTile::new_square(35.0);
+        edit_open_state(&ctx, |state| state.tile = changed.clone());
+        apply_result(
+            &ctx,
+            session_id,
+            &submitted,
+            tolerance,
+            Ok("Drawn Tile".into()),
+        );
+        let (out, events) = frame_with(&ctx, &req, &library, &mut time, Vec::new());
+        out.drop_without_applying_deltas();
+        assert!(
+            !events.iter().any(|event| matches!(
+                event,
+                HatchEvent::Open(_) | HatchEvent::Close | HatchEvent::SaveCopy { .. }
+            )),
+            "a newer edit must drop the pending switch: {events:?}"
+        );
+        let draft = state(&ctx);
+        assert_eq!(draft.tile, changed, "the newer edit stays in the draft");
+        assert!(draft.is_dirty(), "the newer edit is still unsaved");
     }
 
     // ---- Undo and redo of the tile ----
@@ -9965,7 +10571,7 @@ mod existing_pattern_tests {
         state.set_tool(PatternEditorTool::Line);
         let cursor = Coordinate::new(35.1, 5.05);
         state.click_tile(Coordinate::new(2.0, 12.0));
-        let preview = state.pending_element_preview(cursor);
+        let preview = state.pending_element_preview(cursor, TileUnitPreference::Centimeters);
         state.click_tile(cursor);
         assert_eq!(preview, state.tile.elements().last().cloned());
     }
@@ -10161,14 +10767,20 @@ mod existing_pattern_tests {
         state.selected = vec![0];
         state.set_tool(PatternEditorTool::Move);
         assert_eq!(state.modify_prompt_text(), Some("Move: Specify base point"));
-        assert!(state.modify_preview().is_none());
+        assert!(
+            state
+                .modify_preview(TileUnitPreference::Centimeters)
+                .is_none()
+        );
         state.click_tile(Coordinate::new(20.0, 20.0));
         assert_eq!(
             state.modify_prompt_text(),
             Some("Move: Specify second point")
         );
         state.hover_point = Some(Coordinate::new(30.0, 30.0));
-        let preview = state.modify_preview().expect("a move preview");
+        let preview = state
+            .modify_preview(TileUnitPreference::Centimeters)
+            .expect("a move preview");
         assert!(preview.fade_originals);
         assert_eq!(
             preview.guide,
@@ -10221,7 +10833,9 @@ mod existing_pattern_tests {
             Some("Copy: Specify second point")
         );
         state.hover_point = Some(Coordinate::new(30.0, 30.0));
-        let preview = state.modify_preview().expect("a copy preview");
+        let preview = state
+            .modify_preview(TileUnitPreference::Centimeters)
+            .expect("a copy preview");
         assert!(!preview.fade_originals);
         assert_eq!(preview.pieces.len(), 1);
         assert_eq!(
@@ -10249,6 +10863,728 @@ mod existing_pattern_tests {
         assert!(!state.undo(), "three copies are three steps");
     }
 
+    fn typed_entry_state(tool: PatternEditorTool, base: Coordinate) -> PatternEditorState {
+        let mut state = plain_state();
+        if matches!(
+            tool,
+            PatternEditorTool::Move | PatternEditorTool::Copy | PatternEditorTool::Rotate
+        ) {
+            state
+                .tile
+                .try_add(TileElement::Line {
+                    p0: base,
+                    p1: Coordinate::new(base.x() + 10.0, base.y()),
+                })
+                .unwrap();
+            state.clear_history();
+            state.selected = vec![0];
+        }
+        state.set_tool(tool);
+        state.pending_points.push(base);
+        state
+    }
+
+    #[test]
+    fn typed_line_distance_uses_the_assisted_mouse_direction_and_centimeters() {
+        let base = Coordinate::new(50.0, 50.0);
+        let mut state = typed_entry_state(PatternEditorTool::Line, base);
+        state.assists.angle_snap = false;
+        state.assists.object_snap = false;
+        state.hover_point = Some(Coordinate::new(50.0, 60.0));
+        state.typed_value = "2".into();
+        assert!(state.accept_typed_value(TileUnitPreference::Centimeters));
+        let TileElement::Line { p0, p1 } = state.tile.elements().last().unwrap() else {
+            panic!("line")
+        };
+        assert!((p0.distance_to(p1) - 20.0).abs() < 1e-8);
+        assert!(p1.y() > p0.y());
+    }
+
+    #[test]
+    fn typed_line_uses_live_mouse_and_keyboard_events_in_the_editor() {
+        let ctx = egui::Context::default();
+        let library = library_with_tile();
+        let request = request_for(Some("Drawn Tile"), false);
+        let mut time = 0.0;
+        settle_list(&ctx, &request, &library, &mut time, 3);
+        let mut draft = state(&ctx);
+        draft.set_tool(PatternEditorTool::Line);
+        draft.tile = PatternTile::new_square(100.0);
+        draft.clear_history();
+        draft.pending_points.push(Coordinate::new(50.0, 50.0));
+        draft.assists.angle_snap = false;
+        draft.assists.object_snap = false;
+        ctx.data_mut(|data| {
+            data.insert_temp(
+                egui::Id::unique(SESSION_ID),
+                (String::from("Drawn Tile"), draft),
+            );
+        });
+        frame_with(&ctx, &request, &library, &mut time, Vec::new())
+            .0
+            .drop_without_applying_deltas();
+        let layout = drawn(&ctx);
+        let current = state(&ctx);
+        let mut fit_bounds = layout.canvas;
+        fit_bounds.min.y =
+            (fit_bounds.min.y + current.tile_fit_top_inset).min(fit_bounds.max.y - 40.0);
+        let tile_rect = fitted_tile_rect(
+            fit_bounds,
+            current.tile.width,
+            current.tile.height,
+            current.tile_zoom,
+            current.tile_pan,
+        );
+        let mouse = model_to_screen(tile_rect, 100.0, 100.0, Coordinate::new(50.0, 60.0));
+        frame_with(
+            &ctx,
+            &request,
+            &library,
+            &mut time,
+            vec![egui::Event::PointerMoved(mouse)],
+        )
+        .0
+        .drop_without_applying_deltas();
+        let (typed, _) = frame_with(
+            &ctx,
+            &request,
+            &library,
+            &mut time,
+            vec![egui::Event::Text("2".into())],
+        );
+        assert!(visible_text(&typed).contains("2"));
+        assert_eq!(state(&ctx).typed_value, "2");
+        typed.drop_without_applying_deltas();
+        frame_with(
+            &ctx,
+            &request,
+            &library,
+            &mut time,
+            vec![key_event(egui::Key::Enter, true)],
+        )
+        .0
+        .drop_without_applying_deltas();
+        let drawn = state(&ctx);
+        let TileElement::Line { p0, p1 } = drawn.tile.elements().last().unwrap() else {
+            panic!("typed point committed a line")
+        };
+        assert!((p0.distance_to(p1) - 20.0).abs() < 1e-8);
+        assert_eq!(drawn.pending_points.last().copied(), Some(*p1));
+    }
+
+    #[test]
+    fn typed_move_distance_follows_the_preview_direction() {
+        let base = Coordinate::new(30.0, 30.0);
+        let mut state = typed_entry_state(PatternEditorTool::Move, base);
+        state.hover_point = Some(Coordinate::new(30.0, 40.0));
+        state.typed_value = "1".into();
+        assert!(state.accept_typed_value(TileUnitPreference::Centimeters));
+        let (p0, _) = state.tile.elements()[0].endpoints().unwrap();
+        assert!((p0.y() - 40.0).abs() < 1e-8, "{p0:?}");
+    }
+
+    #[test]
+    fn typed_copy_distance_follows_the_preview_direction() {
+        let base = Coordinate::new(30.0, 30.0);
+        let mut state = typed_entry_state(PatternEditorTool::Copy, base);
+        state.hover_point = Some(Coordinate::new(30.0, 40.0));
+        state.typed_value = "1".into();
+        assert!(state.accept_typed_value(TileUnitPreference::Centimeters));
+        let (p0, _) = state.tile.elements().last().unwrap().endpoints().unwrap();
+        assert!((p0.y() - 40.0).abs() < 1e-8, "{p0:?}");
+        assert_eq!(state.tile.elements().len(), 2);
+    }
+
+    #[test]
+    fn typed_circle_radius_is_in_inches() {
+        let center = Coordinate::new(50.0, 50.0);
+        let mut state = typed_entry_state(PatternEditorTool::Circle, center);
+        state.typed_value = "0.5".into();
+        assert!(state.accept_typed_value(TileUnitPreference::Inches));
+        assert!(
+            matches!(state.tile.elements().last(), Some(TileElement::Arc { radius, .. }) if (*radius - 12.7).abs() < 1e-8)
+        );
+    }
+
+    #[test]
+    fn typed_rotate_angle_uses_degrees_and_allows_negative_values() {
+        let base = Coordinate::new(50.0, 50.0);
+        let mut state = typed_entry_state(PatternEditorTool::Rotate, base);
+        state.hover_point = Some(Coordinate::new(60.0, 50.0));
+        state.typed_value = "-90".into();
+        assert!(state.accept_typed_value(TileUnitPreference::Centimeters));
+        let (p0, p1) = state.tile.elements()[0].endpoints().unwrap();
+        assert!((p0.x() - base.x()).abs() < 1e-8 && (p0.y() - base.y()).abs() < 1e-8);
+        assert!((p1.x() - base.x()).abs() < 1e-8 && (p1.y() - 40.0).abs() < 1e-8);
+    }
+
+    #[test]
+    fn typed_points_stay_exact_with_grid_object_and_angle_snaps_enabled() {
+        let enable_assists = |state: &mut PatternEditorState| {
+            state.assists.grid_snap = true;
+            state.assists.object_snap = true;
+            state.assists.angle_snap = true;
+        };
+
+        let mut line = typed_entry_state(PatternEditorTool::Line, Coordinate::new(50.0, 50.0));
+        enable_assists(&mut line);
+        line.hatch_angles = Some(HatchAngles::WhileDrawing);
+        line.hover_point = Some(Coordinate::new(50.1, 60.2));
+        line.typed_value = "2.03".into();
+        let line_preview = line
+            .pending_element_preview(line.hover_point.unwrap(), TileUnitPreference::Centimeters)
+            .unwrap();
+        assert!(line.accept_typed_value(TileUnitPreference::Centimeters));
+        assert_eq!(line.tile.elements().last(), Some(&line_preview));
+        let TileElement::Line { p0, p1 } = line.tile.elements().last().unwrap() else {
+            panic!("typed line")
+        };
+        assert!((p0.distance_to(p1) - 20.3).abs() < 1e-8);
+
+        let base = Coordinate::new(50.0, 50.0);
+        let mut rotate = typed_entry_state(PatternEditorTool::Rotate, base);
+        enable_assists(&mut rotate);
+        rotate.hover_point = Some(Coordinate::new(60.0, 50.0));
+        rotate.typed_value = "17".into();
+        let rotate_preview = rotate
+            .modify_preview(TileUnitPreference::Centimeters)
+            .unwrap()
+            .pieces;
+        assert!(rotate.accept_typed_value(TileUnitPreference::Centimeters));
+        assert_eq!(rotate_preview, vec![rotate.tile.elements()[0].clone()]);
+        let (_, end) = rotate.tile.elements()[0].endpoints().unwrap();
+        assert!((end.x() - (base.x() + 10.0 * 17_f64.to_radians().cos())).abs() < 1e-8);
+        assert!((end.y() - (base.y() + 10.0 * 17_f64.to_radians().sin())).abs() < 1e-8);
+
+        let mut circle = typed_entry_state(PatternEditorTool::Circle, base);
+        enable_assists(&mut circle);
+        circle.typed_value = "0.53".into();
+        let circle_preview = circle
+            .pending_element_preview(base, TileUnitPreference::Inches)
+            .unwrap();
+        assert!(circle.accept_typed_value(TileUnitPreference::Inches));
+        assert_eq!(circle.tile.elements().last(), Some(&circle_preview));
+        assert!(
+            matches!(circle.tile.elements().last(), Some(TileElement::Arc { radius, .. }) if (*radius - 0.53 * 25.4).abs() < 1e-8)
+        );
+
+        let move_base = Coordinate::new(30.0, 30.0);
+        let mut movement = typed_entry_state(PatternEditorTool::Move, move_base);
+        enable_assists(&mut movement);
+        movement.hover_point = Some(Coordinate::new(30.1, 40.2));
+        movement.typed_value = "1.03".into();
+        let move_preview = movement
+            .modify_preview(TileUnitPreference::Centimeters)
+            .unwrap()
+            .pieces;
+        assert!(movement.accept_typed_value(TileUnitPreference::Centimeters));
+        assert_eq!(move_preview, vec![movement.tile.elements()[0].clone()]);
+        let (start, _) = movement.tile.elements()[0].endpoints().unwrap();
+        assert!((start.y() - 40.3).abs() < 1e-8);
+    }
+
+    #[test]
+    fn typed_input_events_support_backspace_bad_values_and_escape_clears() {
+        let ctx = egui::Context::default();
+        let mut state = typed_entry_state(PatternEditorTool::Line, Coordinate::new(50.0, 50.0));
+        let key_event = |key, pressed| egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        for (time, events) in [
+            (0.01, vec![egui::Event::Text("12".into())]),
+            (0.02, vec![key_event(egui::Key::Backspace, true)]),
+        ] {
+            ctx.run_ui(
+                egui::RawInput {
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ui| state.collect_typed_input(ui.ctx()),
+            )
+            .drop_without_applying_deltas();
+        }
+        assert_eq!(state.typed_value, "1");
+        let before = state.tile.clone();
+        state.typed_value = "0".into();
+        state.hover_point = Some(Coordinate::new(60.0, 50.0));
+        assert!(state.accept_typed_value(TileUnitPreference::Centimeters));
+        assert_eq!(state.tile, before);
+        assert_eq!(state.pending_points.len(), 1);
+        assert_eq!(state.error.as_deref(), Some(INVALID_TYPED_LENGTH_HINT));
+        let host = test_host(false);
+        let output = ctx.run_ui(
+            egui::RawInput {
+                time: Some(ctx.input(|input| input.time) + 1.0 / 60.0),
+                ..Default::default()
+            },
+            |ui| state.status_lines(ui, &host),
+        );
+        let painted_text = visible_text(&output);
+        let painted_ink = text_ink(&output, INVALID_TYPED_LENGTH_HINT);
+        let warning_ink = ctx.global_style().visuals.warn_fg_color;
+        output.drop_without_applying_deltas();
+        assert_eq!(painted_text, format!("{INVALID_TYPED_LENGTH_HINT}\n"));
+        assert_eq!(painted_ink, warning_ink);
+        state.typed_value = ".".into();
+        state.hover_point = Some(Coordinate::new(50.0, 50.0));
+        assert!(state.accept_typed_value(TileUnitPreference::Centimeters));
+        assert_eq!(state.tile, before);
+        assert_eq!(state.pending_points.len(), 1);
+        assert_eq!(state.error.as_deref(), Some(INVALID_TYPED_LENGTH_HINT));
+        state.typed_value = "3".into();
+        state.finish_command();
+        assert!(state.typed_value.is_empty());
+    }
+
+    #[test]
+    fn typed_distance_refuses_enter_and_space_without_a_preview_direction() {
+        for key in [egui::Key::Enter, egui::Key::Space] {
+            let ctx = egui::Context::default();
+            let mut state = typed_entry_state(PatternEditorTool::Line, Coordinate::new(51.0, 51.0));
+            state.assists.grid_snap = true;
+            state.typed_value = "2".into();
+            state.hover_point = None;
+            let before = state.tile.clone();
+            let mut time = ctx.input(|input| input.time) + 1.0;
+            command_key(&ctx, &mut state, &mut time, key);
+            assert_eq!(state.tile, before, "{key:?} changes no geometry");
+            assert_eq!(state.pending_points, vec![Coordinate::new(51.0, 51.0)]);
+            assert_eq!(state.typed_value, "2");
+            assert_eq!(state.error.as_deref(), Some(INVALID_TYPED_LENGTH_HINT));
+        }
+    }
+
+    #[test]
+    fn typed_length_events_accept_fractions_and_feet_in_inches() {
+        for (entry, expected_inches) in [
+            ("1/2", 0.5),
+            ("1-1/2", 1.5),
+            ("3\"", 3.0),
+            ("1'", 12.0),
+            ("1'-6\"", 18.0),
+        ] {
+            let ctx = egui::Context::default();
+            let mut state = typed_entry_state(PatternEditorTool::Line, Coordinate::new(50.0, 50.0));
+            state.tile = PatternTile::new_square(1000.0);
+            state.hover_point = Some(Coordinate::new(60.0, 50.0));
+            let mut time = ctx.input(|input| input.time) + 1.0;
+            time += 1.0 / 60.0;
+            ctx.run_ui(
+                egui::RawInput {
+                    time: Some(time),
+                    events: vec![egui::Event::Text(entry.into())],
+                    ..Default::default()
+                },
+                |ui| state.collect_typed_input(ui.ctx()),
+            )
+            .drop_without_applying_deltas();
+            assert_eq!(state.typed_value, entry);
+            let preview = state
+                .pending_element_preview(state.hover_point.unwrap(), TileUnitPreference::Inches)
+                .unwrap();
+            time += 1.0 / 60.0;
+            let host = test_host(false);
+            ctx.run_ui(
+                egui::RawInput {
+                    time: Some(time),
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(900.0, 700.0),
+                    )),
+                    events: vec![key_event(egui::Key::Enter, true)],
+                    ..Default::default()
+                },
+                |ui| {
+                    state.show(ui, &host, TileUnitPreference::Inches);
+                },
+            )
+            .drop_without_applying_deltas();
+            assert_eq!(state.tile.elements().last(), Some(&preview));
+            let TileElement::Line { p0, p1 } = state.tile.elements().last().unwrap() else {
+                panic!("typed length creates a line")
+            };
+            assert!((p0.distance_to(p1) - expected_inches * 25.4).abs() < 1e-8);
+        }
+    }
+
+    #[test]
+    fn typed_fraction_uses_centimeters_for_a_bare_length() {
+        let ctx = egui::Context::default();
+        let mut state = typed_entry_state(PatternEditorTool::Circle, Coordinate::new(50.0, 50.0));
+        let mut time = ctx.input(|input| input.time) + 1.0;
+        time += 1.0 / 60.0;
+        ctx.run_ui(
+            egui::RawInput {
+                time: Some(time),
+                events: vec![egui::Event::Text("1/2".into())],
+                ..Default::default()
+            },
+            |ui| state.collect_typed_input(ui.ctx()),
+        )
+        .drop_without_applying_deltas();
+        assert_eq!(state.typed_value, "1/2");
+        let preview = state
+            .pending_element_preview(Coordinate::new(50.0, 50.0), TileUnitPreference::Centimeters)
+            .unwrap();
+        time += 1.0 / 60.0;
+        let host = test_host(false);
+        ctx.run_ui(
+            egui::RawInput {
+                time: Some(time),
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(900.0, 700.0),
+                )),
+                events: vec![key_event(egui::Key::Enter, true)],
+                ..Default::default()
+            },
+            |ui| {
+                state.show(ui, &host, TileUnitPreference::Centimeters);
+            },
+        )
+        .drop_without_applying_deltas();
+        assert_eq!(state.tile.elements().last(), Some(&preview));
+        assert!(
+            matches!(state.tile.elements().last(), Some(TileElement::Arc { radius, .. }) if (*radius - 5.0).abs() < 1e-8)
+        );
+    }
+
+    #[test]
+    fn typed_length_keeps_units_and_refuses_an_unknown_suffix() {
+        let ctx = egui::Context::default();
+        let mut time = ctx.input(|input| input.time) + 1.0;
+        let mut millimeters =
+            typed_entry_state(PatternEditorTool::Line, Coordinate::new(50.0, 50.0));
+        millimeters.hover_point = Some(Coordinate::new(60.0, 50.0));
+        time += 1.0 / 60.0;
+        ctx.run_ui(
+            egui::RawInput {
+                time: Some(time),
+                events: vec![egui::Event::Text("5mm".into())],
+                ..Default::default()
+            },
+            |ui| millimeters.collect_typed_input(ui.ctx()),
+        )
+        .drop_without_applying_deltas();
+        assert_eq!(millimeters.typed_value, "5mm");
+        assert!(millimeters.accept_typed_value(TileUnitPreference::Inches));
+        let TileElement::Line { p0, p1 } = millimeters.tile.elements().last().unwrap() else {
+            panic!("millimeter entry creates a line")
+        };
+        assert!((p0.distance_to(p1) - 5.0).abs() < 1e-8);
+
+        let mut invalid = typed_entry_state(PatternEditorTool::Line, Coordinate::new(50.0, 50.0));
+        invalid.hover_point = Some(Coordinate::new(60.0, 50.0));
+        let before = invalid.tile.clone();
+        time += 1.0 / 60.0;
+        ctx.run_ui(
+            egui::RawInput {
+                time: Some(time),
+                events: vec![egui::Event::Text("5x".into())],
+                ..Default::default()
+            },
+            |ui| invalid.collect_typed_input(ui.ctx()),
+        )
+        .drop_without_applying_deltas();
+        assert_eq!(invalid.typed_value, "5x");
+        assert!(invalid.accept_typed_value(TileUnitPreference::Inches));
+        assert_eq!(invalid.tile, before);
+        assert_eq!(invalid.error.as_deref(), Some(INVALID_TYPED_LENGTH_HINT));
+    }
+
+    #[test]
+    fn typed_line_length_letters_do_not_close_the_command() {
+        let ctx = egui::Context::default();
+        let mut state = plain_state();
+        state.set_tool(PatternEditorTool::Line);
+        let points = [
+            Coordinate::new(20.0, 20.0),
+            Coordinate::new(40.0, 20.0),
+            Coordinate::new(40.0, 40.0),
+        ];
+        for &point in &points {
+            state.click_tile(point);
+        }
+        assert_eq!(state.tile.elements().len(), 2);
+        let mut time = ctx.input(|input| input.time) + 1.0;
+        for (text, key) in [
+            ("5", egui::Key::Num5),
+            ("c", egui::Key::C),
+            ("m", egui::Key::M),
+        ] {
+            command_frame(
+                &ctx,
+                &mut state,
+                &mut time,
+                vec![egui::Event::Text(text.into()), key_event(key, true)],
+            )
+            .drop_without_applying_deltas();
+        }
+        assert_eq!(state.typed_value, "5cm");
+        state.hover_point = Some(Coordinate::new(40.0, 50.0));
+        command_frame(
+            &ctx,
+            &mut state,
+            &mut time,
+            vec![key_event(egui::Key::Enter, true)],
+        )
+        .drop_without_applying_deltas();
+        assert_eq!(state.tool, PatternEditorTool::Line);
+        assert_eq!(
+            state.tile.elements().len(),
+            3,
+            "no closing segment was added"
+        );
+        let (start, end) = state.tile.elements().last().unwrap().endpoints().unwrap();
+        assert!((start.distance_to(&points[2])).abs() < 1e-8);
+        assert!((start.distance_to(&end) - 50.0).abs() < 1e-8);
+    }
+
+    #[test]
+    fn c_without_typed_text_still_closes_a_line() {
+        let ctx = egui::Context::default();
+        let mut state = plain_state();
+        state.set_tool(PatternEditorTool::Line);
+        let points = [
+            Coordinate::new(20.0, 20.0),
+            Coordinate::new(40.0, 20.0),
+            Coordinate::new(40.0, 40.0),
+        ];
+        for &point in &points {
+            state.click_tile(point);
+        }
+        let mut time = ctx.input(|input| input.time) + 1.0;
+        command_frame(
+            &ctx,
+            &mut state,
+            &mut time,
+            vec![egui::Event::Text("c".into()), key_event(egui::Key::C, true)],
+        )
+        .drop_without_applying_deltas();
+        assert_eq!(state.tile.elements().len(), 3);
+        let (start, end) = state.tile.elements().last().unwrap().endpoints().unwrap();
+        assert_eq!(start, points[2]);
+        assert_eq!(end, points[0]);
+    }
+
+    #[test]
+    fn circle_prompt_is_the_only_lower_left_circle_hint_at_each_step() {
+        let ctx = egui::Context::default();
+        let library = library_with_tile();
+        let request = request_for(Some("Drawn Tile"), false);
+        let host = test_host(false);
+        run_frames_at(
+            &ctx,
+            &request,
+            &library,
+            &host,
+            2,
+            egui::vec2(1400.0, 900.0),
+            &[],
+        )
+        .drop_without_applying_deltas();
+
+        edit_open_state(&ctx, |state| {
+            state.set_tool(PatternEditorTool::Circle);
+            state.pending_points.clear();
+        });
+        let idle = run_frames_at(
+            &ctx,
+            &request,
+            &library,
+            &host,
+            2,
+            egui::vec2(1400.0, 900.0),
+            &[],
+        );
+        let idle_text = visible_text(&idle);
+        let idle_circle: Vec<_> = idle_text
+            .lines()
+            .filter(|line| line.starts_with("Circle:"))
+            .collect();
+        idle.drop_without_applying_deltas();
+        assert_eq!(idle_circle, ["Circle: Specify center point"]);
+
+        edit_open_state(&ctx, |state| {
+            state.pending_points.push(Coordinate::new(50.0, 50.0))
+        });
+        let radius = run_frames_at(
+            &ctx,
+            &request,
+            &library,
+            &host,
+            2,
+            egui::vec2(1400.0, 900.0),
+            &[],
+        );
+        let radius_text = visible_text(&radius);
+        let radius_circle: Vec<_> = radius_text
+            .lines()
+            .filter(|line| line.starts_with("Circle:"))
+            .collect();
+        radius.drop_without_applying_deltas();
+        assert_eq!(radius_circle, ["Circle: Specify radius"]);
+    }
+
+    #[test]
+    fn delete_and_backspace_without_typed_text_still_delete_move_and_copy_selection() {
+        for tool in [PatternEditorTool::Move, PatternEditorTool::Copy] {
+            for key in [egui::Key::Delete, egui::Key::Backspace] {
+                let ctx = egui::Context::default();
+                let base = Coordinate::new(30.0, 30.0);
+                let mut state = plain_state();
+                state
+                    .tile
+                    .try_add(TileElement::Line {
+                        p0: base,
+                        p1: Coordinate::new(40.0, 30.0),
+                    })
+                    .unwrap();
+                state.clear_history();
+                state.selected = vec![0];
+                state.set_tool(tool);
+                state.pending_points.push(base);
+                let mut time = ctx.input(|input| input.time) + 1.0;
+                command_key(&ctx, &mut state, &mut time, key);
+                assert!(state.tile.elements().is_empty(), "{tool:?} with {key:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn line_undo_commands_and_button_clear_typed_text() {
+        let mut state = plain_state();
+        state.set_tool(PatternEditorTool::Line);
+        let p1 = Coordinate::new(20.0, 20.0);
+        let p2 = Coordinate::new(60.0, 20.0);
+        let p3 = Coordinate::new(60.0, 60.0);
+        state.click_tile(p1);
+        state.click_tile(p2);
+        state.click_tile(p3);
+        state.typed_value = "7".into();
+        state.undo_line_segment();
+        assert!(
+            state.typed_value.is_empty(),
+            "the Undo action clears typed text"
+        );
+        state.typed_value = "8".into();
+        state.command_line_letter(false);
+        assert!(state.typed_value.is_empty(), "U clears typed text");
+
+        let mut state = plain_state();
+        state.set_tool(PatternEditorTool::Line);
+        state.click_tile(p1);
+        state.click_tile(p2);
+        state.click_tile(p3);
+        state.typed_value = "9".into();
+        let ctx = egui::Context::default();
+        editor_shortcut(&ctx, &mut state, egui::Key::Z, egui::Modifiers::COMMAND);
+        assert!(state.typed_value.is_empty(), "Ctrl+Z clears typed text");
+    }
+
+    #[test]
+    fn typed_rotate_guide_keeps_the_cursor_length_or_last_guide_length() {
+        let base = Coordinate::new(50.0, 50.0);
+        let mut state = typed_entry_state(PatternEditorTool::Rotate, base);
+        state.hover_point = Some(Coordinate::new(50.0, 75.0));
+        state.typed_value = "17".into();
+        let preview = state
+            .modify_preview(TileUnitPreference::Centimeters)
+            .unwrap();
+        let [guide_base, guide_end] = preview.guide.unwrap();
+        assert!((guide_base.distance_to(&guide_end) - 25.0).abs() < 1e-8);
+        assert!(
+            ((guide_end.y() - base.y())
+                .atan2(guide_end.x() - base.x())
+                .to_degrees()
+                - 17.0)
+                .abs()
+                < 1e-8
+        );
+
+        state.last_rotation_guide_length = 37.0;
+        state.hover_point = None;
+        let preview = state
+            .modify_preview(TileUnitPreference::Centimeters)
+            .unwrap();
+        let [guide_base, guide_end] = preview.guide.unwrap();
+        assert!((guide_base.distance_to(&guide_end) - 37.0).abs() < 1e-8);
+    }
+
+    #[test]
+    fn space_text_events_keep_the_existing_empty_and_typed_confirm_behavior() {
+        let ctx = egui::Context::default();
+        let mut line = typed_entry_state(PatternEditorTool::Line, Coordinate::new(20.0, 20.0));
+        let mut time = ctx.input(|input| input.time) + 1.0;
+        command_frame(
+            &ctx,
+            &mut line,
+            &mut time,
+            vec![
+                egui::Event::Text(" ".into()),
+                key_event(egui::Key::Space, true),
+            ],
+        )
+        .drop_without_applying_deltas();
+        assert!(line.typed_value.is_empty());
+        assert_eq!(
+            line.tool,
+            PatternEditorTool::Select,
+            "empty Space ends Line"
+        );
+
+        let mut circle = typed_entry_state(PatternEditorTool::Circle, Coordinate::new(50.0, 50.0));
+        command_frame(
+            &ctx,
+            &mut circle,
+            &mut time,
+            vec![egui::Event::Text("2".into())],
+        )
+        .drop_without_applying_deltas();
+        assert_eq!(circle.typed_value, "2");
+        command_frame(
+            &ctx,
+            &mut circle,
+            &mut time,
+            vec![
+                egui::Event::Text(" ".into()),
+                key_event(egui::Key::Space, true),
+            ],
+        )
+        .drop_without_applying_deltas();
+        assert!(circle.typed_value.is_empty());
+        assert!(
+            matches!(circle.tile.elements(), [TileElement::Arc { radius, .. }] if (*radius - 20.0).abs() < 1e-8)
+        );
+    }
+
+    #[test]
+    fn command_letter_text_does_not_poison_a_later_enter() {
+        let ctx = egui::Context::default();
+        let mut state = plain_state();
+        state.set_tool(PatternEditorTool::Line);
+        state.click_tile(Coordinate::new(20.0, 20.0));
+        state.click_tile(Coordinate::new(60.0, 20.0));
+        assert_eq!(state.tile.elements().len(), 1);
+        let mut time = ctx.input(|input| input.time) + 1.0;
+        command_frame(
+            &ctx,
+            &mut state,
+            &mut time,
+            vec![egui::Event::Text("c".into()), key_event(egui::Key::C, true)],
+        )
+        .drop_without_applying_deltas();
+        assert!(state.typed_value.is_empty());
+        command_key(&ctx, &mut state, &mut time, egui::Key::Enter);
+        assert_eq!(state.tool, PatternEditorTool::Select);
+        assert_eq!(state.tile.elements().len(), 1);
+    }
+
     #[test]
     fn rotate_by_pointing_up_turns_ninety_degrees() {
         let mut state = plain_state();
@@ -10272,7 +11608,9 @@ mod existing_pattern_tests {
             Some("Rotate: Specify rotation angle")
         );
         state.hover_point = Some(Coordinate::new(10.0, 30.0));
-        let preview = state.modify_preview().expect("a rotate preview");
+        let preview = state
+            .modify_preview(TileUnitPreference::Centimeters)
+            .expect("a rotate preview");
         assert_eq!(preview.pieces.len(), 1);
         let (a, b) = preview.pieces[0].endpoints().unwrap();
         assert!(
@@ -10330,7 +11668,10 @@ mod existing_pattern_tests {
         );
         assert_eq!(state.pending_points.len(), 2);
         assert_eq!(
-            state.modify_preview().expect("a mirror preview").guide,
+            state
+                .modify_preview(TileUnitPreference::Centimeters)
+                .expect("a mirror preview")
+                .guide,
             Some([Coordinate::new(50.0, 0.0), Coordinate::new(50.0, 100.0)])
         );
         command_key(&ctx, &mut state, &mut time, egui::Key::Enter);
@@ -10561,14 +11902,51 @@ mod existing_pattern_tests {
         };
         ctx.memory_mut(|memory| memory.request_focus(id));
         run(&mut state, Vec::new(), true);
+        state.set_tool(PatternEditorTool::Line);
+        state.pending_points.push(Coordinate::new(20.0, 20.0));
+        run(&mut state, vec![egui::Event::Text("7".into())], true);
+        assert!(
+            state.typed_value.is_empty(),
+            "the focused text field owns digits"
+        );
+        state.set_tool(PatternEditorTool::Move);
+        state.finish_command();
         run(&mut state, vec![key_event(egui::Key::Enter)], true);
         assert_eq!(
             state.tool,
             PatternEditorTool::Select,
             "the rename Enter does not leak"
         );
-        run(&mut state, Vec::new(), false);
-        run(&mut state, vec![key_event(egui::Key::Enter)], false);
+        drop(run);
+        assert!(
+            text.ends_with('7'),
+            "the text field receives the digit: {text}"
+        );
+        frame += 1;
+        ctx.run_ui(
+            egui::RawInput {
+                time: Some(f64::from(frame) / 60.0),
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                state.show(ui, &host, TileUnitPreference::Centimeters);
+            },
+        )
+        .drop_without_applying_deltas();
+        frame += 1;
+        ctx.run_ui(
+            egui::RawInput {
+                time: Some(f64::from(frame) / 60.0),
+                screen_rect: Some(screen),
+                events: vec![key_event(egui::Key::Enter)],
+                ..Default::default()
+            },
+            |ui| {
+                state.show(ui, &host, TileUnitPreference::Centimeters);
+            },
+        )
+        .drop_without_applying_deltas();
         assert_eq!(
             state.tool,
             PatternEditorTool::Move,
@@ -10917,7 +12295,7 @@ mod existing_pattern_tests {
         assert_eq!(state.modify_prompt_text(), Some("Line: Specify next point"));
         state.hover_point = Some(p2);
         let preview = state
-            .pending_element_preview(p2)
+            .pending_element_preview(p2, TileUnitPreference::Centimeters)
             .expect("a line from the last point");
         let (a, b) = preview.endpoints().unwrap();
         assert!(a.distance_to(&p1) < 1e-9 && b.distance_to(&p2) < 1e-9);
@@ -10962,6 +12340,8 @@ mod existing_pattern_tests {
         state.click_tile(p2);
         state.click_tile(p3);
         assert_eq!(state.tile.elements().len(), 2);
+        state.typed_value = "6".into();
+        state.typed_value = "6".into();
         let ctx = egui::Context::default();
         let mut time = ctx.input(|input| input.time) + 1.0;
         for _ in 0..2 {
@@ -10972,6 +12352,14 @@ mod existing_pattern_tests {
         let undo = text_named(&rows, "Undo").center();
         out.drop_without_applying_deltas();
         command_click(&ctx, &mut state, &mut time, undo);
+        assert!(
+            state.typed_value.is_empty(),
+            "the Undo button clears typed text"
+        );
+        assert!(
+            state.typed_value.is_empty(),
+            "the Undo button clears typed text"
+        );
         assert_eq!(
             state.tile.elements().len(),
             1,
@@ -10980,7 +12368,11 @@ mod existing_pattern_tests {
         assert_eq!(state.pending_points.len(), 2);
         assert!(state.pending_points.last().unwrap().distance_to(&p2) < 1e-9);
 
+        state.typed_value = "7".into();
+        state.typed_value = "7".into();
         command_key(&ctx, &mut state, &mut time, egui::Key::U);
+        assert!(state.typed_value.is_empty(), "U clears typed text");
+        assert!(state.typed_value.is_empty(), "U clears typed text");
         assert!(state.tile.elements().is_empty(), "U drops the next segment");
         assert_eq!(state.pending_points.len(), 1);
         state.click_tile(p2);
@@ -11919,6 +13311,7 @@ mod existing_pattern_tests {
             pick_box: 4.0,
             x,
             y,
+            pick_box_color: x,
         };
         let host = look_host(Some(look));
         let ctx = egui::Context::default();
@@ -12007,6 +13400,7 @@ mod existing_pattern_tests {
             pick_box: 4.0,
             x,
             y,
+            pick_box_color: x,
         };
         let host = look_host(Some(look));
 
@@ -12259,6 +13653,42 @@ mod existing_pattern_tests {
     }
 
     #[test]
+    fn cursor_look_uses_independent_colors_for_lines_and_pick_box() {
+        let ctx = egui::Context::default();
+        ctx.set_pixels_per_point(1.0);
+        let canvas = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 500.0));
+        let x = egui::Color32::from_rgb(220, 30, 40);
+        let y = egui::Color32::from_rgb(20, 210, 60);
+        let pick_box_color = egui::Color32::from_rgb(40, 90, 230);
+        let look = CursorLook {
+            size_percent: 50.0,
+            pick_box: 4.0,
+            x,
+            y,
+            pick_box_color,
+        };
+        let host = LookHost {
+            lines: test_lines(),
+            look: Some(look),
+            surface: egui::Color32::from_gray(30),
+        };
+        let mut state = plain_state();
+        state.set_tool(PatternEditorTool::Select);
+        let out = look_canvas_output(&ctx, &mut state, &host, canvas, canvas.center());
+        let (x_lines, y_lines, _) = cursor_parts(&out, x, y);
+        let pick_boxes = flat_shapes(&out)
+            .into_iter()
+            .filter(|shape| {
+                matches!(shape, egui::Shape::Rect(rect) if rect.stroke.width == 1.0 && rect.stroke.color == pick_box_color)
+            })
+            .count();
+        out.drop_without_applying_deltas();
+        assert_eq!(x_lines.len(), 2, "horizontal line keeps its own color");
+        assert_eq!(y_lines.len(), 2, "vertical line keeps its own color");
+        assert_eq!(pick_boxes, 1, "pick box uses its own color");
+    }
+
+    #[test]
     fn cursor_look_pick_reach_is_what_its_box_touches() {
         let ctx = egui::Context::default();
         ctx.set_pixels_per_point(1.0);
@@ -12270,6 +13700,7 @@ mod existing_pattern_tests {
             pick_box: 30.0,
             x,
             y,
+            pick_box_color: x,
         };
         let small_look = CursorLook {
             pick_box: 1.0,
@@ -12337,13 +13768,15 @@ mod existing_pattern_tests {
         let canvas = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 500.0));
         let at = canvas.center();
         let surface = egui::Color32::from_gray(30);
-        let x = egui::Color32::from_gray(77);
+        let x = egui::Color32::from_rgb(0xE1, 0x22, 0x33);
         let y = egui::Color32::from_gray(78);
+        let pick_box_color = egui::Color32::from_gray(77);
         let look = CursorLook {
             size_percent: 50.0,
             pick_box: 4.0,
             x,
             y,
+            pick_box_color,
         };
         let host = LookHost {
             lines: test_lines(),
@@ -12364,14 +13797,21 @@ mod existing_pattern_tests {
         let out = look_canvas_output(&ctx, &mut state, &host, canvas, at);
         let icon = out.platform_output.cursor_icon;
         let mut tone_lines = 0;
+        let mut kept_x_lines = 0;
         let mut kept_lines = 0;
         let mut tone_boxes = 0;
+        let mut original_pick_box_color = 0;
         for shape in flat_shapes(&out) {
             match shape {
                 egui::Shape::LineSegment { stroke, .. }
                     if stroke.width == 1.0 && stroke.color == tone =>
                 {
                     tone_lines += 1;
+                }
+                egui::Shape::LineSegment { stroke, .. }
+                    if stroke.width == 1.0 && stroke.color == x =>
+                {
+                    kept_x_lines += 1;
                 }
                 egui::Shape::LineSegment { stroke, .. }
                     if stroke.width == 1.0 && stroke.color == y =>
@@ -12383,22 +13823,27 @@ mod existing_pattern_tests {
                 {
                     tone_boxes += 1;
                 }
+                egui::Shape::Rect(rect)
+                    if rect.stroke.width == 1.0 && rect.stroke.color == pick_box_color =>
+                {
+                    original_pick_box_color += 1;
+                }
                 _ => {}
             }
         }
-        let (wrong_x, _, _) = cursor_parts(&out, x, x);
         out.drop_without_applying_deltas();
         assert_eq!(icon, egui::CursorIcon::None);
-        assert_eq!(
-            tone_lines, 2,
-            "both horizontal halves use the fallback tone"
-        );
+        assert_eq!(tone_lines, 0, "visible horizontal line color is kept");
+        assert_eq!(kept_x_lines, 2, "both horizontal halves keep their color");
         assert_eq!(
             kept_lines, 2,
             "both vertical halves keep their visible color"
         );
-        assert_eq!(tone_boxes, 1, "the box uses the horizontal color's tone");
-        assert!(wrong_x.is_empty(), "the hard-to-see x color is not used");
+        assert_eq!(tone_boxes, 1, "the low-contrast box uses the fallback tone");
+        assert_eq!(
+            original_pick_box_color, 0,
+            "the low-contrast color is not used"
+        );
     }
 
     #[test]
@@ -12662,6 +14107,7 @@ mod existing_pattern_tests {
             pick_box: 4.0,
             x,
             y,
+            pick_box_color: x,
         };
         let host = look_host(Some(look));
         let mut state = plain_state();

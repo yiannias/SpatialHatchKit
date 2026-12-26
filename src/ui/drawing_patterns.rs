@@ -219,15 +219,15 @@ fn tile(
 }
 
 /// The pattern `entry`, shown large in place of the editor. Returns whether the
-/// person asked for their own copy. `notice` is the list's, such as why a copy
-/// could not be made.
+/// person asked for their own copy, and the drawing pane's rect. `notice` is
+/// the list's, such as why a copy could not be made.
 pub(super) fn large_view(
     ui: &mut egui::Ui,
     entry: &FillPatternDefData,
     surface: egui::Color32,
     notice: Option<&Result<String, String>>,
     pane_border: Option<(egui::Color32, egui::Stroke)>,
-) -> bool {
+) -> (bool, egui::Rect) {
     let scale = spatial_ui_kit::theme::current_text_scale(ui);
     let weak = ui.visuals().weak_text_color();
     ui.label(egui::RichText::new("From this drawing. Look only.").color(weak));
@@ -265,7 +265,7 @@ pub(super) fn large_view(
         if let Some(border) = pane_border {
             super::editor::finish_pane(ui.painter(), rect, surface, Some(border));
         }
-        return false;
+        return (false, rect);
     }
     let ink = ui.visuals().text_color();
     paint(ui.painter(), rect.shrink(1.0), entry, ink, view, LARGE_SEGMENTS);
@@ -275,7 +275,7 @@ pub(super) fn large_view(
     ui.add_space(8.0 * scale);
     if entry.is_solid() {
         ui.label(egui::RichText::new("A solid fill has no lines to copy.").color(weak));
-        return false;
+        return (false, rect);
     }
     let mut save = false;
     ui.horizontal(|ui| {
@@ -296,7 +296,7 @@ pub(super) fn large_view(
             .color(weak),
         );
     });
-    save
+    (save, rect)
 }
 
 /// The drawing's pattern called `name`.

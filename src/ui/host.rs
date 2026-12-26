@@ -128,10 +128,12 @@ pub struct CursorLook {
     /// Half-width of the pick box in pixels. The box is `2 * pick_box + 1`
     /// across.
     pub pick_box: f32,
-    /// Color of the horizontal crosshair line and the pick box.
+    /// Color of the horizontal crosshair line.
     pub x: egui::Color32,
     /// Color of the vertical crosshair line.
     pub y: egui::Color32,
+    /// Color of the pick box.
+    pub pick_box_color: egui::Color32,
 }
 
 /// The colors the hatch list and editor paint with, already resolved for the
@@ -313,6 +315,13 @@ pub trait HatchHost {
     /// one-point rounded border, with the color behind the pane showing in the
     /// corners. The default is no, so a host keeps the pens as they are today.
     fn pane_borders(&self) -> bool {
+        false
+    }
+
+    /// Whether the editor window uses even 14-point margins at its edges,
+    /// with a 62-point footer in place of 56. The default is no, so the window
+    /// keeps its usual margins for a host that does not ask.
+    fn even_margins(&self) -> bool {
         false
     }
 
@@ -606,6 +615,7 @@ mod tests {
         assert_eq!(host.pat_comments(&tile, 0.05), None);
         host.pat_comments_read("Test", &[]);
         assert!(!host.pane_borders());
+        assert!(!host.even_margins());
         assert_eq!(host.cursor_look(), None);
         assert!(!host.can_export_dwg());
         assert!(!host.footer_messages());

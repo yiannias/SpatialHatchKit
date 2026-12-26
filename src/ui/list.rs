@@ -257,7 +257,7 @@ pub(super) fn show(
 
     // The app answered an Apply that a switch was waiting on.
     if st.guard.awaiting_apply() && !editor.apply_in_flight() {
-        match st.guard.apply_finished(!editor.has_error()) {
+        match st.guard.apply_finished(!editor.has_error() && !editor.is_dirty()) {
             Some(target) => events.push(open_event(target)),
             // The draft was not saved: show it, with the reason.
             None => st.looking_at = None,
@@ -338,9 +338,13 @@ pub(super) fn show(
 
     let draft = input.draft;
     let allowed = |name: &str| Some(name) != draft;
+    let apply_in_flight = editor.apply_in_flight();
     // The same rule as the style managers: not empty, and not another pattern's
     // name (case-insensitively; the draft itself may change case).
     let validate = |original: &str, new: &str| {
+        if apply_in_flight {
+            return Err("Still saving. Try again in a moment.".to_owned());
+        }
         if new.trim().is_empty() {
             return Err("A name cannot be empty".to_owned());
         }
