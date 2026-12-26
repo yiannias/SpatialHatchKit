@@ -466,6 +466,12 @@ impl Default for Camera {
     }
 }
 
+impl Camera {
+    fn zoom_by_wheel(&mut self, wheel: f32) {
+        self.zoom = (self.zoom * (1.0 + wheel * 0.001)).clamp(0.5, 8.0);
+    }
+}
+
 fn detail(
     ui: &mut Ui,
     id: egui::Id,
@@ -494,7 +500,7 @@ fn detail(
             input.smooth_scroll_delta.y = 0.0;
             scroll
         });
-        camera.zoom = (camera.zoom * (1.0 + wheel * 0.001)).clamp(0.25, 8.0);
+        camera.zoom_by_wheel(wheel);
     }
     ui.data_mut(|data| data.insert_temp(id, camera));
     ui.painter().rect_filled(rect, 12.0, surface);
@@ -875,10 +881,10 @@ fn build_picture_at_scale(
     let origin = view.origin();
     // Draw a border outside the visible rectangle so small pans and zooms can
     // reuse a finished picture while the next one is being prepared.
-    let margin = size * margin_fraction;
-    let extent = size + 2.0 * margin;
     let target = budget.min(ceiling);
-    let window_at = |camera: Camera, height: f64| {
+    let window_at = |camera: Camera, height: f64, margin_fraction: f32| {
+        let margin = size * margin_fraction;
+        let extent = size + 2.0 * margin;
         let origin = PictureView { size, camera }.origin();
         let scale = f64::from(size.y) * f64::from(camera.zoom) / height;
         let corner = Coordinate::new(
@@ -893,7 +899,7 @@ fn build_picture_at_scale(
     let height = *base.get_or_init(|| {
         for repeats in [5.0, 4.0, 3.0, 2.0, 1.0] {
             let height = repeats * geometry.widest_spacing();
-            let (scale, corner, window) = window_at(neutral, height);
+            let (scale, corner, window) = window_at(neutral, height, margin_fraction);
             if let Some(segments) = geometry.segments(corner, window, 1.5 / scale, target) {
                 neutral_segments = Some(segments);
                 return height;
@@ -901,11 +907,21 @@ fn build_picture_at_scale(
         }
         geometry.widest_spacing()
     });
-    let (points_per_mm, corner, window) = window_at(view.camera, height);
+    let (points_per_mm, corner, window) = window_at(view.camera, height, margin_fraction);
     let dot = 1.5 / points_per_mm;
     let segments = neutral_segments.filter(|_| view.camera == neutral).unwrap_or_else(|| {
-        geometry.segments(corner, window, dot, ceiling)
-            .unwrap_or_else(|| geometry.whole_families(corner, window, dot, ceiling))
+        if let Some(segments) = geometry.segments(corner, window, dot, ceiling) {
+            return segments;
+        }
+        // Give the visible rectangle the full budget before dropping any
+        // families. The border only helps the fallback while moving the view.
+        let (_, visible_corner, visible_window) = window_at(view.camera, height, 0.0);
+        if margin_fraction > 0.0 {
+            if let Some(segments) = geometry.segments(visible_corner, visible_window, dot, ceiling) {
+                return segments;
+            }
+        }
+        geometry.whole_families(visible_corner, visible_window, dot, ceiling)
     });
     let project = |p: Coordinate| {
         egui::Pos2::ZERO
@@ -1430,6 +1446,40 @@ mod tests {
         let bordered = build_picture(&def, view, 6, DETAIL_CEILING, 0.35);
         assert_eq!(bordered.len(), 6);
         assert!((bordered[0][0].y - bordered[1][0].y - 100.0 / 3.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn detail_drops_the_border_before_dropping_families_at_the_ceiling() {
+        use crate::model::fill::{FillPatternDef, FillPatternLine};
+        let def = FillPatternDef {
+            lines: [0.2, 0.4, 0.6].into_iter().map(|y| FillPatternLine {
+                angle: 0.0,
+                origin: Coordinate::new(0.0, y),
+                offset: Coordinate::new(0.0, 1.0),
+                dash_lengths: Vec::new(),
+            }).collect(),
+        };
+        let mut camera = Camera::default();
+        camera.zoom_by_wheel(-500.0);
+        let view = PictureView { size: Vec2::splat(100.0), camera };
+        let fitted_height = OnceLock::from(1.0);
+        let bordered = build_picture_at_scale(&def, view, 12, 12, 0.35, &fitted_height);
+        assert!(bordered.len() > 6);
+        let limited = build_picture_at_scale(&def, view, 6, 6, 0.35, &fitted_height);
+        let visible = build_picture_at_scale(&def, view, 6, 6, 0.0, &fitted_height);
+        assert_eq!(visible.len(), 6);
+        assert_eq!(limited, visible);
+    }
+
+    #[test]
+    fn detail_wheel_zoom_stops_at_half_scale() {
+        let mut camera = Camera::default();
+        for _ in 0..10 {
+            camera.zoom_by_wheel(-200.0);
+        }
+        assert!((camera.zoom - 0.5).abs() < 0.001);
+        camera.zoom_by_wheel(500.0);
+        assert!((camera.zoom - 0.75).abs() < 0.001);
     }
 
     #[test]
