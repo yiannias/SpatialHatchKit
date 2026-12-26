@@ -11134,8 +11134,34 @@ mod existing_pattern_tests {
         .drop_without_applying_deltas();
         clipboard_frame(&ctx, &mut host, 1.02, Vec::new()).drop_without_applying_deltas();
         let waiting = clipboard_frame(&ctx, &mut host, 1.04, Vec::new());
-        let at = text_center(&waiting, "Click to place the shapes. Press Esc to cancel.");
+        let note = text_rect(&waiting, "Click to place the shapes. Press Esc to cancel.");
+        let canvas = drawn(&ctx).canvas;
         waiting.drop_without_applying_deltas();
+        let (top_inset, width, height, zoom, pan, mm_per_px) = {
+            let mut values = None;
+            edit_open_state(&ctx, |draft| {
+                values = Some((
+                    draft.tile_fit_top_inset,
+                    draft.tile.width,
+                    draft.tile.height,
+                    draft.tile_zoom,
+                    draft.tile_pan,
+                    draft.mm_per_px,
+                ));
+            });
+            values.expect("the editor is open")
+        };
+        // The tile's real lower-left corner at the normal view, as the canvas
+        // fits it (same bounds as the canvas uses).
+        let mut fit = canvas;
+        fit.min.y = (canvas.min.y + top_inset).min(canvas.max.y - 40.0);
+        let tile = fitted_tile_rect(fit, width, height, zoom, pan);
+        let at = tile.left_bottom() + egui::vec2(1.0, -1.0);
+        assert!(
+            note.expand(6.0).contains(at),
+            "the note should cover the tile corner: note {note:?}, corner {at:?}"
+        );
+        let tolerance = 2.0 * mm_per_px;
         clipboard_frame(
             &ctx,
             &mut host,
@@ -11143,6 +11169,13 @@ mod existing_pattern_tests {
             vec![egui::Event::PointerMoved(at)],
         )
         .drop_without_applying_deltas();
+        edit_open_state(&ctx, |draft| {
+            let hover = draft.hover_point.expect("the pointer is over the tile");
+            assert!(
+                hover.distance_to(&Coordinate::new(0.0, 0.0)) < tolerance,
+                "hover should be near the tile origin, was {hover:?}"
+            );
+        });
         clipboard_frame(
             &ctx,
             &mut host,
@@ -11171,6 +11204,13 @@ mod existing_pattern_tests {
         edit_open_state(&ctx, |draft| {
             assert!(draft.paste.is_none(), "the click should end the placing");
             assert_eq!(draft.tile.elements().len(), 1, "the click should place the shapes");
+            let TileElement::Line { p0, .. } = draft.tile.elements()[0] else {
+                panic!("the placed shape should be the pasted line");
+            };
+            assert!(
+                p0.distance_to(&Coordinate::new(0.0, 0.0)) < tolerance,
+                "the line should start near the tile origin, started at {p0:?}"
+            );
         });
     }
 
