@@ -4,7 +4,7 @@ use crate::model::{
     Coordinate,
     editor::{
         BOUNDARY_EPSILON_MM, PatternTile, SvgReadError, SvgShapes, TileElement, read_svg,
-        svg_read::{EXPORT_ROUNDING_MM, MAX_BYTES},
+        svg_read::MAX_BYTES,
     },
 };
 
@@ -14,6 +14,9 @@ use super::{
 };
 
 pub(in crate::ui) const LABEL: &str = "Import SVG";
+// Rebuilding a circle's center from rounded endpoints can amplify the
+// writer's 0.0001 mm rounding, particularly for arcs close to a half turn.
+const SAVED_TILE_SNAP_MM: f64 = 0.001;
 const SAVED_TILE_FALLBACK: &str =
     "The shapes do not fit inside their saved tile. Place them in the current tile.";
 
@@ -115,12 +118,10 @@ impl PatternEditorState {
 
 fn snap_export_rounding(mut element: TileElement, width: f64, height: f64) -> Option<TileElement> {
     let bounds = Bounds::of(&element)?;
-    // The writer rounds edges and geometry independently. An actual spill
-    // larger than one rounding step belongs in the normal placement flow.
-    if bounds.min.x() < -EXPORT_ROUNDING_MM
-        || bounds.min.y() < -EXPORT_ROUNDING_MM
-        || bounds.max.x() > width + EXPORT_ROUNDING_MM
-        || bounds.max.y() > height + EXPORT_ROUNDING_MM
+    if bounds.min.x() < -SAVED_TILE_SNAP_MM
+        || bounds.min.y() < -SAVED_TILE_SNAP_MM
+        || bounds.max.x() > width + SAVED_TILE_SNAP_MM
+        || bounds.max.y() > height + SAVED_TILE_SNAP_MM
     {
         return None;
     }
@@ -171,9 +172,9 @@ fn snap_export_rounding(mut element: TileElement, width: f64, height: f64) -> Op
 }
 
 fn snap_edge(value: f64, limit: f64) -> f64 {
-    if value <= EXPORT_ROUNDING_MM {
+    if value <= SAVED_TILE_SNAP_MM {
         0.0
-    } else if limit - value <= EXPORT_ROUNDING_MM {
+    } else if limit - value <= SAVED_TILE_SNAP_MM {
         limit
     } else {
         value

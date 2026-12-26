@@ -330,8 +330,10 @@ pub trait HatchHost {
     fn pat_description(&self) -> &str;
 
     /// Supplies clipboard geometry in tile millimeters, with Y up and
-    /// (0, 0) at the placement anchor. The editor asks once per paste
-    /// shortcut when it has no SVG text to import itself.
+    /// (0, 0) at the placement anchor. The editor asks when it receives an
+    /// image or non-SVG text paste event. For native content with no text or
+    /// image, such as AutoCAD objects, the host handles Ctrl+V and calls
+    /// [`super::paste_into_tile`] with the shapes.
     fn clipboard_shapes(&mut self) -> Option<Vec<crate::model::editor::TileElement>> {
         None
     }

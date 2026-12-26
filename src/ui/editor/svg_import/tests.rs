@@ -155,6 +155,70 @@ fn exported_circles_filling_one_and_five_sixteenths_inch_squares_restore_as_circ
 }
 
 #[test]
+fn exported_open_arcs_snap_back_to_each_tile_edge_after_center_rounding() {
+    use std::f64::consts::FRAC_PI_2;
+
+    let edges = [(1.0, 0.0), (0.0, 1.0), (-1.0, 0.0), (0.0, -1.0)];
+    for (side, radius_fraction, half_degrees) in [
+        (1.5875, 0.28, 86.0_f64),
+        (7.9375, 0.24, 88.0_f64),
+        (80.0, 0.21, 85.0_f64),
+    ] {
+        let mut tile = PatternTile::new_square(side);
+        let radius = side * radius_fraction;
+        let mid = side / 2.0;
+        let half_sweep = half_degrees.to_radians();
+        for (edge, (dx, dy)) in edges.into_iter().enumerate() {
+            let tangent_angle = edge as f64 * FRAC_PI_2;
+            tile.try_add(TileElement::Arc {
+                center: Coordinate::new(mid + dx * (mid - radius), mid + dy * (mid - radius)),
+                radius,
+                start_angle: tangent_angle - half_sweep,
+                end_angle: tangent_angle + half_sweep,
+            })
+            .unwrap();
+        }
+        let outward = |element: &TileElement, edge: usize| {
+            let bounds = Bounds::of(element).unwrap();
+            [
+                bounds.max.x() - side,
+                bounds.max.y() - side,
+                -bounds.min.x(),
+                -bounds.min.y(),
+            ][edge]
+        };
+
+        let shapes = read_text(&tile_to_svg(&tile, "Tangent arcs")).unwrap();
+        assert_eq!(shapes.tile, Some((side, side)));
+        assert_eq!(shapes.elements.len(), edges.len());
+        for (edge, arc) in shapes.elements.iter().enumerate() {
+            let spill = outward(arc, edge);
+            assert!(
+                (0.0002..SAVED_TILE_SNAP_MM).contains(&spill),
+                "{side} mm, edge {edge}: the raw import should exceed the old tolerance, got {spill}"
+            );
+        }
+        let mut draft = PatternEditorState::default();
+        let before = draft.tile.clone();
+        draft.receive_svg(shapes);
+        assert!(draft.error.is_none());
+        assert!(
+            draft.paste.is_none(),
+            "{side} mm should restore without placing"
+        );
+        assert_eq!((draft.tile.width, draft.tile.height), (side, side));
+        assert_eq!(draft.tile.elements().len(), edges.len());
+        for (edge, arc) in draft.tile.elements().iter().enumerate() {
+            assert!(matches!(arc, TileElement::Arc { .. }) && arc.endpoints().is_some());
+            assert!(outward(arc, edge).abs() <= BOUNDARY_EPSILON_MM);
+        }
+        assert!(draft.undo());
+        assert_eq!(draft.tile, before);
+        assert!(!draft.can_undo());
+    }
+}
+
+#[test]
 fn svg_tile_size_limits_are_checked_before_adopting_the_tile() {
     for (width, height) in [(0.0099, 1.0), (100_000.0001, 100.0), (10.0001, 0.01)] {
         let file = tile_to_svg(

@@ -44,41 +44,62 @@ struct PendingPaste {
 
 #[derive(Clone)]
 pub(super) enum PasteRequest {
-    Shapes(Arc<Vec<TileElement>>),
+    Host(Arc<Vec<TileElement>>),
+    ClipboardShapes(Arc<Vec<TileElement>>),
     Svg(Arc<SvgShapes>),
+}
+
+impl PasteRequest {
+    pub fn is_host_request(&self) -> bool {
+        matches!(self, Self::Host(_))
+    }
 }
 
 /// Hands shapes to the open editor for placement on its next frame.
 ///
 /// Coordinates are tile millimeters, with Y up and (0, 0) on the pointer.
 /// The latest nonempty request wins, including calls made while the editor draws.
+/// For native clipboard content with no text or image, such as AutoCAD objects,
+/// the host handles Ctrl+V and calls this function with the shapes.
 pub fn paste_into_tile(ctx: &egui::Context, shapes: Vec<TileElement>) {
     if !shapes.is_empty() {
-        queue_request(ctx, PasteRequest::Shapes(Arc::new(shapes)), true);
+        queue_request(ctx, PasteRequest::Host(Arc::new(shapes)));
     }
 }
 
 pub(super) fn queue_clipboard_shapes(ctx: &egui::Context, shapes: Vec<TileElement>) {
     if !shapes.is_empty() {
-        queue_request(ctx, PasteRequest::Shapes(Arc::new(shapes)), false);
+        queue_request(ctx, PasteRequest::ClipboardShapes(Arc::new(shapes)));
     }
 }
 
 pub(super) fn queue_svg(ctx: &egui::Context, shapes: SvgShapes) {
-    queue_request(ctx, PasteRequest::Svg(Arc::new(shapes)), false);
+    queue_request(ctx, PasteRequest::Svg(Arc::new(shapes)));
 }
 
 pub(super) fn has_request(ctx: &egui::Context) -> bool {
     ctx.data(|data| data.get_temp::<PendingPaste>(egui::Id::unique(REQUEST_KEY)).is_some())
 }
 
-fn queue_request(ctx: &egui::Context, contents: PasteRequest, replace: bool) {
+fn host_request_id(viewport: egui::ViewportId) -> egui::Id {
+    egui::Id::unique(("hatch_editor_host_paste_time", viewport))
+}
+
+pub(super) fn host_request_time(ctx: &egui::Context) -> Option<f64> {
+    let id = host_request_id(ctx.viewport_id());
+    ctx.data(|data| data.get_temp(id))
+}
+
+fn queue_request(ctx: &egui::Context, contents: PasteRequest) {
     let viewport = ctx.viewport_id();
     let frame = ctx.cumulative_frame_nr();
     let pass = ctx.cumulative_pass_nr();
+    let host_time = contents
+        .is_host_request()
+        .then(|| ctx.input(|input| input.time));
     let repaint = ctx.data_mut(|data| {
         let key = egui::Id::unique(REQUEST_KEY);
-        if !replace && data.get_temp::<PendingPaste>(key).is_some() {
+        if host_time.is_none() && data.get_temp::<PendingPaste>(key).is_some() {
             return None;
         }
         let editor = data.get_temp::<EditorRender>(egui::Id::unique(VIEWPORT_KEY));
@@ -89,12 +110,13 @@ fn queue_request(ctx: &egui::Context, contents: PasteRequest, replace: bool) {
             during_editor: editor.filter(|editor| editor.viewport == viewport && editor.frame == frame),
             session: editor.map(|editor| editor.session),
         });
-        Some(editor.map_or(viewport, |editor| editor.viewport))
+        let target = editor.map_or(viewport, |editor| editor.viewport);
+        if let Some(time) = host_time {
+            data.insert_temp(host_request_id(target), time);
+        }
+        Some(target)
     });
     if let Some(viewport) = repaint {
-        if replace {
-            super::clipboard::claim_host_paste(ctx, viewport);
-        }
         ctx.request_repaint_of(viewport);
     }
 }
@@ -285,7 +307,9 @@ impl PastePlacement {
 impl PatternEditorState {
     pub(super) fn receive_paste(&mut self, request: PasteRequest) {
         match request {
-            PasteRequest::Shapes(shapes) => self.begin_paste(shapes),
+            PasteRequest::Host(shapes) | PasteRequest::ClipboardShapes(shapes) => {
+                self.begin_paste(shapes)
+            }
             PasteRequest::Svg(shapes) => self.receive_svg(Arc::unwrap_or_clone(shapes)),
         }
     }
