@@ -1616,7 +1616,11 @@ impl PatternEditorState {
             match event {
                 egui::Event::Text(text) => {
                     for ch in text.chars() {
-                        self.typed_value.push(ch);
+                        if !ch.is_whitespace()
+                            && !matches!(ch.to_ascii_lowercase(), 'c' | 'u' | 'y' | 'n')
+                        {
+                            self.typed_value.push(ch);
+                        }
                     }
                 }
                 egui::Event::Key {
@@ -10891,6 +10895,75 @@ mod existing_pattern_tests {
             .unwrap();
         let [guide_base, guide_end] = preview.guide.unwrap();
         assert!((guide_base.distance_to(&guide_end) - 37.0).abs() < 1e-8);
+    }
+
+    #[test]
+    fn space_text_events_keep_the_existing_empty_and_typed_confirm_behavior() {
+        let ctx = egui::Context::default();
+        let mut line = typed_entry_state(PatternEditorTool::Line, Coordinate::new(20.0, 20.0));
+        let mut time = ctx.input(|input| input.time) + 1.0;
+        command_frame(
+            &ctx,
+            &mut line,
+            &mut time,
+            vec![
+                egui::Event::Text(" ".into()),
+                key_event(egui::Key::Space, true),
+            ],
+        )
+        .drop_without_applying_deltas();
+        assert!(line.typed_value.is_empty());
+        assert_eq!(
+            line.tool,
+            PatternEditorTool::Select,
+            "empty Space ends Line"
+        );
+
+        let mut circle = typed_entry_state(PatternEditorTool::Circle, Coordinate::new(50.0, 50.0));
+        command_frame(
+            &ctx,
+            &mut circle,
+            &mut time,
+            vec![egui::Event::Text("2".into())],
+        )
+        .drop_without_applying_deltas();
+        assert_eq!(circle.typed_value, "2");
+        command_frame(
+            &ctx,
+            &mut circle,
+            &mut time,
+            vec![
+                egui::Event::Text(" ".into()),
+                key_event(egui::Key::Space, true),
+            ],
+        )
+        .drop_without_applying_deltas();
+        assert!(circle.typed_value.is_empty());
+        assert!(
+            matches!(circle.tile.elements(), [TileElement::Arc { radius, .. }] if (*radius - 20.0).abs() < 1e-8)
+        );
+    }
+
+    #[test]
+    fn command_letter_text_does_not_poison_a_later_enter() {
+        let ctx = egui::Context::default();
+        let mut state = plain_state();
+        state.set_tool(PatternEditorTool::Line);
+        state.click_tile(Coordinate::new(20.0, 20.0));
+        state.click_tile(Coordinate::new(60.0, 20.0));
+        assert_eq!(state.tile.elements().len(), 1);
+        let mut time = ctx.input(|input| input.time) + 1.0;
+        command_frame(
+            &ctx,
+            &mut state,
+            &mut time,
+            vec![egui::Event::Text("c".into()), key_event(egui::Key::C, true)],
+        )
+        .drop_without_applying_deltas();
+        assert!(state.typed_value.is_empty());
+        command_key(&ctx, &mut state, &mut time, egui::Key::Enter);
+        assert_eq!(state.tool, PatternEditorTool::Select);
+        assert_eq!(state.tile.elements().len(), 1);
     }
 
     #[test]
