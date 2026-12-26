@@ -320,6 +320,9 @@ struct LibraryFamily<'a> {
     strokes: Vec<(f64, f64)>,
 }
 
+/// Limit candidate lines even when their strokes all fall outside the view.
+const LIBRARY_LINE_LIMIT: f64 = 16_384.0;
+
 
 impl<'a> LibraryGeometry<'a> {
     pub(super) fn new(def: &'a FillPatternDef) -> Self {
@@ -450,7 +453,13 @@ impl LibraryFamily<'_> {
         if !a.is_finite() || !b.is_finite() || max - min <= 2.0 * EPS_MM {
             return true;
         }
-        for k in (a.min(b).ceil() as i64)..=(a.max(b).floor() as i64) {
+        let first = a.min(b).ceil();
+        let last = a.max(b).floor();
+        if last - first + 1.0 > LIBRARY_LINE_LIMIT {
+            // An incomplete family cannot be counted as a successful fit.
+            return false;
+        }
+        for k in (first as i64)..=(last as i64) {
             let k = k as f64;
             let c = base + k * self.step;
             if !(c > min + EPS_MM && c < max - EPS_MM) {
@@ -511,6 +520,20 @@ mod tests {
     const INK: Color32 = Color32::WHITE;
     /// A dot length for the geometry tests, in millimetres.
     const TEST_DOT_MM: f64 = 0.25;
+
+    #[test]
+    fn library_caps_candidate_lines_even_when_their_dashes_are_off_view() {
+        let def = def(vec![
+            line(0.0, (100.0, 0.0), (0.0, 1e-8), &[1.0, -1e6]),
+            line(0.0, (0.0, 0.5), (0.0, 1.0), &[]),
+        ]);
+        let geometry = LibraryGeometry::new(&def);
+        let origin = Coordinate::new(0.0, 0.0);
+        assert!(geometry.segments(origin, [1.0, 1.0], TEST_DOT_MM, 20_000).is_none());
+        let segments = geometry.whole_families(origin, [1.0, 1.0], TEST_DOT_MM, 20_000);
+        assert_eq!(segments.len(), 1);
+        assert_close(segments[0].0.y(), 0.5);
+    }
 
     fn line(angle: f64, origin: (f64, f64), offset: (f64, f64), dashes: &[f64]) -> FillPatternLine {
         FillPatternLine {

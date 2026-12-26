@@ -5512,6 +5512,7 @@ fn render_viewport_impl(
             unsaved: state.is_dirty(),
         }
     });
+    super::library::finish_tile_pictures(ui);
     drop(extra);
     let mut state = std::rc::Rc::try_unwrap(state_rc)
         .unwrap_or_else(|_| panic!("the editor state is not shared after the window draws"))

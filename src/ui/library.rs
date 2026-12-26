@@ -530,30 +530,36 @@ pub(super) fn paint_picture(ui: &Ui, rect: Rect, entry: &FillPatternDefData) {
         checksum: entry.content_checksum(),
         size: [view.size.x.to_bits(), view.size.y.to_bits()],
     };
+    let id = tile_cache_id(ui.ctx());
     let cache: Arc<Mutex<Pictures>> = ui.data_mut(|data| {
-        let id = egui::Id::unique("hatch_library_pictures");
         let cache = data.get_temp(id).unwrap_or_default();
         data.insert_temp(id, Arc::clone(&cache));
         cache
     });
     let mut cache = cache.lock().expect("picture cache");
-    cache.clock += 1;
-    let used = cache.clock;
-    let picture = if let Some((picture, last_used)) = cache.entries.get_mut(&key) {
-        *last_used = used;
-        picture.clone()
-    } else {
-        let Some(picture) = queue_picture(ui, entry, view, TILE_BUDGET, TILE_CEILING, 0.0) else {
-            return;
-        };
-        cache.entries.insert(key, (picture.clone(), used));
-        cache.trim(128, CACHE_SEGMENTS - 2 * DETAIL_CEILING);
-        picture
-    };
+    let frame = ui.ctx().cumulative_frame_nr();
+    let picture = cache.draw_tile(key, frame, view, || entry.def.clone());
     drop(cache);
-    if let Some(Some(segments)) = picture.get() {
-        paint_segments(ui, rect, segments, view, view);
+    if let Some(picture) = picture {
+        if let Some(Some(segments)) = picture.get() {
+            paint_segments(ui, rect, segments, view, view);
+        }
     }
+}
+
+fn tile_cache_id(ctx: &egui::Context) -> egui::Id {
+    egui::Id::unique(("hatch_library_pictures", ctx.viewport_id()))
+}
+
+pub(super) fn finish_tile_pictures(ui: &Ui) {
+    let id = tile_cache_id(ui.ctx());
+    let cache: Option<Arc<Mutex<Pictures>>> = ui.data(|data| data.get_temp(id));
+    let Some(cache) = cache else { return };
+    let mut cache = cache.lock().expect("picture cache");
+    let frame = ui.ctx().cumulative_frame_nr();
+    cache.submit_waiting(frame, 128, CACHE_SEGMENTS - 2 * DETAIL_CEILING, TILE_CEILING, |def, view| {
+        queue_picture(ui, def, view, TILE_BUDGET, TILE_CEILING, 0.0, Arc::default())
+    });
 }
 
 const TILE_BUDGET: usize = 6_000;
@@ -591,29 +597,89 @@ struct TileKey {
 
 #[derive(Default)]
 struct Pictures {
-    clock: u64,
     entries: HashMap<TileKey, (Picture, u64)>,
+    active: Option<TileKey>,
+    waiting: Option<(TileKey, PictureView, crate::model::fill::FillPatternDef)>,
 }
 
 impl Pictures {
-    fn trim(&mut self, max_count: usize, max_segments: usize) {
-        // Reserve the full result size for a job whose segments are pending.
+    fn draw_tile(
+        &mut self,
+        key: TileKey,
+        frame: u64,
+        view: PictureView,
+        definition: impl FnOnce() -> crate::model::fill::FillPatternDef,
+    ) -> Option<Picture> {
+        if let Some((picture, last_frame)) = self.entries.get_mut(&key) {
+            *last_frame = frame;
+            return Some(picture.clone());
+        }
+        if self.waiting.is_none() && !self.busy() {
+            // Wait for the whole viewport to draw before evicting anything.
+            // Waiting tiles reserve no segment storage.
+            self.waiting = Some((key, view, definition()));
+        }
+        None
+    }
+
+    fn submit_waiting(
+        &mut self,
+        frame: u64,
+        max_count: usize,
+        max_segments: usize,
+        reserve: usize,
+        submit: impl FnOnce(crate::model::fill::FillPatternDef, PictureView) -> Option<Picture>,
+    ) {
+        let Some((key, view, definition)) = self.waiting.take() else { return };
+        if self.make_room(frame, max_count, max_segments, reserve) {
+            if let Some(picture) = submit(definition, view) {
+                self.entries.insert(key, (picture, frame));
+                self.active = Some(key);
+            }
+        }
+        // No job or repaint is needed when the visible tiles fill the cache.
+        // A later scroll or resize can make room.
+    }
+
+    fn busy(&self) -> bool {
+        self.active.and_then(|key| self.entries.get(&key))
+            .is_some_and(|(picture, _)| picture.get().is_none())
+    }
+
+    fn make_room(&mut self, frame: u64, max_count: usize, max_segments: usize, reserve: usize) -> bool {
+        if self.busy() {
+            return false;
+        }
         let cost = |picture: &Picture| match picture.get() {
             None => TILE_CEILING,
             Some(None) => 0,
             Some(Some(segments)) => segments.len(),
         };
-        while self.entries.len() > max_count
-            || self.entries.values().map(|(picture, _)| cost(picture)).sum::<usize>() > max_segments
+        let (mut count, mut segments) = (0, reserve);
+        for (picture, used) in self.entries.values() {
+            if *used == frame {
+                count += 1;
+                segments += cost(picture);
+            }
+        }
+        if count >= max_count || segments > max_segments {
+            return false;
+        }
+        segments = reserve + self.entries.values().map(|(picture, _)| cost(picture)).sum::<usize>();
+        while self.entries.len() >= max_count || segments > max_segments
         {
             let Some(old) = self.entries.iter()
-                .min_by_key(|(_, (picture, used))| (picture.get().is_none(), *used))
+                .filter(|(_, (_, used))| *used != frame)
+                .min_by_key(|(_, (_, used))| *used)
                 .map(|(key, _)| *key)
             else {
-                break;
+                return false;
             };
-            self.entries.remove(&old);
+            if let Some((picture, _)) = self.entries.remove(&old) {
+                segments -= cost(&picture);
+            }
         }
+        true
     }
 }
 
@@ -628,9 +694,24 @@ struct DetailPictures {
     finished: Option<(DetailKey, Picture)>,
     pending: Option<(DetailKey, Picture)>,
     failed: Option<DetailKey>,
+    bases: HashMap<TileKey, Arc<OnceLock<f64>>>,
 }
 
 impl DetailPictures {
+    fn base_for(&mut self, key: TileKey) -> Arc<OnceLock<f64>> {
+        if let Some(base) = self.bases.get(&key) {
+            return base.clone();
+        }
+        if self.bases.len() >= 128 {
+            if let Some(old) = self.bases.keys().next().copied() {
+                self.bases.remove(&old);
+            }
+        }
+        let base = Arc::default();
+        self.bases.insert(key, Arc::clone(&base));
+        base
+    }
+
     fn update(
         &mut self,
         wanted: DetailKey,
@@ -670,8 +751,12 @@ fn paint_detail_picture(ui: &Ui, rect: Rect, entry: &FillPatternDefData, camera:
     let mut pictures: DetailPictures = ui.data(|data| data.get_temp(id)).unwrap_or_default();
     let view = PictureView { size: rect.size(), camera };
     let key = DetailKey { checksum: entry.content_checksum(), view };
+    let base = pictures.base_for(TileKey {
+        checksum: key.checksum,
+        size: [view.size.x.to_bits(), view.size.y.to_bits()],
+    });
     let finished = pictures.update(key, || {
-        queue_picture(ui, entry, view, DETAIL_BUDGET, DETAIL_CEILING, 0.35)
+        queue_picture(ui, entry.def.clone(), view, DETAIL_BUDGET, DETAIL_CEILING, 0.35, base)
     });
     ui.data_mut(|data| data.insert_temp(id, pictures));
     if let Some((previous, picture)) = finished {
@@ -740,18 +825,18 @@ fn viewport_picture_job(
 
 fn queue_picture(
     ui: &Ui,
-    entry: &FillPatternDefData,
+    def: crate::model::fill::FillPatternDef,
     view: PictureView,
     budget: usize,
     ceiling: usize,
     margin: f32,
+    base: Arc<OnceLock<f64>>,
 ) -> Option<Picture> {
     let picture = Arc::new(OnceLock::new());
-    let def = entry.def.clone();
     let job = viewport_picture_job(
         ui,
         picture.clone(),
-        move || build_picture(&def, view, budget, ceiling, margin),
+        move || build_picture_at_scale(&def, view, budget, ceiling, margin, &base),
     );
     match worker().try_send(job) {
         Ok(()) => Some(picture),
@@ -766,12 +851,24 @@ fn queue_picture(
     }
 }
 
+#[cfg(test)]
 fn build_picture(
     def: &crate::model::fill::FillPatternDef,
     view: PictureView,
     budget: usize,
     ceiling: usize,
     margin_fraction: f32,
+) -> Segments {
+    build_picture_at_scale(def, view, budget, ceiling, margin_fraction, &OnceLock::new())
+}
+
+fn build_picture_at_scale(
+    def: &crate::model::fill::FillPatternDef,
+    view: PictureView,
+    budget: usize,
+    ceiling: usize,
+    margin_fraction: f32,
+    base: &OnceLock<f64>,
 ) -> Segments {
     let geometry = super::thumbnail::LibraryGeometry::new(def);
     let size = view.size;
@@ -781,8 +878,9 @@ fn build_picture(
     let margin = size * margin_fraction;
     let extent = size + 2.0 * margin;
     let target = budget.min(ceiling);
-    let window_at = |repeats: f64| {
-        let scale = f64::from(size.y * view.camera.zoom) / (repeats * geometry.widest_spacing());
+    let window_at = |camera: Camera, height: f64| {
+        let origin = PictureView { size, camera }.origin();
+        let scale = f64::from(size.y) * f64::from(camera.zoom) / height;
         let corner = Coordinate::new(
             -f64::from(origin.x + margin.x) / scale,
             f64::from(origin.y - size.y - margin.y) / scale,
@@ -790,19 +888,25 @@ fn build_picture(
         let window = [f64::from(extent.x) / scale, f64::from(extent.y) / scale];
         (scale, corner, window)
     };
-    let (points_per_mm, segments) = 'fit: {
+    let mut neutral_segments = None;
+    let neutral = Camera::default();
+    let height = *base.get_or_init(|| {
         for repeats in [5.0, 4.0, 3.0, 2.0, 1.0] {
-            let (scale, corner, window) = window_at(repeats);
+            let height = repeats * geometry.widest_spacing();
+            let (scale, corner, window) = window_at(neutral, height);
             if let Some(segments) = geometry.segments(corner, window, 1.5 / scale, target) {
-                break 'fit (scale, segments);
+                neutral_segments = Some(segments);
+                return height;
             }
         }
-        let (scale, corner, window) = window_at(1.0);
-        let dot = 1.5 / scale;
-        let segments = geometry.segments(corner, window, dot, ceiling)
-            .unwrap_or_else(|| geometry.whole_families(corner, window, dot, ceiling));
-        (scale, segments)
-    };
+        geometry.widest_spacing()
+    });
+    let (points_per_mm, corner, window) = window_at(view.camera, height);
+    let dot = 1.5 / points_per_mm;
+    let segments = neutral_segments.filter(|_| view.camera == neutral).unwrap_or_else(|| {
+        geometry.segments(corner, window, dot, ceiling)
+            .unwrap_or_else(|| geometry.whole_families(corner, window, dot, ceiling))
+    });
     let project = |p: Coordinate| {
         egui::Pos2::ZERO
             + origin
@@ -1329,6 +1433,35 @@ mod tests {
     }
 
     #[test]
+    fn fitted_detail_scale_is_proportional_to_zoom_and_independent_of_pan() {
+        use crate::model::fill::{FillPatternDef, FillPatternLine};
+        let def = FillPatternDef {
+            lines: vec![FillPatternLine {
+                angle: 0.0,
+                origin: Coordinate::new(0.0, 0.0),
+                offset: Coordinate::new(0.0, 1.0),
+                dash_lengths: vec![0.5, -0.5],
+            }],
+        };
+        let size = Vec2::splat(100.0);
+        let picture_width = |zoom, pan, base| {
+            let view = PictureView { size, camera: Camera { zoom, pan } };
+            build_picture_at_scale(&def, view, 6, DETAIL_CEILING, 0.0, base)
+                .iter()
+                .map(|[a, b]| (b.x - a.x).abs())
+                .fold(0.0_f32, f32::max)
+        };
+        let base = OnceLock::new();
+        // The first request can arrive after the user already moved the view.
+        let zoomed = picture_width(2.0, egui::vec2(7.0, 12.0), &base);
+        let original = picture_width(1.0, Vec2::ZERO, &base);
+        assert!((original - 100.0 / 6.0).abs() < 0.001);
+        assert!((zoomed - 2.0 * original).abs() < 0.001);
+        assert!((picture_width(1.25, Vec2::ZERO, &base) - 1.25 * original).abs() < 0.001);
+        assert!((picture_width(2.0, egui::vec2(-34.0, 51.0), &base) - zoomed).abs() < 0.001);
+    }
+
+    #[test]
     fn detail_keeps_and_transforms_the_finished_picture_until_the_pending_job_finishes() {
         let mut detail = DetailPictures::default();
         let view = PictureView { size: Vec2::splat(100.0), camera: Camera::default() };
@@ -1415,11 +1548,47 @@ mod tests {
         let completed = || Arc::new(OnceLock::from(Some(vec![[egui::Pos2::ZERO; 2]; 100])));
         cache.entries.insert(old, (completed(), 1));
         cache.entries.insert(newer, (completed(), 2));
-        cache.entries.insert(pending, (Arc::new(OnceLock::new()), 3));
-        cache.trim(128, TILE_CEILING + 100);
+        let active = Arc::new(OnceLock::new());
+        cache.entries.insert(pending, (active.clone(), 3));
+        cache.active = Some(pending);
+        assert!(!cache.make_room(3, 128, TILE_CEILING + 200, TILE_CEILING));
+        assert!(active.set(Some(vec![[egui::Pos2::ZERO; 2]; 100])).is_ok());
+        cache.entries.get_mut(&newer).unwrap().1 = 3;
+        assert!(cache.make_room(3, 128, TILE_CEILING + 200, TILE_CEILING));
         assert!(!cache.entries.contains_key(&old));
         assert!(cache.entries.contains_key(&newer));
         assert!(cache.entries.contains_key(&pending));
+    }
+
+    #[test]
+    fn a_gallery_with_more_visible_tiles_than_capacity_stops_submitting_jobs() {
+        use crate::model::fill::FillPatternDef;
+        let mut cache = Pictures::default();
+        let view = PictureView { size: Vec2::splat(100.0), camera: Camera::default() };
+        let key = |checksum| TileKey { checksum, size: [100.0_f32.to_bits(); 2] };
+        let mut jobs = 0;
+        for frame in 0..8 {
+            // Missing pictures can occur before the visible cache hits.
+            for tile in (0..6).rev() {
+                let _ = cache.draw_tile(key(tile), frame, view, || FillPatternDef { lines: Vec::new() });
+            }
+            cache.submit_waiting(frame, 128, 40, 20, |_, _| {
+                jobs += 1;
+                Some(Arc::new(OnceLock::from(Some(vec![[egui::Pos2::ZERO; 2]; 20]))))
+            });
+        }
+        assert_eq!(jobs, 2);
+        assert!(cache.entries.contains_key(&key(5)));
+        assert!(cache.entries.contains_key(&key(4)));
+        assert!(!cache.busy());
+        // Once those two pictures scroll out, the newly visible tiles can load.
+        let _ = cache.draw_tile(key(1), 8, view, || FillPatternDef { lines: Vec::new() });
+        cache.submit_waiting(8, 128, 40, 20, |_, _| {
+            jobs += 1;
+            Some(Arc::new(OnceLock::from(Some(vec![[egui::Pos2::ZERO; 2]; 20]))))
+        });
+        assert_eq!(jobs, 3);
+        assert!(cache.entries.contains_key(&key(1)));
     }
 
     #[test]
