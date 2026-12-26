@@ -3314,13 +3314,18 @@ impl PatternEditorState {
                 if confirm && !self.accept_typed_value(units) {
                     self.command_confirm();
                 }
+                let typed_is_empty = self.typed_value.is_empty();
                 if ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Y)) {
                     self.command_letter(true);
                 }
-                if ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::N)) {
+                if ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::N))
+                    && typed_is_empty
+                {
                     self.command_letter(false);
                 }
-                if ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::C)) {
+                if ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::C))
+                    && typed_is_empty
+                {
                     self.command_line_letter(true);
                 }
                 if ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::U)) {
@@ -11290,6 +11295,81 @@ mod existing_pattern_tests {
         assert!(invalid.accept_typed_value(TileUnitPreference::Inches));
         assert_eq!(invalid.tile, before);
         assert_eq!(invalid.error.as_deref(), Some(INVALID_TYPED_LENGTH_HINT));
+    }
+
+    #[test]
+    fn typed_line_length_letters_do_not_close_the_command() {
+        let ctx = egui::Context::default();
+        let mut state = plain_state();
+        state.set_tool(PatternEditorTool::Line);
+        let points = [
+            Coordinate::new(20.0, 20.0),
+            Coordinate::new(40.0, 20.0),
+            Coordinate::new(40.0, 40.0),
+        ];
+        for &point in &points {
+            state.click_tile(point);
+        }
+        assert_eq!(state.tile.elements().len(), 2);
+        let mut time = ctx.input(|input| input.time) + 1.0;
+        for (text, key) in [
+            ("5", egui::Key::Num5),
+            ("c", egui::Key::C),
+            ("m", egui::Key::M),
+        ] {
+            command_frame(
+                &ctx,
+                &mut state,
+                &mut time,
+                vec![egui::Event::Text(text.into()), key_event(key, true)],
+            )
+            .drop_without_applying_deltas();
+        }
+        assert_eq!(state.typed_value, "5cm");
+        state.hover_point = Some(Coordinate::new(40.0, 50.0));
+        command_frame(
+            &ctx,
+            &mut state,
+            &mut time,
+            vec![key_event(egui::Key::Enter, true)],
+        )
+        .drop_without_applying_deltas();
+        assert_eq!(state.tool, PatternEditorTool::Line);
+        assert_eq!(
+            state.tile.elements().len(),
+            3,
+            "no closing segment was added"
+        );
+        let (start, end) = state.tile.elements().last().unwrap().endpoints().unwrap();
+        assert!((start.distance_to(&points[2])).abs() < 1e-8);
+        assert!((start.distance_to(&end) - 50.0).abs() < 1e-8);
+    }
+
+    #[test]
+    fn c_without_typed_text_still_closes_a_line() {
+        let ctx = egui::Context::default();
+        let mut state = plain_state();
+        state.set_tool(PatternEditorTool::Line);
+        let points = [
+            Coordinate::new(20.0, 20.0),
+            Coordinate::new(40.0, 20.0),
+            Coordinate::new(40.0, 40.0),
+        ];
+        for &point in &points {
+            state.click_tile(point);
+        }
+        let mut time = ctx.input(|input| input.time) + 1.0;
+        command_frame(
+            &ctx,
+            &mut state,
+            &mut time,
+            vec![egui::Event::Text("c".into()), key_event(egui::Key::C, true)],
+        )
+        .drop_without_applying_deltas();
+        assert_eq!(state.tile.elements().len(), 3);
+        let (start, end) = state.tile.elements().last().unwrap().endpoints().unwrap();
+        assert_eq!(start, points[2]);
+        assert_eq!(end, points[0]);
     }
 
     #[test]
