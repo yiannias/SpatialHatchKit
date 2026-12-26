@@ -163,6 +163,10 @@ pub(super) fn library_selection(ctx: &egui::Context) -> Option<Selection> {
     load(ctx).library.selection
 }
 
+pub(super) fn library_gallery_visit(ctx: &egui::Context) -> u64 {
+    load(ctx).library.gallery_visit()
+}
+
 pub(super) fn leave_library(ctx: &egui::Context) {
     let mut state = load(ctx);
     state.library.selection = None;
@@ -188,7 +192,7 @@ pub(super) fn select_library(ctx: &egui::Context, selection: Selection) {
     let mut state = load(ctx);
     state.looking_at = None;
     state.notice = None;
-    state.library.selection = Some(selection);
+    state.library.select(selection);
     store(ctx, state);
     ctx.request_repaint();
 }
@@ -673,7 +677,7 @@ pub(super) fn show(
     if let Some(selection) = library_click {
         st.notice = None;
         st.looking_at = None;
-        st.library.selection = Some(selection);
+        st.library.select(selection);
         ctx.request_repaint();
     }
 

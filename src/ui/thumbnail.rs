@@ -359,6 +359,59 @@ impl<'a> LibraryGeometry<'a> {
         if self.widest > EPS_MM { self.widest } else { 4.0 }
     }
 
+    /// An approximate visual repeat, used only to frame a picture. Check
+    /// both line spacing and dash phase so a short row spacing alone does
+    /// not set the picture scale for a long motif.
+    pub(super) fn motif_height(&self, aspect: f64) -> Option<f64> {
+        if !self.families.iter().any(|f| !f.strokes.is_empty()) {
+            return None;
+        }
+        let width = self.motif_repeat((1.0, 0.0)).unwrap_or(0.0);
+        let height = self.motif_repeat((0.0, 1.0)).unwrap_or(0.0);
+        let view = 3.0 * (width / aspect).max(height);
+        // A very long or uncertain repeat is not a reason to zoom so far
+        // out that the picture is hard to read.
+        (view.is_finite() && view > 0.0 && view <= 64.0 * self.widest_spacing())
+            .then_some(view)
+    }
+
+    fn motif_repeat(&self, axis: (f64, f64)) -> Option<f64> {
+        const PHASE_TOL: f64 = 0.0005;
+        let components = |f: &LibraryFamily<'_>| {
+            let (cos, sin) = f.dir;
+            (-sin * axis.0 + cos * axis.1, cos * axis.0 + sin * axis.1)
+        };
+        let step = self.families.iter().filter_map(|f| {
+            let (across, _) = components(f);
+            if across.abs() > 1e-9 {
+                Some((f.step / across).abs())
+            } else if !f.strokes.is_empty() {
+                Some(f.cycle)
+            } else {
+                None
+            }
+        }).max_by(f64::total_cmp)?;
+        for multiple in 1..=32 {
+            let length = f64::from(multiple) * step;
+            if self.families.iter().all(|f| {
+                let (across, along) = components(f);
+                let lines = length * across / f.step;
+                if (lines - lines.round()).abs() > PHASE_TOL {
+                    return false;
+                }
+                if f.strokes.is_empty() {
+                    return true;
+                }
+                let step_along = f.line.offset.x() * f.dir.0 + f.line.offset.y() * f.dir.1;
+                let phase = (length * along - lines.round() * step_along) / f.cycle;
+                (phase - phase.round()).abs() <= PHASE_TOL
+            }) {
+                return Some(length);
+            }
+        }
+        None
+    }
+
     /// Returns the real clipped geometry, or stops on the first segment that
     /// would exceed the limit. Failed scale probes have no effect on the
     /// strokes kept in a successful picture.

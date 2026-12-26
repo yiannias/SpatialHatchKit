@@ -118,9 +118,21 @@ pub(super) struct State {
     pub(super) selection: Option<Selection>,
     // The empty path is the Library header, which starts open.
     flipped: HashSet<FolderPath>,
+    gallery_visit: u64,
 }
 
 impl State {
+    pub(super) fn select(&mut self, selection: Selection) {
+        if matches!(selection, Selection::Folder(_)) {
+            self.gallery_visit = self.gallery_visit.wrapping_add(1);
+        }
+        self.selection = Some(selection);
+    }
+
+    pub(super) fn gallery_visit(&self) -> u64 {
+        self.gallery_visit
+    }
+
     pub(super) fn clear_view(&mut self) {
         self.search.clear();
         self.selection = None;
@@ -419,8 +431,10 @@ pub(super) fn show_view(
             } else {
                 gallery(folder_at(folders, &path)?, &mut path.clone(), &mut items);
             }
-            body.side(ui, |ui| {
-                ui.push_id(("hatch_library_gallery", &path), |ui| {
+            let visit = super::list::library_gallery_visit(ui.ctx());
+            // Namespace the shared manager's scroll area as well as its rows.
+            ui.push_id(("hatch_library_gallery", visit), |ui| {
+                body.side(ui, |ui| {
                     let scale = spatial_ui_kit::theme::current_text_scale(ui);
                     let columns = ((ui.available_width() / (176.0 * scale)) as usize).clamp(1, 3);
                     let gap = ui.spacing().item_spacing.x;
@@ -438,8 +452,8 @@ pub(super) fn show_view(
                     }
                     action
                 })
-                .inner
             })
+            .inner
         }
         Selection::Pattern(path, name) => {
             let pattern = find(catalog, &path, &name)?;
@@ -897,6 +911,15 @@ fn build_picture_at_scale(
     let mut neutral_segments = None;
     let neutral = Camera::default();
     let height = *base.get_or_init(|| {
+        if let Some(height) = geometry.motif_height(f64::from(size.x) / f64::from(size.y)) {
+            if height > 5.0 * geometry.widest_spacing() {
+                let (scale, corner, window) = window_at(neutral, height, margin_fraction);
+                if let Some(segments) = geometry.segments(corner, window, 1.5 / scale, target) {
+                    neutral_segments = Some(segments);
+                    return height;
+                }
+            }
+        }
         for repeats in [5.0, 4.0, 3.0, 2.0, 1.0] {
             let height = repeats * geometry.widest_spacing();
             let (scale, corner, window) = window_at(neutral, height, margin_fraction);
@@ -1034,6 +1057,15 @@ mod tests {
             catalog: &Catalog,
             input: Vec<egui::Event>,
         ) -> (Vec<HatchEvent>, Vec<(String, Rect)>) {
+            self.frame_with_scroll(catalog, input, 0.0)
+        }
+
+        fn frame_with_scroll(
+            &mut self,
+            catalog: &Catalog,
+            input: Vec<egui::Event>,
+            scroll_y: f32,
+        ) -> (Vec<HatchEvent>, Vec<(String, Rect)>) {
             self.time += 0.1;
             let mut events = Vec::new();
             let out = self.ctx.run_ui(
@@ -1044,6 +1076,7 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| {
+                    ui.input_mut(|input| input.smooth_scroll_delta.y += scroll_y);
                     let request = HatchEditorRequest {
                         editing: self.editing.map(str::to_owned),
                         copy: false,
@@ -1446,6 +1479,79 @@ mod tests {
         let bordered = build_picture(&def, view, 6, DETAIL_CEILING, 0.35);
         assert_eq!(bordered.len(), 6);
         assert!((bordered[0][0].y - bordered[1][0].y - 100.0 / 3.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn soft_waves_gallery_fits_three_horizontal_motifs_when_the_budget_allows() {
+        use crate::model::PatternUnit;
+        let pat = concat!(
+            "*FREE-WAVES-SOFT\n",
+            "172.874984,-2.8125,0.351562,1.131817,0.015504,0.031493,-2.991853\n",
+            "172.874984,-2.21875,0.269531,1.131817,0.015504,0.031493,-2.991853\n",
+            "159.443955,-1,0.363281,0.395014,0.01463,0.06675,-3.137251\n",
+            "165.963757,-1.0625,0.261719,-0.39412,0.030317,0.032212,-1.513953\n",
+            "165.963757,-0.96875,0.230469,-0.39412,0.030317,0.032212,-1.513953\n",
+            "14.036243,1.34375,0.355469,0.39412,0.030317,0.032212,-1.513953\n",
+            "14.036243,1.4375,0.386719,0.39412,0.030317,0.032212,-1.513953\n",
+            "7.125016,2.8125,0.351562,-1.131817,0.015504,0.031493,-2.991853\n",
+            "7.125016,1.09375,0.144531,-1.131817,0.015504,0.031493,-2.991853\n",
+            "20.556045,0.625,0.238281,-0.395014,0.01463,0.06675,-3.137251\n",
+        );
+        let parsed = crate::model::editor::parse_pat_text(pat);
+        let def = parsed.patterns[0].def.converted(PatternUnit::Inches, PatternUnit::Millimeters);
+        let view = PictureView { size: egui::vec2(228.0, 114.0), camera: Camera::default() };
+        let fitted = OnceLock::new();
+        let picture = build_picture_at_scale(&def, view, TILE_BUDGET, TILE_CEILING, 0.0, &fitted);
+        let width_in_inches = 2.0 * fitted.get().unwrap() / 25.4;
+        assert!(width_in_inches >= 3.0 * 0.375 - 0.001, "{width_in_inches}");
+        assert!(!picture.is_empty() && picture.len() <= TILE_BUDGET);
+
+        let tighter = OnceLock::new();
+        let limited = build_picture_at_scale(&def, view, 10, 10, 0.0, &tighter);
+        assert!(tighter.get().unwrap() < fitted.get().unwrap());
+        assert!(limited.len() <= 10);
+    }
+
+    #[test]
+    fn a_dense_motif_does_not_expand_the_gallery_past_its_segment_budget() {
+        use crate::model::fill::{FillPatternDef, FillPatternLine};
+        let def = FillPatternDef { lines: vec![FillPatternLine {
+            angle: 0.0,
+            origin: Coordinate::new(0.0, 0.05),
+            offset: Coordinate::new(0.0, 0.1),
+            dash_lengths: vec![0.5, -0.5],
+        }] };
+        let geometry = super::super::thumbnail::LibraryGeometry::new(&def);
+        assert_eq!(geometry.motif_height(1.0), Some(3.0));
+        let fitted = OnceLock::new();
+        let view = PictureView { size: Vec2::splat(100.0), camera: Camera::default() };
+        let picture = build_picture_at_scale(&def, view, 60, 60, 0.0, &fitted);
+        assert!((fitted.get().unwrap() - 0.5).abs() < 1e-6);
+        assert!(!picture.is_empty() && picture.len() <= 60);
+    }
+
+    #[test]
+    fn reopening_a_gallery_shows_its_first_picture_again() {
+        let mut catalog = catalog();
+        let mut tall = folder("Tall Folder", &[], vec![]);
+        tall.patterns = (0..36).map(|i| pattern(&format!("Sample {i:02}"))).collect();
+        catalog.folders.as_mut().unwrap().push(tall);
+        let mut rig = Rig::default();
+        rig.frame(&catalog, vec![]);
+        let select = |rig: &Rig| {
+            super::super::list::select_library(&rig.ctx, Selection::Folder(vec!["Tall Folder".into()]));
+        };
+        select(&rig);
+        let (_, labels) = rig.frame(&catalog, vec![]);
+        let at = labels.iter().find(|(label, _)| label == "Sample 00").unwrap().1.center();
+        for _ in 0..4 {
+            rig.frame_with_scroll(&catalog, vec![egui::Event::PointerMoved(at)], -480.0);
+        }
+        let (_, labels) = rig.frame(&catalog, vec![]);
+        assert!(!labels.iter().any(|(label, _)| label == "Sample 00"));
+        select(&rig);
+        let (_, labels) = rig.frame(&catalog, vec![]);
+        assert!(labels.iter().any(|(label, _)| label == "Sample 00"));
     }
 
     #[test]

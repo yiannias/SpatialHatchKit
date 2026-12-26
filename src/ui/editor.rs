@@ -3567,7 +3567,7 @@ impl PatternEditorState {
             self.tile_zoom,
             self.tile_pan,
         );
-        self.mm_per_px = fit_base.width / (fit_rect.width() as f64).max(1.0);
+        self.mm_per_px = fit_base.width / f64::from(tile_pitch(fit_rect).x);
         let cursor_look = host.cursor_look();
         self.cursor_pick_reach_mm =
             cursor_look.map(|look| (look.pick_box.max(0.0) as f64 + 0.5) * self.mm_per_px);
@@ -3578,7 +3578,8 @@ impl PatternEditorState {
             .unwrap_or(fit_rect);
         // Faint copies of the neighbouring repeats, so lines visibly run on
         // past the tile edge the way they will in the hatch (as in the sketch).
-        let (w, h) = (tile_rect.width().max(1.0), tile_rect.height().max(1.0));
+        let pitch = tile_pitch(tile_rect);
+        let (w, h) = (pitch.x, pitch.y);
         let reach_x = (((tile_rect.left() - rect.left()).max(rect.right() - tile_rect.right())) / w)
             .ceil()
             .clamp(1.0, 4.0) as i32;
@@ -4366,6 +4367,7 @@ impl PatternEditorState {
         let painter = ui.painter().with_clip_rect(rect);
         painter.rect_filled(rect, PANE_RADIUS, surface);
         let tile = self.preview_tile();
+        let min_zoom = preview_min_zoom(rect.size(), tile);
         let scale = preview_cell_scale(rect.size(), tile, self.preview_zoom);
         let w = tile.width as f32 * scale;
         let h = tile.height as f32 * scale;
@@ -4416,12 +4418,13 @@ impl PatternEditorState {
         // One dashed box marks a single repeat; the rest of the field is the
         // pattern as it will hatch, with no seams drawn into it.
         tile_border(&painter, cell_at(0, 0), 0.6, false);
+        self.preview_zoom = preview_wheel_zoom(self.preview_zoom, 0.0, min_zoom);
         if response.dragged() {
             self.preview_pan += response.drag_delta();
         } else if response.hovered() {
             let scroll = ui.input(|input| input.smooth_scroll_delta.y);
             if scroll.abs() > 0.0 {
-                self.preview_zoom = (self.preview_zoom * (1.0 + scroll * 0.001)).clamp(0.25, 8.0);
+                self.preview_zoom = preview_wheel_zoom(self.preview_zoom, scroll, min_zoom);
             }
         }
     }
@@ -6060,16 +6063,39 @@ fn fitted_tile_rect(
     )
 }
 
-fn preview_cell_scale(size: egui::Vec2, tile: &PatternTile, zoom: f32) -> f32 {
-    let width = tile.width as f32;
-    let height = tile.height as f32;
-    let fit = ((size.x / 4.0) / width).min((size.y / 4.0) / height).max(0.01) * zoom;
+fn tile_pitch(rect: egui::Rect) -> egui::Vec2 {
+    // Protect divisors when the rectangle collapses at screen precision.
+    egui::vec2(rect.width().max(f32::EPSILON), rect.height().max(f32::EPSILON))
+}
+
+fn preview_fit(size: egui::Vec2, tile: &PatternTile) -> f32 {
+    ((size.x / 4.0) / tile.width as f32)
+        .min((size.y / 4.0) / tile.height as f32)
+        .max(0.01)
+}
+
+fn preview_min_zoom(size: egui::Vec2, tile: &PatternTile) -> f32 {
+    if tile.width.max(tile.height) <= crate::model::editor::from_def::LEGACY_TILE_MM {
+        return 0.25;
+    }
     // A long, narrow repeat can otherwise fit thousands of cells across its
     // short axis. Bound the preview's draw work at the smallest visible scale.
     let repeats = (100_000.0 / tile.elements().len().max(1) as f32)
         .sqrt()
         .clamp(4.0, 64.0);
-    fit.max(size.x / (width * repeats)).max(size.y / (height * repeats))
+    let min_scale = (size.x / (tile.width as f32 * repeats))
+        .max(size.y / (tile.height as f32 * repeats));
+    (min_scale / preview_fit(size, tile)).max(0.25)
+}
+
+fn preview_wheel_zoom(zoom: f32, wheel: f32, floor: f32) -> f32 {
+    // A very narrow large tile can start beyond the usual upper zoom.
+    let ceiling = 8.0_f32.max(2.0 * floor);
+    (zoom.max(floor) * (1.0 + wheel * 0.001)).clamp(floor, ceiling)
+}
+
+fn preview_cell_scale(size: egui::Vec2, tile: &PatternTile, zoom: f32) -> f32 {
+    preview_fit(size, tile) * zoom.max(preview_min_zoom(size, tile))
 }
 
 #[cfg(test)]
@@ -6083,6 +6109,32 @@ fn large_tile_fits_the_canvas_and_a_narrow_repeat_stays_bounded_in_preview() {
     let narrow = PatternTile::new_rectangular(2500.0, 0.5);
     let scale = preview_cell_scale(preview_size, &narrow, 0.25);
     assert!(preview_size.y / (scale * narrow.height as f32) <= 64.001);
+}
+
+#[cfg(test)]
+#[test]
+fn subpixel_tile_pitch_preserves_snap_scale_and_neighbour_spacing() {
+    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(0.4, 80.0));
+    let pitch = tile_pitch(rect);
+    assert!((12.7 / f64::from(pitch.x) - 31.75).abs() < 1e-4);
+    let neighbour = rect.translate(egui::vec2(pitch.x, 0.0));
+    assert!((neighbour.left() - rect.right()).abs() < 1e-6);
+}
+
+#[cfg(test)]
+#[test]
+fn preview_repeat_cap_only_limits_large_tiles_and_clamps_wheel_zoom() {
+    let size = egui::vec2(220.0, 300.0);
+    let tile = PatternTile::new_rectangular(400.0, 0.5);
+    assert_eq!(preview_min_zoom(size, &tile), 0.25);
+    assert!((preview_cell_scale(size, &tile, 0.25) - preview_fit(size, &tile) * 0.25).abs() < 1e-6);
+
+    let sliver = PatternTile::new_rectangular(2438.4, 12.7);
+    let floor = preview_min_zoom(size, &sliver);
+    assert!(floor > 0.25);
+    let stored = preview_wheel_zoom(0.25, -200.0, floor);
+    assert!((stored - floor).abs() < 1e-6);
+    assert!(preview_wheel_zoom(stored, 100.0, floor) > stored);
 }
 
 fn resize_display_rect(

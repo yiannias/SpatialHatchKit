@@ -71,7 +71,7 @@ const SNAP_WINDOW_MM: f64 = 0.05;
 /// Largest tile edge the conversion will build.
 pub const MAX_TILE_MM: f64 = 2500.0;
 /// Preserve the existing search order and grid for tiles that already open.
-const LEGACY_TILE_MM: f64 = 400.0;
+pub(crate) const LEGACY_TILE_MM: f64 = 400.0;
 /// Most lines a converted tile may hold.
 pub const MAX_CHORDS: usize = 600;
 /// Most (width, height) pairs the tile search may check. Each pair is tested
@@ -96,6 +96,9 @@ const EXTENDED_EDGE_CHOICES: usize = 12;
 const EXTENDED_DIRECTION_CHECKS: usize = 3_000;
 const EXTENDED_PIECE_CHECKS: usize = 300_000;
 const EXTENDED_SAMPLE_CHECKS: usize = 4_000_000;
+/// Submicron edge fragments are below the import verification tolerance.
+const EXTENDED_MIN_PIECE_MM: f64 = 0.0001;
+const EXTENDED_MAX_ASPECT: f64 = 20.0;
 
 /// Why a pattern could not be turned into an editable tile.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -429,8 +432,8 @@ fn extended_edges(
     else {
         return Ok(None);
     };
-    let count = (((MAX_TILE_MM + SNAP_WINDOW_MM) / step).floor() as usize)
-        .min(EXTENDED_AXIS_MULTIPLES);
+    let available = ((MAX_TILE_MM + SNAP_WINDOW_MM) / step).floor() as usize;
+    let count = available.min(EXTENDED_AXIS_MULTIPLES);
     let mut edges = Vec::new();
     for n in 1..=count {
         let raw = n as f64 * step;
@@ -468,6 +471,9 @@ fn extended_edges(
                 break;
             }
         }
+    }
+    if edges.is_empty() && available > count {
+        return Err(CopyTileError::TooLarge);
     }
     Ok(Some(edges))
 }
@@ -549,6 +555,7 @@ fn family_pieces(
     h: f64,
     limit: usize,
     checks: &mut usize,
+    min_piece: f64,
 ) -> Result<Vec<Piece>, CopyTileError> {
     let projections: Vec<f64> = [(0.0, 0.0), (w, 0.0), (0.0, h), (w, h)]
         .iter()
@@ -568,7 +575,9 @@ fn family_pieces(
             None => {
                 let c = f.c0 + k as f64 * f.spacing;
                 if let Some((p0, p1)) = clip_line(f, c, w, h) {
-                    pieces.push(Piece::Run(p0, p1));
+                    if min_piece == 0.0 || (p1.x() - p0.x()).hypot(p1.y() - p0.y()) > min_piece {
+                        pieces.push(Piece::Run(p0, p1));
+                    }
                 }
             }
             Some(dashes) => {
@@ -588,7 +597,7 @@ fn family_pieces(
                         if end > start {
                             let t1 = p as f64 * dashes.period + end;
                             let (s0, s1) = (t0.max(tlo), t1.min(thi));
-                            if s1 - s0 > 1e-9 {
+                            if s1 - s0 > 1e-9_f64.max(min_piece) {
                                 pieces.push(Piece::Run(
                                     point_on(base, f.dir, s0),
                                     point_on(base, f.dir, s1),
@@ -670,9 +679,10 @@ fn build_tile(
     // editor validation. Keep the legacy error order for the original pass.
     let mut staged = Vec::new();
     let mut tile = legacy.then(|| PatternTile::new_rectangular(w, h));
+    let min_piece = if legacy { 0.0 } else { EXTENDED_MIN_PIECE_MM };
     let mut count = 0;
     for f in fams {
-        for piece in family_pieces(f, w, h, limit, checks)? {
+        for piece in family_pieces(f, w, h, limit, checks, min_piece)? {
             let elements = match piece {
                 Piece::Run(p0, p1) => {
                     if on_far_edge(p0, p1, w, h) {
@@ -727,7 +737,7 @@ const EXACT_VERIFY_TOL_MM: f64 = 1e-3;
 /// [`Repeat::Rounded`] check takes its tolerance from the file's rounding.
 fn verify(original: &FillPatternDef, tile: &PatternTile, repeat: Repeat, exact_tol: f64) -> bool {
     let (mut pieces, mut samples) = (usize::MAX, usize::MAX);
-    verify_with_work(original, tile, repeat, exact_tol, &mut pieces, &mut samples)
+    verify_with_work(original, tile, repeat, exact_tol, &mut pieces, &mut samples, 0.0)
         .unwrap_or(false)
 }
 
@@ -738,6 +748,7 @@ fn verify_with_work(
     exact_tol: f64,
     pieces_left: &mut usize,
     samples_left: &mut usize,
+    min_piece: f64,
 ) -> Result<bool, CopyTileError> {
     let compiled = to_fill_pattern_def(tile, DEFAULT_CHORD_TOLERANCE_MM);
     let fams = match families(original) {
@@ -777,7 +788,7 @@ fn verify_with_work(
     let (bw, bh) = (3.0 * tile.width, 3.0 * tile.height);
     let block_span = bw.hypot(bh);
     for f in &fams {
-        let pieces = family_pieces(f, bw, bh, usize::MAX, pieces_left)?;
+        let pieces = family_pieces(f, bw, bh, usize::MAX, pieces_left, min_piece)?;
         let tol = match repeat {
             Repeat::Exact => exact_tol,
             Repeat::Rounded(rounding_mm) => rounding_allowance(f, block_span, rounding_mm),
@@ -857,6 +868,41 @@ impl Default for ExtendedWork {
     }
 }
 
+impl ExtendedWork {
+    fn exhausted(&self) -> bool {
+        self.axis == 0 || self.directions == 0 || self.pieces == 0 || self.samples == 0
+    }
+}
+
+fn extended_candidate(
+    def: &FillPatternDef,
+    fams: &[Family],
+    pair: (f64, f64),
+    limit: usize,
+    repeat: Repeat,
+    work: &mut ExtendedWork,
+) -> Result<Option<PatternTile>, CopyTileError> {
+    let (w, h) = pair;
+    for f in fams {
+        spend(&mut work.directions, 1)?;
+        if !translation_ok(f, (w, 0.0), repeat)
+            || !translation_ok(f, (0.0, h), repeat)
+            || !is_exportable_direction(f.dir, w, h)
+        {
+            return Ok(None);
+        }
+    }
+    let tile = build_tile(fams, w, h, limit, &mut work.pieces, false)?;
+    if verify_with_work(
+        def, &tile, repeat, EXACT_VERIFY_TOL_MM, &mut work.pieces, &mut work.samples,
+        EXTENDED_MIN_PIECE_MM,
+    )? {
+        Ok(Some(tile))
+    } else {
+        Err(CopyTileError::NotExact)
+    }
+}
+
 fn extended_tile(
     def: &FillPatternDef,
     repeat: Repeat,
@@ -875,31 +921,37 @@ fn extended_tile(
     let limit = if has_dashes(def) { MAX_DASH_ELEMENTS } else { MAX_CHORDS };
     let mut last = CopyTileError::NoCommonTile;
     for (w, h) in pairs {
-        let mut exportable = true;
-        for f in &fams {
-            spend(&mut work.directions, 1)?;
-            if !is_exportable_direction(f.dir, w, h) {
-                exportable = false;
-                break;
-            }
-        }
-        if !exportable {
-            continue;
-        }
-        match build_tile(&fams, w, h, limit, &mut work.pieces, false) {
-            Ok(tile) => {
-                if verify_with_work(
-                    def, &tile, repeat, EXACT_VERIFY_TOL_MM, &mut work.pieces, &mut work.samples,
-                )? {
-                    return Ok(tile);
+        match extended_candidate(def, &fams, (w, h), limit, repeat, work) {
+            Ok(Some(tile)) => {
+                // Keep the verified sliver available if a wider version is
+                // too dense, fails export verification, or exhausts the work.
+                if let Some(pair) = balanced_pair(w, h) {
+                    if let Ok(Some(balanced)) = extended_candidate(def, &fams, pair, limit, repeat, work) {
+                        return Ok(balanced);
+                    }
                 }
-                last = CopyTileError::NotExact;
+                return Ok(tile);
             }
-            Err(error) if work.pieces == 0 => return Err(error),
+            Ok(None) => {}
+            Err(error) if work.exhausted() => return Err(error),
             Err(error) => last = error,
         }
     }
     Err(last)
+}
+
+fn is_sliver(w: f64, h: f64) -> bool {
+    w.max(h) > EXTENDED_MAX_ASPECT * w.min(h)
+}
+
+fn balanced_pair(w: f64, h: f64) -> Option<(f64, f64)> {
+    if !is_sliver(w, h) {
+        return None;
+    }
+    let longer = w.max(h);
+    let short = w.min(h);
+    let expanded = short * (longer / (EXTENDED_MAX_ASPECT * short)).ceil();
+    (expanded <= MAX_TILE_MM).then_some(if w < h { (expanded, h) } else { (w, expanded) })
 }
 
 /// The same pattern with every dash removed, so each family is a continuous line.
@@ -956,20 +1008,28 @@ pub fn tile_from_fill_pattern_def_with_notes(
         return Err(error);
     }
     let mut work = ExtendedWork::default();
-    if let Ok(tile) = extended_tile(def, Repeat::Exact, &mut work) {
-        return Ok((tile, Vec::new()));
-    }
+    let exact_error = match extended_tile(def, Repeat::Exact, &mut work) {
+        Ok(tile) => return Ok((tile, Vec::new())),
+        Err(error) => error,
+    };
+    let mut no_repeat = exact_error == CopyTileError::NoCommonTile;
     if has_dashes(def) && has_large_family_repeat(def) {
         // On large edges the rounding allowance grows with the repeat.
         // Use the six-decimal file tolerance here. The original search above
         // still recognizes coarser files at their original sizes.
-        if let Ok(tile) = extended_tile(def, rounded_inches(6), &mut work) {
-            if is_round_size(&tile) {
-                return Ok((tile, Vec::new()));
-            }
+        match extended_tile(def, rounded_inches(6), &mut work) {
+            Ok(tile) if is_round_size(&tile) => return Ok((tile, Vec::new())),
+            Err(CopyTileError::NoCommonTile) => {}
+            _ => no_repeat = false,
         }
     }
-    solid_tile(def, error, &mut work)
+    solid_tile(def, error, &mut work).map_err(|error| {
+        if error == CopyTileError::TooLarge && no_repeat && !work.exhausted() {
+            CopyTileError::NoCommonTile
+        } else {
+            error
+        }
+    })
 }
 
 fn rounded_inches(decimals: i32) -> Repeat {
@@ -1207,6 +1267,73 @@ mod tests {
             Err(CopyTileError::TooLarge),
         );
         assert!(tile_from_fill_pattern_def(&source).is_err());
+    }
+
+    #[test]
+    fn extended_chevron_reopens_after_pat_export() {
+        let parsed = crate::model::editor::parse_pat_text(concat!(
+            "*WOOD-CHEVRON-5\n",
+            "135,0,0,-68.589358,0.707107,16.970563,-220.617316\n",
+            "90,0,0,0,12\n",
+            "45,0,0,68.589358,0.707107,16.970563,-220.617316\n",
+        ));
+        let def = scale_def(&parsed.patterns[0].def, 25.4);
+        let (tile, notes) = tile_from_fill_pattern_def_with_notes(&def).unwrap();
+        assert!(tile.width.max(tile.height) > LEGACY_TILE_MM);
+        assert!(notes.is_empty());
+        assert!(tile.elements().iter().all(|element| match element {
+            TileElement::Line { p0, p1 } => (p1.x() - p0.x()).hypot(p1.y() - p0.y()) > EXTENDED_MIN_PIECE_MM,
+            _ => true,
+        }));
+        let reopened = inch_pass(&tile, None).expect("extended chevron reopens from PAT");
+        assert!(verify(&to_fill_pattern_def(&tile, DEFAULT_CHORD_TOLERANCE_MM),
+            &reopened, Repeat::Exact, EXACT_VERIFY_TOL_MM));
+    }
+
+    #[test]
+    fn only_extended_piece_collection_drops_rounding_fragments() {
+        let def = pat_def("0,11.999975,0.25,0,0.5,1,-10");
+        let fams = families(&def).unwrap();
+        let mut work = usize::MAX;
+        let legacy = family_pieces(&fams[0], 12.0, 1.0, 600, &mut work, 0.0).unwrap();
+        let extended = family_pieces(&fams[0], 12.0, 1.0, 600, &mut work, EXTENDED_MIN_PIECE_MM).unwrap();
+        assert_eq!(legacy.len(), extended.len() + 2);
+        assert_eq!(extended.len(), 2);
+    }
+
+    #[test]
+    fn large_sliver_repeats_its_short_side_if_the_balanced_tile_fits() {
+        let source = def(vec![
+            family(FRAC_PI_2, 12.7, (0.0, 0.0)),
+            family(0.0, 2438.4, (0.0, 0.0)),
+        ]);
+        let tile = tile_from_fill_pattern_def(&source).unwrap();
+        assert!((tile.height - 2438.4).abs() < 1e-6);
+        assert!((tile.width - 127.0).abs() < 1e-6);
+        assert!(!is_sliver(tile.width, tile.height));
+
+        let mut dense = source;
+        dense.lines.push(family(FRAC_PI_2, 12.7 / 85.0, (0.0, 0.0)));
+        let tile = tile_from_fill_pattern_def(&dense).unwrap();
+        assert!((tile.width - 12.7).abs() < 1e-6);
+        assert!((tile.height - 2438.4).abs() < 1e-6);
+        assert!(tile.elements().len() <= MAX_CHORDS);
+    }
+
+    #[test]
+    fn exhaustive_larger_axis_check_corrects_the_legacy_pair_budget_error() {
+        let mut lines = Vec::new();
+        for angle in [0.0, FRAC_PI_2] {
+            for i in 0..48 {
+                lines.push(family(angle, 1.0 + f64::from(i) * 0.0071, (0.0, 0.0)));
+            }
+            lines.push(family(angle, 2.0_f64.sqrt(), (0.0, 0.0)));
+        }
+        let def = def(lines);
+        assert_eq!(legacy_tile(&def), Err(CopyTileError::TooLarge));
+        assert_eq!(tile_from_fill_pattern_def(&def), Err(CopyTileError::NoCommonTile));
+        let mut starved = ExtendedWork { axis: 0, ..Default::default() };
+        assert_eq!(extended_tile(&def, Repeat::Exact, &mut starved), Err(CopyTileError::TooLarge));
     }
 
     #[test]
