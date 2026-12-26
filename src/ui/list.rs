@@ -23,7 +23,7 @@
 //! [`delete_step`] below) tested without a window; the drawing code only feeds
 //! them clicks and renders what they say.
 
-use super::editor::{APPLY_FILL, PatternEditorState, SECONDARY_FILL, pill_button};
+use super::editor::{APPLY_FILL, PatternEditorState, PatternExport, SECONDARY_FILL, pill_button};
 use crate::model::PatternUnit;
 use crate::model::catalog::{ImportChoice, PatternCatalog};
 use crate::model::editor::{parse_pat_comments, parse_pat_text};
@@ -31,6 +31,7 @@ use crate::session::{GuardStep, ImportSession, SwitchChoice, SwitchGuard, Switch
 /// Draft-name helpers the list shares with the session module.
 pub(super) use crate::session::{copy_draft_name, new_draft_name};
 use crate::ui::drawing_patterns;
+use crate::ui::host::{MenuAction, MenuItem, MenuRequestId};
 use crate::ui::library::{self, Query, Selection};
 use crate::ui::thumbnail::paint_builtin_thumbnail;
 use crate::ui::{DwgImportOutcome, HatchEditorRequest, HatchEvent, HatchHost};
@@ -106,6 +107,17 @@ pub fn reset(ctx: &egui::Context) {
         },
     );
     kit::cancel_rename(ctx, RENAME_KEY);
+    kit::cancel_host_menu(ctx, RENAME_KEY);
+}
+
+/// Returns a native pattern-menu choice to the editor. Pass `None` for
+/// dismissal. The next list frame handles the reply if its row still exists.
+pub fn reply_to_pattern_menu(
+    ctx: &egui::Context,
+    request: MenuRequestId,
+    choice: Option<MenuAction>,
+) -> bool {
+    kit::reply_to_host_menu(ctx, request, choice)
 }
 
 /// The editor window's X was pressed with unsaved changes: open the
@@ -400,10 +412,9 @@ pub(super) fn show(
         st.library.mine_folded = false;
     }
 
-    // Rows: the catalog in its own order, then the unsaved draft, if any. A
-    // saved pattern keeps its name (fill styles refer to it), so its rows are
-    // locked: a rename gesture on one explains that instead of opening an
-    // editor. Only the draft renames in place.
+    // The host decides whether it can rename a saved pattern and its references.
+    // Reserved patterns stay locked even when the host supports renaming.
+    let can_rename = |name: &str| !catalog.is_reserved(name) && host.can_rename_pattern(name);
     let entries = catalog.patterns();
     let names: Vec<&str> = entries.iter().map(|p| p.name.as_str()).collect();
     // Select events index the displayed rows, including the draft at the end.
@@ -415,9 +426,13 @@ pub(super) fn show(
         .filter(|entry| query.name(&entry.name))
         .map(|entry| {
             let name = entry.name.as_str();
-            let row = ListRow::style(name)
-                .locked()
-                .italic(catalog.is_reserved(name));
+            let reserved = catalog.is_reserved(name);
+            let row = ListRow::style(name).italic(reserved);
+            let row = if !reserved && host.can_rename_pattern(name) {
+                row
+            } else {
+                row.locked()
+            };
             if thumbnails {
                 row.with_thumbnail(move |ui, rect| {
                     // A host that paints nothing gets the kit's own preview, in
@@ -459,11 +474,17 @@ pub(super) fn show(
     let selected_name: Option<String> = input.selected.map(str::to_owned);
     let allowed = |name: &str| Some(name) != draft;
     let apply_in_flight = editor.apply_in_flight();
-    // The same rule as the style managers: not empty, and not another pattern's
-    // name (case-insensitively; the draft itself may change case).
     let validate = |original: &str, new: &str| {
         if apply_in_flight {
             return Err("Still saving. Try again in a moment.".to_owned());
+        }
+        if Some(original) != draft {
+            if !can_rename(original) || catalog.find(original).is_none() {
+                return Err("This pattern cannot be renamed".into());
+            }
+            // The list calls this only at commit. A host error leaves the
+            // original row and typed name in the editor.
+            return host.rename_pattern(original, new);
         }
         if new.trim().is_empty() {
             return Err("A name cannot be empty".to_owned());
@@ -486,17 +507,47 @@ pub(super) fn show(
         Copy,
         Delete,
         Import,
+        Export(PatternExport),
     }
     let ask = std::cell::Cell::new(None::<Ask>);
     let export_at = std::cell::RefCell::new(None::<egui::Response>);
+    let formats = [PatternExport::Pat, PatternExport::Svg, PatternExport::Dwg]
+        .map(|format| (format, editor.can_export(format)));
+    let can_export_row = |row: &str| selected_name.as_deref() == Some(row) && !looking;
+    let native_items = |row: &str| {
+        vec![
+            MenuItem::Separator,
+            MenuItem::action(MenuAction::Extra(0), "New", true),
+            MenuItem::Submenu {
+                label: "Export to…".into(),
+                enabled: can_export_row(row),
+                items: formats
+                    .iter()
+                    .filter(|&&(format, _)| format != PatternExport::Dwg || host.can_export_dwg())
+                    .map(|&(format, enabled)| {
+                        MenuItem::action(MenuAction::Extra(format as u32), format.label(), enabled)
+                    })
+                    .collect(),
+            },
+        ]
+    };
+    let mut offer = |request: &kit::MenuRequest| host.show_pattern_menu(request);
+    let mut choose = |action, _: &str| {
+        if action == 0 {
+            ask.set(Some(Ask::New));
+        } else if let Some(&(format, _)) =
+            formats.iter().find(|&&(format, _)| format as u32 == action)
+        {
+            ask.set(Some(Ask::Export(format)));
+        }
+    };
     let mut extra = |ui: &mut egui::Ui, row_name: &str| -> bool {
         ui.separator();
         if ui.add(egui::Button::new("New").frame(false)).clicked() {
             ask.set(Some(Ask::New));
             return true;
         }
-        let is_open_row = selected_name.as_deref() == Some(row_name) && !looking;
-        ui.add_enabled_ui(is_open_row, |ui| {
+        ui.add_enabled_ui(can_export_row(row_name), |ui| {
             ui.menu_button("Export to…", |ui| editor.export_menu(ui, host))
                 .response
                 .on_disabled_hover_text("Open this pattern first to export it");
@@ -548,7 +599,9 @@ pub(super) fn show(
     let style_list = StyleList::new(RENAME_KEY, &validate)
         .duplicate_if(&allowed)
         .delete_if(&allowed)
-        .extra_menu(&mut extra);
+        .extra_menu(&mut extra)
+        .host_menu(&mut offer)
+        .host_menu_items(&native_items, &mut choose);
     let list = if let Some(folders) = folders {
         let scale = body.scale();
         let mut list = kit::ListOutput::default();
@@ -717,8 +770,17 @@ pub(super) fn show(
                 }
             }
             ListEvent::RenameRequested(old, new) => {
-                if old == editor.draft_name() {
+                if Some(old.as_str()) == draft {
                     editor.name = new;
+                } else {
+                    kit::confirm_rename(&ctx, RENAME_KEY, &old, &new);
+                    if input
+                        .selected
+                        .is_some_and(|name| name.eq_ignore_ascii_case(&old))
+                    {
+                        editor.follow_saved_rename(&old, &new);
+                    }
+                    events.push(HatchEvent::Renamed { old, new });
                 }
             }
             ListEvent::RenameDenied(_) => {
@@ -789,6 +851,7 @@ pub(super) fn show(
             st.notice = None;
             import_from_file(&mut st, host, catalog);
         }
+        Some(Ask::Export(format)) => editor.export_format(&ctx, host, format),
         None => {}
     }
     if let Some(export) = export_at.borrow_mut().take() {

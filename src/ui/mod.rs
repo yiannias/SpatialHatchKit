@@ -18,5 +18,6 @@ pub mod thumbnail;
 /// Host-facing types, re-exported here so hosts import them from `ui`.
 pub use host::{
     ARC_MODE_ITEMS, CursorLook, DwgImportOutcome, HatchEditorRequest, HatchEvent, HatchHost,
-    HatchTheme, SelectionStyle,
+    HatchTheme, MenuAction, MenuItem, MenuRequest, MenuRequestId, SelectionStyle,
 };
+pub use list::reply_to_pattern_menu;

@@ -479,6 +479,23 @@ fn seeded_drawing_assists(ctx: &egui::Context) -> DrawingAssists {
         .unwrap_or_default()
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PatternExport {
+    Pat = 1,
+    Svg = 2,
+    Dwg = 3,
+}
+
+impl PatternExport {
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Pat => ".pat  AutoCAD hatch pattern",
+            Self::Svg => "SVG  scalable vector drawing",
+            Self::Dwg => "DWG  AutoCAD drawing",
+        }
+    }
+}
+
 /// Ephemeral editor state. The committed tile stays separate from a live
 /// resize so the repeated preview can remain frozen until the drag ends.
 #[derive(Clone, Debug)]
@@ -490,6 +507,8 @@ pub struct PatternEditorState {
     /// unsaved.
     submitted: Option<(String, PatternTile, f64)>,
     document_name: Option<String>,
+    // A host may adopt the renamed row in its open request on the next frame.
+    renamed_selection: Option<String>,
     selected: Vec<usize>,
     /// The element newly drawn and highlighted by `add_one`, while that
     /// highlight has not been replaced by the person's own selection.
@@ -803,6 +822,7 @@ impl PatternEditorState {
             saved: None,
             submitted: None,
             document_name: None,
+            renamed_selection: None,
             selected: Vec::new(),
             selection_highlight: None,
             modify_selecting: false,
@@ -1150,6 +1170,21 @@ impl PatternEditorState {
     /// The name the draft is known by, for prompts.
     pub(super) fn draft_name(&self) -> &str {
         &self.name
+    }
+
+    pub(super) fn follow_saved_rename(&mut self, old: &str, new: &str) {
+        self.renamed_selection = Some(new.to_owned());
+        if self
+            .document_name
+            .as_deref()
+            .is_some_and(|name| name.eq_ignore_ascii_case(old))
+        {
+            self.document_name = Some(new.to_owned());
+            self.name = new.to_owned();
+            if let Some((saved_name, _, _)) = &mut self.saved {
+                *saved_name = new.to_owned();
+            }
+        }
     }
 
     /// Which editor session this is; changes whenever a new one is opened.
@@ -3131,39 +3166,36 @@ impl PatternEditorState {
     /// shows it (the draft), not the last applied copy, so what you see is what
     /// the file holds. SVG and DWG are listed greyed until they land.
     pub(super) fn export_menu(&mut self, ui: &mut egui::Ui, host: &dyn HatchHost) {
+        use PatternExport::{Dwg, Pat, Svg};
         ui.set_min_width(230.0);
         ui.label(egui::RichText::new("Export the pattern shown here").weak());
-        let can_pat = self.resize_invalid_lines.is_empty()
-            && !self.export_in_progress
-            && !self.pending_pat_export;
         if ui
-            .add_enabled(can_pat, egui::Button::new(".pat  AutoCAD hatch pattern"))
+            .add_enabled(self.can_export(Pat), egui::Button::new(Pat.label()))
             .clicked()
         {
             ui.close();
-            self.start_pat_export(ui.ctx(), host);
+            self.export_format(ui.ctx(), host, Pat);
         }
-        let can_svg = !self.export_in_progress && !self.pending_pat_export;
         if ui
-            .add_enabled(can_svg, egui::Button::new("SVG  scalable vector drawing"))
+            .add_enabled(self.can_export(Svg), egui::Button::new(Svg.label()))
             .on_hover_text(
                 "One tile with its repeat boundary, true curves and line types, in millimetres",
             )
             .clicked()
         {
             ui.close();
-            self.export_svg(ui.ctx());
+            self.export_format(ui.ctx(), host, Svg);
         }
         // Offered only when the host can write a DWG. A host that cannot
         // leaves the item out rather than greying it.
         if host.can_export_dwg() {
             if ui
-                .add_enabled(can_pat, egui::Button::new("DWG  AutoCAD drawing"))
+                .add_enabled(self.can_export(Dwg), egui::Button::new(Dwg.label()))
                 .on_hover_text("One AutoCAD hatch over ten tiles each way, using this pattern")
                 .clicked()
             {
                 ui.close();
-                self.export_dwg();
+                self.export_format(ui.ctx(), host, Dwg);
             }
             ui.label(
                 egui::RichText::new(
@@ -3184,6 +3216,28 @@ impl PatternEditorState {
                 .on_hover_text("How closely curves are approximated by straight lines in the file");
             ui.add(egui::DragValue::new(&mut self.chord_tolerance_mm).range(0.001..=10.0));
         });
+    }
+
+    pub(super) fn can_export(&self, format: PatternExport) -> bool {
+        !self.export_in_progress
+            && !self.pending_pat_export
+            && (format == PatternExport::Svg || self.resize_invalid_lines.is_empty())
+    }
+
+    pub(super) fn export_format(
+        &mut self,
+        ctx: &egui::Context,
+        host: &dyn HatchHost,
+        format: PatternExport,
+    ) {
+        if !self.can_export(format) {
+            return;
+        }
+        match format {
+            PatternExport::Pat => self.start_pat_export(ctx, host),
+            PatternExport::Svg => self.export_svg(ctx),
+            PatternExport::Dwg => self.export_dwg(),
+        }
     }
 
     /// Starts a .pat export, asking first when the file cannot hold the
@@ -3247,6 +3301,7 @@ impl PatternEditorState {
         };
         let text_now = ctx.egui_wants_keyboard_input() || ctx.text_edit_focused();
         let popup_now = ctx.any_popup_open()
+            || spatial_ui_kit::style_list::host_menu_is_open(ctx, super::list::RENAME_KEY)
             || spatial_ui_kit::dropdown::dropdown_owns_escape(ctx)
             || ctx.memory(|memory| memory.top_modal_layer().is_some());
         let recent = last_frame.saturating_add(1) >= frame;
@@ -5228,7 +5283,15 @@ fn render_viewport_impl(
     let source_tile = existing.and_then(|pattern| pattern.source_tile.as_ref());
     let mut state = ctx
         .data(|data| data.get_temp::<(String, PatternEditorState)>(egui::Id::unique(SESSION_ID)))
-        .filter(|(key, _)| *key == session_key)
+        .filter(|(key, state)| {
+            *key == session_key
+                || (!req.copy
+                    && req
+                        .editing
+                        .as_deref()
+                        .zip(state.renamed_selection.as_deref())
+                        .is_some_and(|(request, renamed)| request.eq_ignore_ascii_case(renamed)))
+        })
         .map(|(_, state)| state)
         .unwrap_or_else(|| {
             let mut state = PatternEditorState::new_square(
@@ -5325,6 +5388,7 @@ fn render_viewport_impl(
     let selected_row = state
         .document_name
         .clone()
+        .or_else(|| state.renamed_selection.clone())
         .or_else(|| in_place.map(str::to_owned));
     let draft_row = (state.document_name.is_none() && (req.editing.is_none() || req.copy))
         .then(|| state.name.clone());
@@ -8838,8 +8902,18 @@ mod existing_pattern_tests {
         time: &mut f64,
         events: Vec<egui::Event>,
     ) -> (egui::FullOutput, Vec<HatchEvent>) {
+        frame_with_host(ctx, req, library, time, events, &test_host(false))
+    }
+
+    fn frame_with_host(
+        ctx: &egui::Context,
+        req: &HatchEditorRequest,
+        library: &TestCatalog,
+        time: &mut f64,
+        events: Vec<egui::Event>,
+        host: &dyn HatchHost,
+    ) -> (egui::FullOutput, Vec<HatchEvent>) {
         *time += 1.0 / 60.0;
-        let host = test_host(false);
         let mut asked = Vec::new();
         let out = spatial_ui_kit::layout_output(ctx.run_ui(
             egui::RawInput {
@@ -8852,7 +8926,7 @@ mod existing_pattern_tests {
                 ..Default::default()
             },
             |ui| {
-                asked = render_viewport(ui, req, &host, library, TileUnitPreference::Centimeters);
+                asked = render_viewport(ui, req, host, library, TileUnitPreference::Centimeters);
             },
         ));
         (out, asked)
@@ -9021,6 +9095,245 @@ mod existing_pattern_tests {
         let (out, _) = frame_with(&ctx, &req, &library, &mut time, Vec::new());
         assert!(visible_text(&out).contains("A saved pattern keeps its name"));
         assert_eq!(state(&ctx).name, "Drawn Tile");
+    }
+
+    #[derive(Default)]
+    struct NativeListHost {
+        menu: std::cell::RefCell<Option<crate::ui::MenuRequest>>,
+        renames: std::cell::RefCell<Vec<(String, String)>>,
+    }
+
+    impl HatchHost for NativeListHost {
+        fn theme(&self) -> HatchTheme {
+            test_host(true).theme()
+        }
+        fn line_patterns(&self) -> &[LinePattern] {
+            &[]
+        }
+        fn pattern_unit(&self) -> PatternUnit {
+            PatternUnit::Millimeters
+        }
+        fn pat_description(&self) -> &str {
+            "Native menu test"
+        }
+        fn can_export_dwg(&self) -> bool {
+            true
+        }
+        fn show_pattern_menu(&self, request: &crate::ui::MenuRequest) -> bool {
+            self.menu.replace(Some(request.clone()));
+            true
+        }
+        fn can_rename_pattern(&self, _name: &str) -> bool {
+            true
+        }
+        fn rename_pattern(&self, old: &str, new: &str) -> Result<(), String> {
+            self.renames.borrow_mut().push((old.into(), new.into()));
+            if new == "Taken" {
+                Err("The host found a name clash".into())
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    #[test]
+    fn native_pattern_menu_has_hatch_actions_and_handles_late_choices() {
+        use crate::ui::{MenuAction, MenuItem, reply_to_pattern_menu};
+        let host = NativeListHost::default();
+        let ctx = egui::Context::default();
+        let library = library_with_tile();
+        let req = request_for(Some("Drawn Tile"), false);
+        let mut time = 0.0;
+        let mut frame = |input| frame_with_host(&ctx, &req, &library, &mut time, input, &host);
+        for _ in 0..3 {
+            frame(vec![]);
+        }
+        let owned_row = |out: &egui::FullOutput| {
+            let list = drawn(&ctx).parts.list;
+            text_rows(out)
+                .iter()
+                .find_map(|(text, rect, _)| {
+                    (text == "Drawn Tile" && list.contains(rect.center())).then_some(rect.center())
+                })
+                .unwrap()
+        };
+        let (out, _) = frame(vec![]);
+        let at = owned_row(&out);
+        let menu = {
+            frame(vec![egui::Event::PointerMoved(at)]);
+            for pressed in [true, false] {
+                let (_, events) = frame(vec![egui::Event::PointerButton {
+                    pos: at,
+                    button: egui::PointerButton::Secondary,
+                    pressed,
+                    modifiers: Default::default(),
+                }]);
+                assert!(events.is_empty());
+            }
+            host.menu.borrow_mut().take().expect("host menu")
+        };
+        assert_eq!(menu.row, "Drawn Tile");
+        let actions = |items: &[MenuItem]| -> Vec<(MenuAction, String)> {
+            items
+                .iter()
+                .filter_map(|item| match item {
+                    MenuItem::Action {
+                        action,
+                        label,
+                        enabled: true,
+                    } => Some((*action, label.clone())),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(
+            actions(&menu.items),
+            [
+                (MenuAction::Rename, "Rename".to_owned()),
+                (MenuAction::Duplicate, "Duplicate".to_owned()),
+                (MenuAction::Delete, "Delete".to_owned()),
+                (MenuAction::Extra(0), "New".to_owned()),
+            ]
+        );
+        let exports = menu
+            .items
+            .iter()
+            .find_map(|item| match item {
+                MenuItem::Submenu {
+                    label,
+                    enabled: true,
+                    items,
+                } if label == "Export to…" => Some(items),
+                _ => None,
+            })
+            .expect("export submenu");
+        assert_eq!(
+            actions(exports),
+            [
+                (
+                    MenuAction::Extra(PatternExport::Pat as u32),
+                    PatternExport::Pat.label().to_owned()
+                ),
+                (
+                    MenuAction::Extra(PatternExport::Svg as u32),
+                    PatternExport::Svg.label().to_owned()
+                ),
+                (
+                    MenuAction::Extra(PatternExport::Dwg as u32),
+                    PatternExport::Dwg.label().to_owned()
+                ),
+            ]
+        );
+        assert!(reply_to_pattern_menu(
+            &ctx,
+            menu.id(),
+            Some(MenuAction::Rename)
+        ));
+        assert!(!spatial_ui_kit::style_list::rename_is_open(
+            &ctx,
+            crate::ui::list::RENAME_KEY
+        ));
+        frame(vec![]);
+        assert!(spatial_ui_kit::style_list::rename_is_open(
+            &ctx,
+            crate::ui::list::RENAME_KEY
+        ));
+        frame(vec![key_event(egui::Key::Escape, true)]);
+        assert!(host.renames.borrow().is_empty());
+
+        // Leaving the rename returns the row to its usual action menu.
+        frame(vec![]);
+        let (out, _) = frame(vec![]);
+        let at = owned_row(&out);
+        frame(vec![egui::Event::PointerMoved(at)]);
+        for pressed in [true, false] {
+            frame(vec![egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Secondary,
+                pressed,
+                modifiers: Default::default(),
+            }]);
+        }
+        let menu = host.menu.borrow_mut().take().unwrap();
+        assert!(reply_to_pattern_menu(
+            &ctx,
+            menu.id(),
+            Some(MenuAction::Extra(0))
+        ));
+        let (_, events) = frame(vec![]);
+        assert_eq!(events, [HatchEvent::Open(request_for(None, false))]);
+    }
+
+    #[test]
+    fn saved_pattern_rename_keeps_the_session_and_dirty_tile() {
+        for dirty in [false, true] {
+            let ctx = egui::Context::default();
+            let host = NativeListHost::default();
+            let mut library = library_with_tile();
+            let req = request_for(Some("Drawn Tile"), false);
+            let mut time = 0.0;
+            let mut frame = |library: &TestCatalog, request: &HatchEditorRequest, input| {
+                frame_with_host(&ctx, request, library, &mut time, input, &host)
+            };
+            for _ in 0..3 {
+                frame(&library, &req, vec![]);
+            }
+            if dirty {
+                edit_open_state(&ctx, |state| state.tile = PatternTile::new_square(32.0));
+            }
+            let before = state(&ctx);
+            assert_eq!(before.is_dirty(), dirty);
+            frame(
+                &library,
+                &req,
+                vec![egui::Event::PointerMoved(egui::pos2(60.0, 200.0))],
+            );
+            for name in ["Taken", "Renamed pattern"] {
+                frame(&library, &req, vec![key_event(egui::Key::F2, true)]);
+                frame(&library, &req, vec![key_event(egui::Key::F2, false)]);
+                assert!(spatial_ui_kit::style_list::rename_is_open(
+                    &ctx,
+                    crate::ui::list::RENAME_KEY
+                ));
+                frame(&library, &req, vec![egui::Event::Text(name.into())]);
+                let (_, mut events) =
+                    frame(&library, &req, vec![key_event(egui::Key::Enter, true)]);
+                let (out, after) = frame(&library, &req, vec![key_event(egui::Key::Enter, false)]);
+                events.extend(after);
+                if name == "Taken" {
+                    assert!(events.is_empty());
+                    assert!(visible_text(&out).contains("The host found a name clash"));
+                    assert_eq!(state(&ctx).name, "Drawn Tile");
+                    assert!(spatial_ui_kit::style_list::rename_is_open(
+                        &ctx,
+                        crate::ui::list::RENAME_KEY
+                    ));
+                    frame(&library, &req, vec![key_event(egui::Key::Escape, true)]);
+                    frame(&library, &req, vec![key_event(egui::Key::Escape, false)]);
+                    frame(&library, &req, vec![]);
+                } else {
+                    assert_eq!(
+                        events,
+                        [HatchEvent::Renamed {
+                            old: "Drawn Tile".into(),
+                            new: name.into()
+                        }]
+                    );
+                    assert_eq!(state(&ctx).name, name);
+                }
+            }
+            assert_eq!(host.renames.borrow().len(), 2);
+            library.patterns[0].name = "Renamed pattern".into();
+            for request in [&req, &request_for(Some("Renamed pattern"), false)] {
+                let (_, events) = frame(&library, request, vec![]);
+                assert!(events.is_empty());
+                let current = state(&ctx);
+                assert_eq!(current.session_id(), before.session_id());
+                assert_eq!(current.document_name.as_deref(), Some("Renamed pattern"));
+                assert_eq!(current.tile, before.tile);
+                assert_eq!(current.is_dirty(), dirty);
+            }
+        }
     }
 
     /// A draft cannot take another pattern's name (any case), or none: the editor

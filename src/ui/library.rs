@@ -292,7 +292,7 @@ impl LibraryTree<'_> {
                 label,
                 count: Some(count),
                 open: Some(self.state.open(path, self.query)),
-                strong: path.is_empty(),
+                strong: true,
                 selectable: true,
                 selected,
             },
@@ -345,7 +345,8 @@ impl LibraryTree<'_> {
                             patterns,
                             self.mode,
                             self.scale,
-                            paint_picture,
+                            true,
+                            paint_picture_at_height,
                             |name| pattern_selected(self.state, path, name),
                             |rect| children.push(rect),
                         )
@@ -382,7 +383,8 @@ pub(super) fn drawing_section(
         }),
         mode,
         scale,
-        |ui, rect, data| {
+        false,
+        |ui, rect, data, _| {
             super::drawing_patterns::paint_picture(
                 ui.painter(),
                 rect,
@@ -405,7 +407,8 @@ fn sidebar_patterns<'a>(
     patterns: impl Iterator<Item = Card<'a>>,
     mode: StyleListMode,
     scale: f32,
-    paint: impl Fn(&Ui, Rect, &FillPatternDefData),
+    share_scale: bool,
+    paint: impl Fn(&Ui, Rect, &FillPatternDefData, Option<f64>),
     selected: impl Fn(&str) -> bool,
     mut child_rect: impl FnMut(Rect),
 ) -> Option<String> {
@@ -413,7 +416,12 @@ fn sidebar_patterns<'a>(
     if mode == StyleListMode::Thumbnails {
         ui.spacing_mut().item_spacing.y = 0.0;
         let grid = WideTiles::new(ui, scale, PICTURE_HEIGHT);
-        let mut patterns = patterns.enumerate().peekable();
+        let patterns: Vec<_> = patterns.collect();
+        let fit = share_scale.then(|| {
+            let size = grid.picture_rect(grid.cell_rect(Rect::ZERO, 0)).size();
+            grid_heights(ui, size, patterns.iter().map(|card| card.data))
+        });
+        let mut patterns = patterns.into_iter().enumerate().peekable();
         while patterns.peek().is_some() {
             let band = grid.allocate_row(ui);
             child_rect(band);
@@ -437,8 +445,9 @@ fn sidebar_patterns<'a>(
                         card.title,
                     )
                 });
+                let height = fit.as_ref().and_then(|heights| heights[index]);
                 grid.paint_picture(ui, cell, on || response.hovered(), |ui, rect| {
-                    paint(ui, rect, card.data)
+                    paint(ui, rect, card.data, height)
                 });
                 let _ = grid.paint_caption(ui, cell, card.title, 0.0);
                 if response.hover_hint(name).clicked() {
@@ -528,6 +537,28 @@ fn draw_card(
         .then(|| pattern.data.name.clone())
 }
 
+fn draw_gallery_row(
+    ui: &mut Ui,
+    row: &[(FolderPath, &LibraryPattern)],
+    fits: &[Option<f64>],
+    width: f32,
+    height: f32,
+    paint: impl Fn(&Ui, Rect, &FillPatternDefData, Option<f64>),
+) -> Option<Selection> {
+    ui.horizontal_top(|ui| {
+        let mut picked = None;
+        for ((folder, pattern), &fit) in row.iter().zip(fits) {
+            if let Some(name) = draw_card(ui, pattern, width, height, |ui, rect, entry| {
+                paint(ui, rect, entry, fit)
+            }) {
+                picked = Some(Selection::Pattern(folder.clone(), name));
+            }
+        }
+        picked
+    })
+    .inner
+}
+
 fn gallery<'a>(folder: &'a LibraryFolder, path: &mut FolderPath, out: &mut Vec<(FolderPath, &'a LibraryPattern)>) {
     out.extend(folder.patterns.iter().map(|pattern| (path.clone(), pattern)));
     for child in &folder.folders {
@@ -581,19 +612,18 @@ pub(super) fn show_view(
                     let gap = ui.spacing().item_spacing.x;
                     let (columns, width, height) = gallery_columns(ui.available_width(), gap, scale);
                     let mut action = None;
-                    for row in items.chunks(columns) {
-                        ui.horizontal(|ui| {
-                            for (folder, pattern) in row {
-                                if let Some(name) =
-                                    draw_card(ui, pattern, width, height, paint_picture)
-                                {
-                                    action = Some(ViewAction::Select(Selection::Pattern(
-                                        folder.clone(),
-                                        name,
-                                    )));
-                                }
-                            }
-                        });
+                    let sample_size = egui::vec2(width - 6.0 * scale, height - 3.0 * scale);
+                    let fits = grid_heights(
+                        ui,
+                        sample_size,
+                        items.iter().map(|(_, pattern)| &pattern.data),
+                    );
+                    for (row, fits) in items.chunks(columns).zip(fits.chunks(columns)) {
+                        if let Some(pick) =
+                            draw_gallery_row(ui, row, fits, width, height, paint_picture_at_height)
+                        {
+                            action = Some(ViewAction::Select(pick));
+                        }
                     }
                     action
                 })
@@ -684,6 +714,10 @@ fn detail(
 
 
 pub(super) fn paint_picture(ui: &Ui, rect: Rect, entry: &FillPatternDefData) {
+    paint_picture_at_height(ui, rect, entry, None);
+}
+
+fn paint_picture_at_height(ui: &Ui, rect: Rect, entry: &FillPatternDefData, height: Option<f64>) {
     if !rect.is_positive() || !ui.is_rect_visible(rect) {
         return;
     }
@@ -694,13 +728,9 @@ pub(super) fn paint_picture(ui: &Ui, rect: Rect, entry: &FillPatternDefData) {
     let key = TileKey {
         checksum: entry.content_checksum(),
         size: [view.size.x.to_bits(), view.size.y.to_bits()],
+        grid_height: height.map(f64::to_bits),
     };
-    let id = tile_cache_id(ui.ctx());
-    let cache: Arc<Mutex<Pictures>> = ui.data_mut(|data| {
-        let cache = data.get_temp(id).unwrap_or_default();
-        data.insert_temp(id, Arc::clone(&cache));
-        cache
-    });
+    let cache = tile_cache(ui);
     let mut cache = cache.lock().expect("picture cache");
     let frame = ui.ctx().cumulative_frame_nr();
     let picture = cache.draw_tile(key, frame, view, || entry.def.clone());
@@ -710,6 +740,15 @@ pub(super) fn paint_picture(ui: &Ui, rect: Rect, entry: &FillPatternDefData) {
             paint_segments(ui, rect, segments, view, view);
         }
     }
+}
+
+fn tile_cache(ui: &Ui) -> Arc<Mutex<Pictures>> {
+    let id = tile_cache_id(ui.ctx());
+    ui.data_mut(|data| {
+        let cache = data.get_temp(id).unwrap_or_default();
+        data.insert_temp(id, Arc::clone(&cache));
+        cache
+    })
 }
 
 fn tile_cache_id(ctx: &egui::Context) -> egui::Id {
@@ -722,9 +761,24 @@ pub(super) fn finish_tile_pictures(ui: &Ui) {
     let Some(cache) = cache else { return };
     let mut cache = cache.lock().expect("picture cache");
     let frame = ui.ctx().cumulative_frame_nr();
-    cache.submit_waiting(frame, 128, CACHE_SEGMENTS - 2 * DETAIL_CEILING, TILE_CEILING, |def, view| {
-        queue_picture(ui, def, view, TILE_BUDGET, TILE_CEILING, 0.0, Arc::default())
-    });
+    cache.submit_waiting(
+        frame,
+        128,
+        CACHE_SEGMENTS - 2 * DETAIL_CEILING,
+        TILE_CEILING,
+        |key, def, view| {
+            queue_picture(
+                ui,
+                def,
+                view,
+                TILE_BUDGET,
+                TILE_CEILING,
+                0.0,
+                Arc::default(),
+                key.grid_height.map(f64::from_bits),
+            )
+        },
+    );
 }
 
 const TILE_BUDGET: usize = 6_000;
@@ -758,11 +812,94 @@ impl PictureView {
 struct TileKey {
     checksum: u64,
     size: [u32; 2],
+    grid_height: Option<u64>,
+}
+
+#[derive(Clone, Copy)]
+struct GridFit {
+    height: f64,
+    min_height: f64,
+    max_height: f64,
+}
+
+impl GridFit {
+    fn estimate(entry: &FillPatternDefData, size: Vec2) -> Self {
+        let geometry = super::thumbnail::LibraryGeometry::new(&entry.def);
+        let spacing = geometry.widest_spacing();
+        let max_height = continuous_height_cap(&entry.def, size);
+        let normal = (5.0 * spacing).min(max_height);
+        let motif = geometry.motif_height(f64::from(size.x) / f64::from(size.y));
+        let height = match motif {
+            Some(motif) if normal < motif * (2.0 / 3.0) => motif.min(max_height),
+            _ => normal,
+        };
+        let min_height = motif
+            .map_or(2.0 * spacing, |motif| motif * (2.0 / 3.0))
+            .min(height);
+        Self {
+            height,
+            min_height,
+            max_height,
+        }
+    }
+
+    fn share(self, height: f64) -> bool {
+        height >= self.min_height.max(self.height / 2.0)
+            && height <= self.max_height.min(self.height * 2.0)
+    }
+}
+
+fn grid_heights<'a>(
+    ui: &Ui,
+    size: Vec2,
+    entries: impl Iterator<Item = &'a FillPatternDefData>,
+) -> Vec<Option<f64>> {
+    let cache = tile_cache(ui);
+    let mut cache = cache.lock().expect("picture cache");
+    // Zooming the window can produce many different cell sizes. Bound the
+    // estimate cache separately from the worker's rendered segment cache.
+    if cache.fits.len() >= 2048 {
+        cache.fits.clear();
+    }
+    let own: Vec<_> = entries
+        .map(|entry| {
+            if entry.is_solid() || entry.def.lines.is_empty() || size.x <= 0.0 || size.y <= 0.0 {
+                return None;
+            }
+            let key = TileKey {
+                checksum: entry.content_checksum(),
+                size: [size.x.to_bits(), size.y.to_bits()],
+                grid_height: None,
+            };
+            Some(
+                *cache
+                    .fits
+                    .entry(key)
+                    .or_insert_with(|| GridFit::estimate(entry, size)),
+            )
+        })
+        .collect();
+    drop(cache);
+    shared_heights(own)
+}
+
+fn shared_heights(own: Vec<Option<GridFit>>) -> Vec<Option<f64>> {
+    let mut heights: Vec<_> = own.iter().flatten().map(|fit| fit.height).collect();
+    if heights.is_empty() {
+        return vec![None; own.len()];
+    }
+    heights.sort_unstable_by(f64::total_cmp);
+    let middle = heights.len() / 2;
+    let median = (heights[(heights.len() - 1) / 2] + heights[middle]) / 2.0;
+    own.into_iter()
+        .map(|fit| fit.filter(|fit| fit.share(median)).map(|_| median))
+        .collect()
 }
 
 #[derive(Default)]
 struct Pictures {
     entries: HashMap<TileKey, (Picture, u64)>,
+    fits: HashMap<TileKey, GridFit>,
     active: Option<TileKey>,
     waiting: Option<(TileKey, PictureView, crate::model::fill::FillPatternDef)>,
 }
@@ -793,11 +930,11 @@ impl Pictures {
         max_count: usize,
         max_segments: usize,
         reserve: usize,
-        submit: impl FnOnce(crate::model::fill::FillPatternDef, PictureView) -> Option<Picture>,
+        submit: impl FnOnce(TileKey, crate::model::fill::FillPatternDef, PictureView) -> Option<Picture>,
     ) {
         let Some((key, view, definition)) = self.waiting.take() else { return };
         if self.make_room(frame, max_count, max_segments, reserve) {
-            if let Some(picture) = submit(definition, view) {
+            if let Some(picture) = submit(key, definition, view) {
                 self.entries.insert(key, (picture, frame));
                 self.active = Some(key);
             }
@@ -919,9 +1056,19 @@ fn paint_detail_picture(ui: &Ui, rect: Rect, entry: &FillPatternDefData, camera:
     let base = pictures.base_for(TileKey {
         checksum: key.checksum,
         size: [view.size.x.to_bits(), view.size.y.to_bits()],
+        grid_height: None,
     });
     let finished = pictures.update(key, || {
-        queue_picture(ui, entry.def.clone(), view, DETAIL_BUDGET, DETAIL_CEILING, 0.35, base)
+        queue_picture(
+            ui,
+            entry.def.clone(),
+            view,
+            DETAIL_BUDGET,
+            DETAIL_CEILING,
+            0.35,
+            base,
+            None,
+        )
     });
     ui.data_mut(|data| data.insert_temp(id, pictures));
     if let Some((previous, picture)) = finished {
@@ -996,13 +1143,12 @@ fn queue_picture(
     ceiling: usize,
     margin: f32,
     base: Arc<OnceLock<f64>>,
+    grid_height: Option<f64>,
 ) -> Option<Picture> {
     let picture = Arc::new(OnceLock::new());
-    let job = viewport_picture_job(
-        ui,
-        picture.clone(),
-        move || build_picture_at_scale(&def, view, budget, ceiling, margin, &base),
-    );
+    let job = viewport_picture_job(ui, picture.clone(), move || {
+        build_picture_with_grid(&def, view, budget, ceiling, margin, &base, grid_height)
+    });
     match worker().try_send(job) {
         Ok(()) => Some(picture),
         Err(mpsc::TrySendError::Full(_)) => {
@@ -1027,6 +1173,7 @@ fn build_picture(
     build_picture_at_scale(def, view, budget, ceiling, margin_fraction, &OnceLock::new())
 }
 
+#[cfg(test)]
 fn build_picture_at_scale(
     def: &crate::model::fill::FillPatternDef,
     view: PictureView,
@@ -1034,6 +1181,33 @@ fn build_picture_at_scale(
     ceiling: usize,
     margin_fraction: f32,
     base: &OnceLock<f64>,
+) -> Segments {
+    build_picture_with_grid(def, view, budget, ceiling, margin_fraction, base, None)
+}
+
+fn continuous_height_cap(def: &crate::model::fill::FillPatternDef, size: Vec2) -> f64 {
+    // Leave at least five points between continuous lines, even if the
+    // sparse joints repeat much farther apart than the boards they cross.
+    def.lines
+        .iter()
+        .filter(|line| line.dash_lengths.is_empty())
+        .filter_map(|line| {
+            let (sin, cos) = line.angle.sin_cos();
+            let spacing = (line.offset.y() * cos - line.offset.x() * sin).abs();
+            (spacing.is_finite() && spacing > 1e-9).then_some(spacing)
+        })
+        .fold(f64::INFINITY, f64::min)
+        * (f64::from(size.y) / 5.0)
+}
+
+fn build_picture_with_grid(
+    def: &crate::model::fill::FillPatternDef,
+    view: PictureView,
+    budget: usize,
+    ceiling: usize,
+    margin_fraction: f32,
+    base: &OnceLock<f64>,
+    grid_height: Option<f64>,
 ) -> Segments {
     let geometry = super::thumbnail::LibraryGeometry::new(def);
     let size = view.size;
@@ -1053,18 +1227,34 @@ fn build_picture_at_scale(
         let window = [f64::from(extent.x) / scale, f64::from(extent.y) / scale];
         (scale, corner, window)
     };
+    let project_segments = |segments: Vec<(Coordinate, Coordinate)>, points_per_mm: f64| {
+        let project = |p: Coordinate| {
+            egui::Pos2::ZERO
+                + origin
+                + egui::vec2(
+                    (p.x() * points_per_mm) as f32,
+                    -(p.y() * points_per_mm) as f32,
+                )
+        };
+        segments
+            .into_iter()
+            .map(|(a, b)| [project(a), project(b)])
+            .collect()
+    };
+    if let Some(height) = grid_height {
+        let (scale, corner, window) = window_at(view.camera, height, margin_fraction);
+        // A fit estimate avoids generating pictures for all of the off-screen
+        // cards. The worker still checks the real segment budget for this one.
+        if let Some(segments) = geometry.segments(corner, window, 1.5 / scale, target) {
+            if !segments.is_empty() {
+                return project_segments(segments, scale);
+            }
+        }
+    }
     let mut neutral_segments = None;
     let neutral = Camera::default();
     let height = *base.get_or_init(|| {
-        // Sparse joints can repeat much farther apart than the continuous
-        // boards they cross. Leave enough screen room to see those boards.
-        let max_height = def.lines.iter().filter(|line| line.dash_lengths.is_empty())
-            .filter_map(|line| {
-                let (sin, cos) = line.angle.sin_cos();
-                let spacing = (line.offset.y() * cos - line.offset.x() * sin).abs();
-                (spacing.is_finite() && spacing > 1e-9).then_some(spacing)
-            })
-            .fold(f64::INFINITY, f64::min) * (f64::from(size.y) / 5.0);
+        let max_height = continuous_height_cap(def, size);
         let mut previous_height = geometry.widest_spacing().min(max_height);
         let mut tested = None;
         for repeats in [5.0, 4.0, 3.0, 2.0, 1.0] {
@@ -1112,14 +1302,7 @@ fn build_picture_at_scale(
         }
         geometry.whole_families(visible_corner, visible_window, dot, ceiling)
     });
-    let project = |p: Coordinate| {
-        egui::Pos2::ZERO
-            + origin
-            + egui::vec2((p.x() * points_per_mm) as f32, -(p.y() * points_per_mm) as f32)
-    };
-    segments.into_iter()
-        .map(|(a, b)| [project(a), project(b)])
-        .collect()
+    project_segments(segments, points_per_mm)
 }
 
 
@@ -1171,6 +1354,160 @@ mod tests {
                 assert!(columns as f32 * card_width + (columns - 1) as f32 * gap <= width + 0.001);
             }
             assert!(gallery_columns(3072.0, gap, scale).0 > 3);
+        }
+    }
+
+    #[test]
+    fn folder_labels_use_the_same_bright_ink_as_the_library_heading() {
+        let ctx = egui::Context::default();
+        let folders = [folder("Brick", &["Sample"], vec![])];
+        let out = spatial_ui_kit::layout_output(ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.visuals_mut().widgets.inactive.fg_stroke.color = egui::Color32::GRAY;
+            ui.visuals_mut().widgets.noninteractive.fg_stroke.color = egui::Color32::GRAY;
+            ui.visuals_mut().widgets.active.fg_stroke.color = egui::Color32::WHITE;
+            assert_ne!(ui.visuals().text_color(), ui.visuals().strong_text_color());
+            section(
+                ui,
+                &mut State::default(),
+                &folders,
+                &Query::new(""),
+                StyleListMode::List,
+                1.0,
+            );
+        }));
+        let color = |label| {
+            out.shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.text() == label => {
+                        Some(text.galley.job.sections[0].format.color)
+                    }
+                    _ => None,
+                })
+                .unwrap()
+        };
+        assert_eq!(color("Brick"), color("Library"));
+    }
+
+    #[test]
+    fn the_grid_shares_physical_scale_and_keeps_dense_and_sparse_outliers() {
+        let ctx = egui::Context::default();
+        let spacings = [2.0, 2.5, 3.0, 0.01, 20.0];
+        let patterns: Vec<_> = spacings
+            .iter()
+            .map(|&spacing| {
+                let mut pattern = entry("Sample");
+                pattern.def.lines.push(crate::model::fill::FillPatternLine {
+                    angle: 0.0,
+                    origin: Coordinate::new(0.0, 0.0),
+                    offset: Coordinate::new(0.0, spacing),
+                    dash_lengths: Vec::new(),
+                });
+                pattern
+            })
+            .collect();
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            for size in [egui::vec2(85.0, 52.0), egui::vec2(222.0, 111.0)] {
+                let heights = grid_heights(ui, size, patterns.iter());
+                assert_eq!(heights, [Some(12.5), Some(12.5), Some(12.5), None, None]);
+                let view = PictureView {
+                    size,
+                    camera: Camera::default(),
+                };
+                for ((pattern, fit), spacing) in patterns.iter().zip(heights).zip(spacings) {
+                    let own = OnceLock::new();
+                    let picture = build_picture_with_grid(
+                        &pattern.def,
+                        view,
+                        TILE_BUDGET,
+                        TILE_CEILING,
+                        0.0,
+                        &own,
+                        fit,
+                    );
+                    assert!(picture.len() >= 3);
+                    let gap = (picture[1][0].y - picture[0][0].y).abs();
+                    let real_height = fit.unwrap_or_else(|| *own.get().unwrap());
+                    assert!(
+                        (f64::from(gap) / spacing - f64::from(size.y) / real_height).abs() < 0.01
+                    );
+                }
+            }
+        })
+        .drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn a_grid_fit_that_exceeds_the_segment_budget_uses_the_own_fit() {
+        let def = crate::model::fill::FillPatternDef {
+            lines: vec![crate::model::fill::FillPatternLine {
+                angle: 0.0,
+                origin: Coordinate::new(0.0, 0.0),
+                offset: Coordinate::new(0.0, 1.0),
+                dash_lengths: Vec::new(),
+            }],
+        };
+        let view = PictureView {
+            size: Vec2::splat(100.0),
+            camera: Camera::default(),
+        };
+        let reference = build_picture_at_scale(&def, view, 5, 5, 0.0, &OnceLock::new());
+        let grid = build_picture_with_grid(&def, view, 5, 5, 0.0, &OnceLock::new(), Some(20.0));
+        assert!(!reference.is_empty());
+        assert_eq!(grid, reference);
+    }
+
+    #[test]
+    fn a_partly_visible_gallery_draws_and_picks_each_card_in_the_row() {
+        let ctx = egui::Context::default();
+        let patterns = [pattern("First"), pattern("Second"), pattern("Third")];
+        let row: Vec<_> = patterns
+            .iter()
+            .map(|pattern| (vec!["Folder".into()], pattern))
+            .collect();
+        let mut time = 0.0;
+        let mut frame = |events| {
+            time += 0.1;
+            let painted = std::cell::RefCell::new(Vec::new());
+            let mut picked = None;
+            ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    time: Some(time),
+                    ..Default::default()
+                },
+                |ui| {
+                    let at = ui.next_widget_position();
+                    ui.set_clip_rect(Rect::from_min_size(at, egui::vec2(380.0, 20.0)));
+                    ui.set_width(380.0);
+                    picked =
+                        draw_gallery_row(ui, &row, &[None; 3], 115.0, 114.0, |_, rect, data, _| {
+                            painted.borrow_mut().push((data.name.clone(), rect));
+                        });
+                },
+            )
+            .drop_without_applying_deltas();
+            (painted.into_inner(), picked)
+        };
+        let (painted, _) = frame(vec![]);
+        assert_eq!(painted.len(), 3);
+        for (name, rect) in painted {
+            let at = egui::pos2(rect.center().x, rect.top() + 5.0);
+            frame(vec![egui::Event::PointerMoved(at)]);
+            for pressed in [true, false] {
+                let (_, picked) = frame(vec![egui::Event::PointerButton {
+                    pos: at,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Default::default(),
+                }]);
+                if !pressed {
+                    assert_eq!(
+                        picked,
+                        Some(Selection::Pattern(vec!["Folder".into()], name.clone()))
+                    );
+                }
+            }
         }
     }
 
@@ -1465,7 +1802,8 @@ mod tests {
                     }),
                     mode,
                     1.0,
-                    |_, rect, _| pictures.borrow_mut().push(rect),
+                    false,
+                    |_, rect, _, _| pictures.borrow_mut().push(rect),
                     |_| false,
                     |rect| children.push(rect),
                 );
@@ -1524,7 +1862,8 @@ mod tests {
                         }),
                         StyleListMode::Thumbnails,
                         1.0,
-                        |_, rect, data| pictures.borrow_mut().push((data.name.clone(), rect)),
+                        false,
+                        |_, rect, data, _| pictures.borrow_mut().push((data.name.clone(), rect)),
                         |_| false,
                         |_| {},
                     );
@@ -2382,7 +2721,11 @@ mod tests {
     #[test]
     fn tile_cache_caps_segments_and_reserves_room_for_pending_pictures() {
         let mut cache = Pictures::default();
-        let old = TileKey { checksum: 1, size: [1, 1] };
+        let old = TileKey {
+            checksum: 1,
+            size: [1, 1],
+            grid_height: None,
+        };
         let newer = TileKey { checksum: 2, ..old };
         let pending = TileKey { checksum: 3, ..old };
         let completed = || Arc::new(OnceLock::from(Some(vec![[egui::Pos2::ZERO; 2]; 100])));
@@ -2404,15 +2747,22 @@ mod tests {
     fn a_gallery_with_more_visible_tiles_than_capacity_stops_submitting_jobs() {
         use crate::model::fill::FillPatternDef;
         let mut cache = Pictures::default();
-        let view = PictureView { size: Vec2::splat(100.0), camera: Camera::default() };
-        let key = |checksum| TileKey { checksum, size: [100.0_f32.to_bits(); 2] };
+        let view = PictureView {
+            size: Vec2::splat(100.0),
+            camera: Camera::default(),
+        };
+        let key = |checksum| TileKey {
+            checksum,
+            size: [100.0_f32.to_bits(); 2],
+            grid_height: None,
+        };
         let mut jobs = 0;
         for frame in 0..8 {
             // Missing pictures can occur before the visible cache hits.
             for tile in (0..6).rev() {
                 let _ = cache.draw_tile(key(tile), frame, view, || FillPatternDef { lines: Vec::new() });
             }
-            cache.submit_waiting(frame, 128, 40, 20, |_, _| {
+            cache.submit_waiting(frame, 128, 40, 20, |_, _, _| {
                 jobs += 1;
                 Some(Arc::new(OnceLock::from(Some(vec![[egui::Pos2::ZERO; 2]; 20]))))
             });
@@ -2423,7 +2773,7 @@ mod tests {
         assert!(!cache.busy());
         // Once those two pictures scroll out, the newly visible tiles can load.
         let _ = cache.draw_tile(key(1), 8, view, || FillPatternDef { lines: Vec::new() });
-        cache.submit_waiting(8, 128, 40, 20, |_, _| {
+        cache.submit_waiting(8, 128, 40, 20, |_, _, _| {
             jobs += 1;
             Some(Arc::new(OnceLock::from(Some(vec![[egui::Pos2::ZERO; 2]; 20]))))
         });

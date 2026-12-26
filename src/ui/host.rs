@@ -16,6 +16,9 @@ use egui::{Color32, Context, Painter, Rect, Ui};
 use spatial_ui_kit::mini_ribbon::MiniRibbonTheme;
 use std::path::PathBuf;
 
+/// The menu request, reply token, and items used by an optional native menu.
+pub use spatial_ui_kit::style_list::{MenuAction, MenuItem, MenuRequest, MenuRequestId};
+
 /// What the editor should open on. `editing: None` starts a new tile.
 #[derive(Clone, Debug, PartialEq)]
 pub struct HatchEditorRequest {
@@ -80,6 +83,14 @@ pub enum HatchEvent {
     Delete {
         /// The pattern to remove, matched by name.
         name: String,
+    },
+    /// A saved pattern has already been renamed by the host. Update any open
+    /// request or UI selection that still refers to the old name.
+    Renamed {
+        /// The previous name.
+        old: String,
+        /// The saved name.
+        new: String,
     },
     /// The person clicked one of the open drawing's patterns to look at it
     /// (see `PatternCatalog::drawing_patterns`). A host that reads a pattern's
@@ -285,6 +296,25 @@ fn plain_caps<const N: usize>(
 /// describe a host with no special art, no reference checks and no DWG
 /// export, which is also what a host gets until it opts in.
 pub trait HatchHost {
+    /// Queues a native right-click menu and returns true if the host will
+    /// show it. Return promptly, then send the choice with
+    /// [`super::list::reply_to_pattern_menu`]. The default uses the kit menu.
+    fn show_pattern_menu(&self, _request: &MenuRequest) -> bool {
+        false
+    }
+
+    /// Whether a saved My Patterns entry can be renamed in place.
+    fn can_rename_pattern(&self, _name: &str) -> bool {
+        false
+    }
+
+    /// Validates and saves a rename, including any file backup the host needs.
+    /// Return the reason on failure. On success publish the updated name in
+    /// the next catalog snapshot and handle [`HatchEvent::Renamed`] to follow it.
+    fn rename_pattern(&self, _old: &str, _new: &str) -> Result<(), String> {
+        Err("This pattern cannot be renamed".into())
+    }
+
     /// The colors to paint with, for the current light or dark palette.
     fn theme(&self) -> HatchTheme;
 
