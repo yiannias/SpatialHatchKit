@@ -4,8 +4,11 @@ use crate::model::Coordinate;
 use crate::model::catalog::{FillPatternDefData, LibraryFolder, LibraryPattern, PatternCatalog};
 use egui::{Rect, Sense, Ui, Vec2};
 use spatial_ui_kit::manager_window::{self, ManagerBody};
-use spatial_ui_kit::navigation::{TreeRow, TreeRowResponse, paint_tree_guides, tree_row};
+use spatial_ui_kit::navigation::{
+    TREE_ARROW_SLOT, TreeRow, TreeRowResponse, paint_tree_guides, tree_row, tree_row_indented,
+};
 use spatial_ui_kit::sketch::StyleListMode;
+use spatial_ui_kit::style_list::wide_tiles::WideTiles;
 use spatial_ui_kit::tooltips::ResponseTooltipExt;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
@@ -101,6 +104,22 @@ impl Query {
             || folder.folders.iter().any(|child| self.folder(child))
     }
 
+    fn count(&self, folder: &LibraryFolder) -> usize {
+        if !self.active() {
+            return pattern_count(folder);
+        }
+        folder
+            .patterns
+            .iter()
+            .filter(|pattern| self.pattern(pattern))
+            .count()
+            + folder
+                .folders
+                .iter()
+                .map(|child| self.count(child))
+                .sum::<usize>()
+    }
+
     pub(super) fn empty_message(&self, raw: &str, any_match: bool) -> Option<String> {
         (self.active() && !any_match).then(|| format!("Nothing matches “{}”.", raw.trim()))
     }
@@ -165,6 +184,8 @@ impl State {
 }
 
 const TREE_INDENT: f32 = 16.0;
+const PICTURE_INDENT: f32 = 44.0;
+const GUIDE_GAP: f32 = 3.0;
 pub(super) const PICTURE_HEIGHT: f32 = 52.0;
 
 /// Each source takes the same heading and a short divider.
@@ -218,23 +239,36 @@ pub(super) fn section(
         ui,
         &path,
         "Library",
-        folders.iter().map(pattern_count).sum(),
+        folders.iter().map(|folder| query.count(folder)).sum(),
     );
     if tree.state.open(&path, query) {
-        let children = indented(ui, scale, |ui| {
-            folders
-                .iter()
-                .filter_map(|folder| tree.folder(ui, folder, &mut path))
-                .collect::<Vec<_>>()
-        });
+        let children: Vec<_> = folders
+            .iter()
+            .filter_map(|folder| tree.folder(ui, folder, &mut path))
+            .collect();
         paint_tree_guides(ui, root, &children);
     }
     tree.clicked
 }
 
-pub(super) fn indented<R>(ui: &mut Ui, scale: f32, draw: impl FnOnce(&mut Ui) -> R) -> R {
+/// Gives pattern names room after the parent's arrow slot and puts the tiles
+/// at the same left edge until a deep branch needs more room for its guide.
+pub(super) fn pattern_rows<R>(
+    ui: &mut Ui,
+    scale: f32,
+    mode: StyleListMode,
+    depth: usize,
+    draw: impl FnOnce(&mut Ui) -> R,
+) -> R {
+    let parent_indent = depth as f32 * TREE_INDENT;
+    let indent = match mode {
+        StyleListMode::Thumbnails => {
+            PICTURE_INDENT.max(parent_indent + TREE_ARROW_SLOT / 2.0 + GUIDE_GAP)
+        }
+        StyleListMode::List => parent_indent + TREE_INDENT + TREE_ARROW_SLOT,
+    };
     let mut area = ui.available_rect_before_wrap();
-    area.min.x = (area.left() + TREE_INDENT * scale).min(area.right());
+    area.min.x = (area.left() + indent * scale).min(area.right());
     ui.scope_builder(egui::UiBuilder::new().max_rect(area), draw)
         .inner
 }
@@ -251,7 +285,8 @@ impl LibraryTree<'_> {
     fn folder_row(&mut self, ui: &mut Ui, path: &[String], label: &str, count: usize) -> Rect {
         let selected =
             matches!(&self.state.selection, Some(Selection::Folder(p)) if p.as_slice() == path);
-        let row = tree_row(
+        let indent = path.len() as f32 * TREE_INDENT;
+        let row = tree_row_indented(
             ui,
             TreeRow {
                 label,
@@ -262,6 +297,7 @@ impl LibraryTree<'_> {
                 selected,
             },
             self.scale,
+            indent,
         );
         if row.toggled && !self.query.active() {
             self.state.toggle(path, self.query);
@@ -270,7 +306,9 @@ impl LibraryTree<'_> {
         if row.clicked {
             self.clicked = Some(Selection::Folder(path.to_vec()));
         }
-        row.rect
+        let mut guide_rect = row.rect;
+        guide_rect.min.x = (guide_rect.left() + indent * self.scale).min(guide_rect.right());
+        guide_rect
     }
 
     fn folder(
@@ -279,20 +317,21 @@ impl LibraryTree<'_> {
         folder: &LibraryFolder,
         path: &mut FolderPath,
     ) -> Option<Rect> {
-        if !self.query.folder(folder) {
+        let count = self.query.count(folder);
+        if self.query.active() && count == 0 {
             return None;
         }
         path.push(folder.name.clone());
         let id = egui::Id::unique(path.as_slice());
         let rect = ui
             .push_id(id, |ui| {
-                let rect = self.folder_row(ui, path, &folder.name, pattern_count(folder));
+                let rect = self.folder_row(ui, path, &folder.name, count);
                 if self.state.open(path, self.query) {
-                    let children = indented(ui, self.scale, |ui| {
-                        let mut children = Vec::new();
-                        for child in &folder.folders {
-                            children.extend(self.folder(ui, child, path));
-                        }
+                    let mut children = Vec::new();
+                    for child in &folder.folders {
+                        children.extend(self.folder(ui, child, path));
+                    }
+                    let clicked = pattern_rows(ui, self.scale, self.mode, path.len(), |ui| {
                         let patterns = folder
                             .patterns
                             .iter()
@@ -300,9 +339,8 @@ impl LibraryTree<'_> {
                             .map(|pattern| Card {
                                 data: &pattern.data,
                                 title: &pattern.title,
-                                size: None,
                             });
-                        let clicked = sidebar_patterns(
+                        sidebar_patterns(
                             ui,
                             patterns,
                             self.mode,
@@ -310,12 +348,11 @@ impl LibraryTree<'_> {
                             paint_picture,
                             |name| pattern_selected(self.state, path, name),
                             |rect| children.push(rect),
-                        );
-                        if let Some(name) = clicked {
-                            self.clicked = Some(Selection::Pattern(path.clone(), name));
-                        }
-                        children
+                        )
                     });
+                    if let Some(name) = clicked {
+                        self.clicked = Some(Selection::Pattern(path.clone(), name));
+                    }
                     paint_tree_guides(ui, rect, &children);
                 }
                 rect
@@ -342,7 +379,6 @@ pub(super) fn drawing_section(
         patterns.iter().map(|&data| Card {
             data,
             title: &data.name,
-            size: None,
         }),
         mode,
         scale,
@@ -362,7 +398,6 @@ pub(super) fn drawing_section(
 struct Card<'a> {
     data: &'a FillPatternDefData,
     title: &'a str,
-    size: Option<&'a str>,
 }
 
 fn sidebar_patterns<'a>(
@@ -376,22 +411,40 @@ fn sidebar_patterns<'a>(
 ) -> Option<String> {
     let mut clicked = None;
     if mode == StyleListMode::Thumbnails {
-        let available = ui.available_width();
-        let columns = (available.floor() as usize).clamp(1, 3);
-        let width = (available / 3.0).max(1.0);
-        let mut patterns = patterns.peekable();
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let grid = WideTiles::new(ui, scale, PICTURE_HEIGHT);
+        let mut patterns = patterns.enumerate().peekable();
         while patterns.peek().is_some() {
-            let row = ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 0.0;
-                for card in patterns.by_ref().take(columns) {
-                    if let Some(name) =
-                        draw_card(ui, card, width, PICTURE_HEIGHT * scale, &selected, &paint)
-                    {
-                        clicked = Some(name);
-                    }
+            let band = grid.allocate_row(ui);
+            child_rect(band);
+            for (column, (index, card)) in patterns.by_ref().take(grid.columns()).enumerate() {
+                let cell = grid.cell_rect(band, column);
+                if !ui.is_rect_visible(cell) {
+                    continue;
                 }
-            });
-            child_rect(row.response.rect);
+                let response = ui.interact(
+                    cell,
+                    ui.scope_id().with(("pattern_card", index)),
+                    Sense::click(),
+                );
+                let name = &card.data.name;
+                let on = selected(name);
+                response.widget_info(|| {
+                    egui::WidgetInfo::selected(
+                        egui::Role::RadioButton,
+                        ui.is_enabled(),
+                        on,
+                        card.title,
+                    )
+                });
+                grid.paint_picture(ui, cell, on || response.hovered(), |ui, rect| {
+                    paint(ui, rect, card.data)
+                });
+                let _ = grid.paint_caption(ui, cell, card.title, 0.0);
+                if response.hover_hint(name).clicked() {
+                    clicked = Some(name.clone());
+                }
+            }
         }
     } else {
         let size = egui::vec2(ui.available_width(), manager_window::LIST_ROW * scale);
@@ -416,18 +469,14 @@ fn sidebar_patterns<'a>(
 
 fn draw_card(
     ui: &mut Ui,
-    card: Card<'_>,
+    pattern: &LibraryPattern,
     width: f32,
     picture_height: f32,
-    selected: &impl Fn(&str) -> bool,
     paint: impl FnOnce(&Ui, Rect, &FillPatternDefData),
 ) -> Option<String> {
     let scale = spatial_ui_kit::theme::current_text_scale(ui);
     let inset = 3.0 * scale;
-    let sidebar = card.size.is_none();
-    let caption_height = (if sidebar { 34.0 } else { 72.0 }) * scale;
-    let top_inset = if sidebar { inset } else { 0.0 };
-    let size = egui::vec2(width, picture_height + caption_height + top_inset);
+    let size = egui::vec2(width, picture_height + 72.0 * scale);
     let pending_rect = Rect::from_min_size(ui.next_widget_position(), size);
     if !ui.is_rect_visible(pending_rect) {
         ui.allocate_space(size);
@@ -437,57 +486,46 @@ fn draw_card(
     if !ui.is_rect_visible(rect) {
         return None;
     }
-    let on = selected(&card.data.name);
-    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, on, card.title));
-    if on || response.hovered() {
-        let fill = if on { ui.visuals().selection.bg_fill } else { ui.visuals().widgets.hovered.weak_bg_fill };
-        ui.painter().rect_filled(rect, 6.0, fill);
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::RadioButton, true, false, &pattern.title)
+    });
+    if response.hovered() {
+        ui.painter()
+            .rect_filled(rect, 6.0, ui.visuals().widgets.hovered.weak_bg_fill);
     }
     let mut picture = rect.shrink(inset);
-    if sidebar {
-        let side = (12.0 * scale).min((width - 1.0).max(0.0) / 2.0);
-        picture.min.x = rect.left() + side;
-        picture.max.x = rect.right() - side;
-    }
-    picture.max.y = rect.top() + top_inset + picture_height;
-    if !sidebar || picture.is_positive() {
-        ui.painter().rect_stroke(
-            picture,
-            4.0,
-            ui.visuals().widgets.noninteractive.bg_stroke,
-            egui::StrokeKind::Inside,
-        );
-    }
+    picture.max.y = rect.top() + picture_height;
+    ui.painter().rect_stroke(
+        picture,
+        4.0,
+        ui.visuals().widgets.noninteractive.bg_stroke,
+        egui::StrokeKind::Inside,
+    );
     if picture.is_positive() && ui.is_rect_visible(picture) {
-        paint(ui, picture, card.data);
+        paint(ui, picture, &pattern.data);
     }
-    let mut caption =
-        Rect::from_min_max(egui::pos2(picture.left(), picture.bottom() + 2.0), rect.max);
-    if sidebar {
-        caption.max.x = picture.right();
-    }
+    let caption = Rect::from_min_max(egui::pos2(picture.left(), picture.bottom() + 2.0), rect.max);
     let mut labels = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(caption)
             .layout(egui::Layout::top_down(egui::Align::Min)),
     );
     labels.set_clip_rect(caption.intersect(ui.clip_rect()));
-    let title = egui::Label::new(card.title).selectable(false);
-    if let Some(size) = card.size {
-        labels.add(title.wrap());
-        labels.add(egui::Label::new(egui::RichText::new(size).weak()).wrap().selectable(false));
-    } else {
-        let font = egui::FontId::proportional(12.0 * scale);
-        let ink = ui.visuals().text_color();
-        let mut job = egui::text::LayoutJob::simple_singleline(card.title.to_owned(), font, ink);
-        job.wrap.max_width = (caption.width() - inset).max(0.0);
-        job.wrap.max_rows = 2;
-        job.wrap.overflow_character = Some('…');
-        let galley = labels.painter().layout_job(job);
-        labels.painter().galley(caption.min, galley, ink);
-    }
-    let hint = card.size.map_or_else(|| card.data.name.clone(), |size| format!("{}\n{size}", card.title));
-    response.hover_hint(hint).clicked().then(|| card.data.name.clone())
+    labels.add(
+        egui::Label::new(pattern.title.as_str())
+            .wrap()
+            .selectable(false),
+    );
+    labels.add(
+        egui::Label::new(egui::RichText::new(pattern.size.as_str()).weak())
+            .wrap()
+            .selectable(false),
+    );
+    let hint = format!("{}\n{}", pattern.title, pattern.size);
+    response
+        .hover_hint(hint)
+        .clicked()
+        .then(|| pattern.data.name.clone())
 }
 
 fn gallery<'a>(folder: &'a LibraryFolder, path: &mut FolderPath, out: &mut Vec<(FolderPath, &'a LibraryPattern)>) {
@@ -546,9 +584,13 @@ pub(super) fn show_view(
                     for row in items.chunks(columns) {
                         ui.horizontal(|ui| {
                             for (folder, pattern) in row {
-                                let card = Card { data: &pattern.data, title: &pattern.title, size: Some(&pattern.size) };
-                                if let Some(name) = draw_card(ui, card, width, height, &|_| false, paint_picture) {
-                                    action = Some(ViewAction::Select(Selection::Pattern(folder.clone(), name)));
+                                if let Some(name) =
+                                    draw_card(ui, pattern, width, height, paint_picture)
+                                {
+                                    action = Some(ViewAction::Select(Selection::Pattern(
+                                        folder.clone(),
+                                        name,
+                                    )));
                                 }
                             }
                         });
@@ -1420,7 +1462,6 @@ mod tests {
                     samples.iter().map(|data| Card {
                         data,
                         title: &data.name,
-                        size: None,
                     }),
                     mode,
                     1.0,
@@ -1449,6 +1490,309 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn all_three_cards_in_a_twenty_point_slice_can_be_painted_and_picked() {
+        let ctx = egui::Context::default();
+        let samples = [
+            entry("First"),
+            entry("Second"),
+            entry("Third"),
+            entry("Hidden"),
+        ];
+        let mut time = 0.0;
+        let mut frame = |events| {
+            time += 0.1;
+            let pictures = std::cell::RefCell::new(Vec::new());
+            let mut clicked = None;
+            ctx.run_ui(
+                egui::RawInput {
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let at = ui.next_widget_position();
+                    ui.set_clip_rect(Rect::from_min_size(at, egui::vec2(300.0, 20.0)));
+                    ui.set_width(300.0);
+                    clicked = sidebar_patterns(
+                        ui,
+                        samples.iter().map(|data| Card {
+                            data,
+                            title: &data.name,
+                        }),
+                        StyleListMode::Thumbnails,
+                        1.0,
+                        |_, rect, data| pictures.borrow_mut().push((data.name.clone(), rect)),
+                        |_| false,
+                        |_| {},
+                    );
+                },
+            )
+            .drop_without_applying_deltas();
+            (pictures.into_inner(), clicked)
+        };
+        let (pictures, _) = frame(vec![]);
+        assert_eq!(pictures.len(), 3);
+        for (name, rect) in pictures {
+            let at = egui::pos2(rect.center().x, rect.top() + 5.0);
+            frame(vec![egui::Event::PointerMoved(at)]);
+            for pressed in [true, false] {
+                let (_, clicked) = frame(vec![egui::Event::PointerButton {
+                    pos: at,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Default::default(),
+                }]);
+                if !pressed {
+                    assert_eq!(clicked.as_deref(), Some(name.as_str()));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn picture_grids_line_up_and_deeper_folders_clear_the_guides() {
+        let mut catalog = catalog();
+        catalog.mine = vec![entry("Card mine")];
+        catalog.drawing = Some(vec![entry("Card drawing")]);
+        catalog.folders = Some(vec![folder(
+            "Parent",
+            &[],
+            vec![folder("Child", &["Card library"], vec![])],
+        )]);
+        let mut rig = Rig {
+            editing: Some("Missing"),
+            ..Default::default()
+        };
+        let mut state = State::default();
+        let clear = Query::new("");
+        state.toggle(&["Parent".into()], &clear);
+        state.toggle(&["Parent".into(), "Child".into()], &clear);
+        super::super::list::set_library_state(&rig.ctx, state);
+        super::super::list::set_thumbnails(&rig.ctx, true);
+        rig.frame(&catalog, vec![]);
+        let (_, labels) = rig.frame(&catalog, vec![]);
+        let left = |label| {
+            labels
+                .iter()
+                .find(|(text, _)| text == label)
+                .unwrap()
+                .1
+                .left()
+        };
+        let mine = left("Card mine");
+        assert!((left("Card drawing") - mine).abs() < 0.1);
+        assert!((left("Card library") - mine).abs() < 0.1);
+
+        let ctx = egui::Context::default();
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            let left = ui.next_widget_position().x;
+            for (depth, offset) in [(0, 44.0), (1, 44.0), (2, 44.0), (3, 60.0)] {
+                pattern_rows(ui, 1.25, StyleListMode::Thumbnails, depth, |ui| {
+                    assert!((ui.next_widget_position().x - left - offset * 1.25).abs() < 0.01);
+                    ui.label("Card");
+                });
+            }
+        })
+        .drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn names_have_an_arrow_slots_worth_of_indent_under_each_parent() {
+        let mut catalog = catalog();
+        catalog.mine = vec![entry("Owned pattern")];
+        catalog.drawing = Some(vec![entry("Drawn pattern")]);
+        catalog.folders = Some(vec![folder("Folder", &["Folder pattern"], vec![])]);
+        let mut rig = Rig {
+            editing: Some("Missing"),
+            ..Default::default()
+        };
+        let mut state = State::default();
+        state.toggle(&["Folder".into()], &Query::new(""));
+        super::super::list::set_library_state(&rig.ctx, state);
+        let (_, labels) = rig.frame(&catalog, vec![]);
+        let left = |label| {
+            labels
+                .iter()
+                .find(|(text, _)| text == label)
+                .unwrap()
+                .1
+                .left()
+        };
+        for (heading, item) in [
+            ("My Patterns", "Owned pattern"),
+            ("This Drawing", "Drawn pattern"),
+            ("Folder", "Folder pattern"),
+        ] {
+            let indent = left(item) - left(heading);
+            assert!((16.0..24.0).contains(&indent), "{heading}: {indent}");
+        }
+    }
+
+    #[test]
+    fn search_counts_only_matches_in_all_sources_and_nested_folders() {
+        let mut catalog = catalog();
+        catalog.mine = [
+            "Match owned 1",
+            "Match owned 2",
+            "Unrelated 1",
+            "Unrelated 2",
+            "Unrelated 3",
+        ]
+        .into_iter()
+        .map(entry)
+        .collect();
+        catalog.drawing = Some(
+            ["Match drawn", "Other drawing", "Another drawing"]
+                .into_iter()
+                .map(entry)
+                .collect(),
+        );
+        catalog.folders = Some(vec![folder(
+            "Parent",
+            &["Match top", "Other top"],
+            vec![folder(
+                "Child",
+                &["Match deep 1", "Match deep 2", "Other deep", "More deep"],
+                vec![],
+            )],
+        )]);
+        let mut rig = Rig {
+            editing: None,
+            ..Default::default()
+        };
+        super::super::list::set_library_state(
+            &rig.ctx,
+            State {
+                search: "match".into(),
+                ..Default::default()
+            },
+        );
+        let (_, labels) = rig.frame(&catalog, vec![]);
+        for (heading, count) in [
+            ("My Patterns", "2"),
+            ("This Drawing", "1"),
+            ("Library", "3"),
+            ("Parent", "3"),
+            ("Child", "2"),
+        ] {
+            let heading = labels.iter().find(|(text, _)| text == heading).unwrap().1;
+            assert!(
+                labels.iter().any(|(text, rect)| {
+                    text == count
+                        && (rect.center().y - heading.center().y).abs() < 3.0
+                        && rect.left() > heading.right()
+                }),
+                "{heading:?} has no count {count}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_newly_named_draft_stays_visible_when_my_patterns_was_folded() {
+        let catalog = catalog();
+        let mut rig = Rig::default();
+        super::super::list::set_library_state(
+            &rig.ctx,
+            State {
+                mine_folded: true,
+                ..Default::default()
+            },
+        );
+        for _ in 0..3 {
+            rig.frame(&catalog, vec![]);
+        }
+        let (_, labels) = rig.frame(&catalog, vec![]);
+        assert!(!labels.iter().any(|(text, _)| text == "Tail Pattern"));
+        let new = labels
+            .iter()
+            .find(|(text, _)| text == "New")
+            .unwrap()
+            .1
+            .center();
+        let events = rig.click(&catalog, new, egui::PointerButton::Primary);
+        assert!(
+            matches!(events.as_slice(), [HatchEvent::Open(request)] if request.editing.is_none())
+        );
+        super::super::list::reset(&rig.ctx);
+        rig.editing = None;
+        rig.frame(&catalog, vec![]);
+        assert!(spatial_ui_kit::style_list::rename_is_open(
+            &rig.ctx,
+            super::super::list::RENAME_KEY
+        ));
+        rig.frame(&catalog, vec![egui::Event::Text("Named draft".into())]);
+        rig.frame(
+            &catalog,
+            vec![egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Default::default(),
+            }],
+        );
+        let (_, labels) = rig.frame(&catalog, vec![]);
+        assert!(!spatial_ui_kit::style_list::rename_is_open(
+            &rig.ctx,
+            super::super::list::RENAME_KEY
+        ));
+        assert!(labels.iter().any(|(text, _)| text == "Named draft"));
+        assert!(labels.iter().any(|(text, _)| text == "Tail Pattern"));
+    }
+
+    #[test]
+    fn owned_picture_fallback_uses_the_library_picture_cache() {
+        let mut catalog = catalog();
+        catalog.mine = vec![entry("Dense own pattern")];
+        catalog.mine[0]
+            .def
+            .lines
+            .push(crate::model::fill::FillPatternLine {
+                angle: 0.0,
+                origin: Coordinate::new(0.0, 0.0),
+                offset: Coordinate::new(0.0, 0.01),
+                dash_lengths: Vec::new(),
+            });
+        let checksum = catalog.mine[0].content_checksum();
+        let ctx = egui::Context::default();
+        super::super::list::set_thumbnails(&ctx, true);
+        let mut editor = editor::PatternEditorState::new_square("Dense own pattern", 100.0);
+        // Draw the normal list without the viewport's end-of-frame worker submission.
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            let _ =
+                manager_window::ManagerWindow::new(egui::Id::unique("library_fallback_test"), 1.0)
+                    .show(ui, |ui, body| {
+                        let _ = super::super::list::show(
+                            ui,
+                            body,
+                            &Host,
+                            &catalog,
+                            &super::super::list::ListInput {
+                                selected: Some("Dense own pattern"),
+                                draft: None,
+                            },
+                            &mut editor,
+                            &mut Vec::new(),
+                        );
+                        manager_window::BodyState::default()
+                    });
+        })
+        .drop_without_applying_deltas();
+        let id = tile_cache_id(&ctx);
+        let pictures = ctx
+            .data(|data| data.get_temp::<Arc<Mutex<Pictures>>>(id))
+            .expect("owned picture used the library cache");
+        let cache = pictures.lock().unwrap();
+        let (key, view, _) = cache
+            .waiting
+            .as_ref()
+            .expect("owned picture is waiting for the worker");
+        assert_eq!(key.checksum, checksum);
+        // 52 points at the window's text scale.
+        assert!(view.size.y >= 52.0 && view.size.y < 60.0, "{:?}", view.size);
     }
 
     #[test]
@@ -1581,19 +1925,14 @@ mod tests {
     fn only_visible_cards_request_pictures() {
         let ctx = egui::Context::default();
         let requests = Cell::new(0);
-        let entry = entry("Sample");
+        let sample = pattern("Sample");
         let out = ctx.run_ui(egui::RawInput::default(), |ui| {
             let at = ui.next_widget_position();
             ui.set_clip_rect(Rect::from_min_size(at, egui::vec2(200.0, 65.0)));
             for _ in 0..20 {
-                draw_card(
-                    ui,
-                    Card { data: &entry, title: "Sample", size: None },
-                    160.0,
-                    48.0,
-                    &|_| false,
-                    |_, _, _| requests.set(requests.get() + 1),
-                );
+                draw_card(ui, &sample, 160.0, 48.0, |_, _, _| {
+                    requests.set(requests.get() + 1)
+                });
             }
         });
         out.drop_without_applying_deltas();

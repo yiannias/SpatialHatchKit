@@ -379,6 +379,26 @@ pub(super) fn show(
     };
 
     let mut mode = st.mode;
+    let dirty = editor.is_dirty();
+    let now = ctx.input(|i| i.time);
+    let draft = input.draft;
+    if let Some((from, at)) = st.rename_after_open {
+        if now - at > RENAME_AFTER_OPEN_SECS {
+            st.rename_after_open = None;
+        } else if from != session
+            && !library_selected
+            && (folders.is_none() || !ctx.text_edit_focused())
+        {
+            st.rename_after_open = None;
+            if let Some(draft) = draft {
+                kit::start_rename(&ctx, RENAME_KEY, draft);
+            }
+        }
+    }
+    let rename_open = kit::rename_is_open(&ctx, RENAME_KEY);
+    if folders.is_some() && rename_open {
+        st.library.mine_folded = false;
+    }
 
     // Rows: the catalog in its own order, then the unsaved draft, if any. A
     // saved pattern keeps its name (fill styles refer to it), so its rows are
@@ -403,13 +423,16 @@ pub(super) fn show(
                     // A host that paints nothing gets the kit's own preview, in
                     // the list's text colour.
                     if !host.paint_thumbnail(ui.painter(), rect, entry) {
-                        // Beside the drawing's pictures, at their scale.
-                        let paint = if drawing.is_some() {
-                            drawing_patterns::paint_picture
+                        if folders.is_some() {
+                            library::paint_picture(ui, rect, entry);
                         } else {
-                            paint_builtin_thumbnail
-                        };
-                        paint(ui.painter(), rect, entry, ui.visuals().text_color());
+                            let paint = if drawing.is_some() {
+                                drawing_patterns::paint_picture
+                            } else {
+                                paint_builtin_thumbnail
+                            };
+                            paint(ui.painter(), rect, entry, ui.visuals().text_color());
+                        }
                     }
                 })
             } else {
@@ -417,9 +440,8 @@ pub(super) fn show(
             }
         })
         .collect();
-    let show_draft = input
-        .draft
-        .filter(|name| query.name(name) || kit::rename_is_open(&ctx, RENAME_KEY));
+    let draft_matches = draft.is_some_and(|name| query.name(name));
+    let show_draft = draft.filter(|_| draft_matches || rename_open);
     if let Some(draft) = show_draft {
         rows.push(ListRow::style(draft));
     }
@@ -435,23 +457,6 @@ pub(super) fn show(
     };
 
     let selected_name: Option<String> = input.selected.map(str::to_owned);
-    let dirty = editor.is_dirty();
-    let now = ctx.input(|i| i.time);
-    if let Some((from, at)) = st.rename_after_open {
-        if now - at > RENAME_AFTER_OPEN_SECS {
-            st.rename_after_open = None;
-        } else if from != session
-            && !library_selected
-            && (folders.is_none() || !ctx.text_edit_focused())
-        {
-            st.rename_after_open = None;
-            if let Some(draft) = input.draft {
-                kit::start_rename(&ctx, RENAME_KEY, draft);
-            }
-        }
-    }
-
-    let draft = input.draft;
     let allowed = |name: &str| Some(name) != draft;
     let apply_in_flight = editor.apply_in_flight();
     // The same rule as the style managers: not empty, and not another pattern's
@@ -508,7 +513,7 @@ pub(super) fn show(
     let empty_message = query.empty_message(
         &search,
         !visible_names.is_empty()
-            || show_draft.is_some()
+            || draft_matches
             || !drawing_hits.is_empty()
             || folders.is_some_and(|folders| folders.iter().any(|folder| query.folder(folder))),
     );
@@ -550,12 +555,11 @@ pub(super) fn show(
         // The switch writes its new mode while the scroll area is being drawn.
         // Use one mode for all three sources, then repaint on a change.
         let mut row_mode = mode;
-        let mine_open =
-            query.active() || !st.library.mine_folded || kit::rename_is_open(&ctx, RENAME_KEY);
+        let mine_open = query.active() || !st.library.mine_folded;
         body.list(
             ui,
             ListColumn {
-                heading: "",
+                heading: "Hatch Patterns",
                 search: Some((&mut search, "Search all patterns")),
                 view: Some(&mut mode),
                 button_rows: 2,
@@ -564,12 +568,12 @@ pub(super) fn show(
                 let mine = library::source_heading(
                     ui,
                     "My Patterns",
-                    entries.len() + usize::from(input.draft.is_some()),
+                    visible_names.len() + usize::from(draft_matches),
                     mine_open,
                     scale,
                 );
                 if mine_open {
-                    list = library::indented(ui, scale, |ui| {
+                    list = library::pattern_rows(ui, scale, row_mode, 0, |ui| {
                         if rows.is_empty() && !query.active() {
                             ui.weak("No patterns yet.");
                         }
@@ -589,17 +593,22 @@ pub(super) fn show(
                     ctx.request_repaint();
                 }
 
-                if let Some(patterns) = drawing {
+                if drawing.is_some() {
                     library::source_divider(ui, scale);
                     let open = query.active() || !st.library.drawing_folded;
-                    let heading =
-                        library::source_heading(ui, "This Drawing", patterns.len(), open, scale);
+                    let heading = library::source_heading(
+                        ui,
+                        "This Drawing",
+                        drawing_hits.len(),
+                        open,
+                        scale,
+                    );
                     if heading.toggled && !query.active() {
                         st.library.drawing_folded = open;
                         ctx.request_repaint();
                     }
                     if open && (!query.active() || !drawing_hits.is_empty()) {
-                        let clicked = library::indented(ui, scale, |ui| {
+                        let clicked = library::pattern_rows(ui, scale, row_mode, 0, |ui| {
                             if drawing_hits.is_empty() {
                                 ui.weak("This drawing has no hatches.");
                             }

@@ -5371,10 +5371,16 @@ fn render_viewport_impl(
     };
     let mut areas = (egui::Rect::ZERO, egui::Rect::ZERO);
     let mut looking = false;
+    let list_width = if catalog.library().is_some() {
+        340.0
+    } else {
+        spatial_ui_kit::manager_window::LIST_WIDTH
+    };
     let output = spatial_ui_kit::manager_window::ManagerWindow::new(
         egui::Id::unique("hatch_pattern_editor_window"),
         saved_zoom,
     )
+    .list_width(list_width)
     .even_margins(host.even_margins())
     .footer(spatial_ui_kit::manager_window::Footer {
         leading: None,
@@ -9528,6 +9534,57 @@ mod existing_pattern_tests {
             egui::Rect::from_min_max(egui::pos2(0.0, 644.0), egui::pos2(1100.0, 700.0)),
             "the footer is the window's bottom 56"
         );
+    }
+
+    #[test]
+    fn the_library_window_widens_its_list_and_puts_the_heading_above_search() {
+        struct CatalogWithLibrary;
+        impl PatternCatalog for CatalogWithLibrary {
+            fn patterns(&self) -> &[FillPatternDefData] {
+                &[]
+            }
+            fn library(&self) -> Option<&[crate::model::catalog::LibraryFolder]> {
+                Some(&[])
+            }
+        }
+
+        let without = TestCatalog::default();
+        let with = CatalogWithLibrary;
+        for (catalog, width) in [
+            (&with as &dyn PatternCatalog, 340.0),
+            (&without as &dyn PatternCatalog, 248.0),
+        ] {
+            let ctx = egui::Context::default();
+            spatial_ui_kit::theme::apply_text_scale(
+                &ctx,
+                spatial_ui_kit::theme::TextScale::default(),
+            );
+            let output = spatial_ui_kit::layout_output(ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1200.0, 720.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    render_viewport(
+                        ui,
+                        &request_for(None, false),
+                        &test_host(false),
+                        catalog,
+                        TileUnitPreference::Centimeters,
+                    );
+                },
+            ));
+            assert_eq!(drawn(&ctx).parts.list.width(), width);
+            if catalog.library().is_some() {
+                let labels = text_rows(&output);
+                let title = text_named(&labels, "Hatch Patterns");
+                let search = text_named(&labels, "Search all patterns");
+                assert!(title.bottom() < search.top());
+            }
+        }
     }
 
     /// With even margins on, the two frames and the last footer button sit 14
