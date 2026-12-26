@@ -1,7 +1,5 @@
 //! The optional library tree, gallery, and read-only pattern view.
 
-use super::drawing_patterns::readable_size_mm;
-use super::thumbnail::segments_in_square;
 use crate::model::Coordinate;
 use crate::model::catalog::{FillPatternDefData, LibraryFolder, LibraryPattern, PatternCatalog};
 use egui::{Rect, Sense, Ui, Vec2};
@@ -58,6 +56,12 @@ pub fn looking_at(ctx: &egui::Context) -> Option<(FolderPath, String)> {
         Selection::Pattern(path, name) => Some((path, name)),
         Selection::Folder(_) => None,
     }
+}
+
+/// Leaves the library view and returns to the waiting editor.
+/// Search, folder folds, and List / Thumbnails mode are kept.
+pub fn leave(ctx: &egui::Context) {
+    super::list::leave_library(ctx);
 }
 
 fn folder_at<'a>(folders: &'a [LibraryFolder], path: &[String]) -> Option<&'a LibraryFolder> {
@@ -117,6 +121,11 @@ pub(super) struct State {
 }
 
 impl State {
+    pub(super) fn clear_view(&mut self) {
+        self.search.clear();
+        self.selection = None;
+    }
+
     pub(super) fn validate(&mut self, catalog: &dyn PatternCatalog) {
         let valid = match &self.selection {
             None => true,
@@ -235,7 +244,7 @@ fn tree(
                     title: &pattern.title,
                     size: None,
                 });
-                if let Some(name) = cards(ui, pictures, 2, 48.0, |name| {
+                if let Some(name) = cards(ui, pictures, 2, 48.0, paint_picture, |name| {
                     pattern_selected(state, path, name)
                 }) {
                     *clicked = Some(Selection::Pattern(path.clone(), name));
@@ -282,7 +291,10 @@ pub(super) fn drawing_section(
             ui,
             patterns.iter().map(|&data| Card { data, title: &data.name, size: None }),
             3,
-            48.0,
+            52.0,
+            |ui, rect, data| {
+                super::drawing_patterns::paint_picture(ui.painter(), rect, data, ui.visuals().text_color());
+            },
             |name| selected.is_some_and(|selected| selected.eq_ignore_ascii_case(name)),
         )
     })
@@ -299,6 +311,7 @@ fn cards<'a>(
     cards: impl Iterator<Item = Card<'a>>,
     columns: usize,
     picture_height: f32,
+    paint: impl Fn(&Ui, Rect, &FillPatternDefData),
     selected: impl Fn(&str) -> bool,
 ) -> Option<String> {
     let scale = spatial_ui_kit::theme::current_text_scale(ui);
@@ -310,7 +323,7 @@ fn cards<'a>(
         ui.horizontal(|ui| {
             for card in cards.by_ref().take(columns) {
                 if let Some(name) =
-                    draw_card(ui, card, width, picture_height * scale, &selected, paint_picture)
+                    draw_card(ui, card, width, picture_height * scale, &selected, &paint)
                 {
                     clicked = Some(name);
                 }
@@ -441,7 +454,7 @@ pub(super) fn show_view(
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct Camera {
     zoom: f32,
     pan: Vec2,
@@ -485,7 +498,7 @@ fn detail(
     }
     ui.data_mut(|data| data.insert_temp(id, camera));
     ui.painter().rect_filled(rect, 12.0, surface);
-    paint_cached(ui, rect.shrink(1.0), &pattern.data, camera, 32_000);
+    paint_detail_picture(ui, rect.shrink(1.0), &pattern.data, camera);
     if let Some(border) = border {
         super::editor::finish_pane(ui.painter(), rect, surface, Some(border));
     }
@@ -504,55 +517,18 @@ fn detail(
     spatial_ui_kit::row_button::row_button_wide(ui, "Save to My Patterns", width).clicked()
 }
 
+
 pub(super) fn paint_picture(ui: &Ui, rect: Rect, entry: &FillPatternDefData) {
-    paint_cached(ui, rect, entry, Camera::default(), 6_000);
-}
-
-type Segments = Vec<[egui::Pos2; 2]>;
-type Picture = Arc<OnceLock<Segments>>;
-type Job = Box<dyn FnOnce() + Send>;
-
-#[derive(Clone, Copy, Hash, PartialEq, Eq)]
-struct PictureKey {
-    checksum: u64,
-    view: [u32; 5],
-    budget: usize,
-}
-
-#[derive(Default)]
-struct Pictures {
-    clock: u64,
-    entries: HashMap<PictureKey, (Picture, u64)>,
-}
-
-fn worker() -> &'static mpsc::SyncSender<Job> {
-    static QUEUE: OnceLock<mpsc::SyncSender<Job>> = OnceLock::new();
-    QUEUE.get_or_init(|| {
-        let (send, receive) = mpsc::sync_channel::<Job>(24);
-        std::thread::spawn(move || {
-            for job in receive {
-                job();
-            }
-        });
-        send
-    })
-}
-
-fn paint_cached(ui: &Ui, rect: Rect, entry: &FillPatternDefData, camera: Camera, budget: usize) {
     if !rect.is_positive() || !ui.is_rect_visible(rect) {
         return;
     }
-    let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
-    let ink = ui.visuals().text_color();
-    if entry.is_solid() {
-        painter.rect_filled(rect, 4.0, ink);
+    if paint_solid(ui, rect, entry) {
         return;
     }
-    let size = rect.size();
-    let key = PictureKey {
+    let view = PictureView { size: rect.size(), camera: Camera::default() };
+    let key = TileKey {
         checksum: entry.content_checksum(),
-        view: [size.x, size.y, camera.zoom, camera.pan.x, camera.pan.y].map(f32::to_bits),
-        budget,
+        size: [view.size.x.to_bits(), view.size.y.to_bits()],
     };
     let cache: Arc<Mutex<Pictures>> = ui.data_mut(|data| {
         let id = egui::Id::unique("hatch_library_pictures");
@@ -567,46 +543,253 @@ fn paint_cached(ui: &Ui, rect: Rect, entry: &FillPatternDefData, camera: Camera,
         *last_used = used;
         picture.clone()
     } else {
-        let picture = Arc::new(OnceLock::new());
-        let result = picture.clone();
-        let context = ui.ctx().clone();
-        let def = entry.def.clone();
-        let job = Box::new(move || {
-            let points_per_mm = f64::from(size.y * camera.zoom) / readable_size_mm(&def);
-            let origin = egui::pos2(camera.pan.x, size.y + camera.pan.y);
-            let corner = Coordinate::new(-f64::from(camera.pan.x) / points_per_mm, f64::from(camera.pan.y) / points_per_mm);
-            let window = f64::from(size.x.max(size.y)) / points_per_mm;
-            let per_family = (budget / def.lines.len().max(1)).clamp(1, 4000);
-            let project = |p: Coordinate| {
-                origin + egui::vec2((p.x() * points_per_mm) as f32, -(p.y() * points_per_mm) as f32)
-            };
-            let segments = segments_in_square(&def, corner, window, 1.5 / points_per_mm, per_family)
-                .into_iter()
-                .map(|(a, b)| [project(a), project(b)])
-                .collect();
-            let _ = result.set(segments);
-            context.request_repaint();
-        });
-        if worker().try_send(job).is_err() {
-            ui.ctx().request_repaint_after(std::time::Duration::from_millis(30));
+        let Some(picture) = queue_picture(ui, entry, view, TILE_BUDGET, 0.0) else {
             return;
-        }
-        if cache.entries.len() >= 128 {
-            if let Some(old) = cache.entries.iter().min_by_key(|(_, (_, used))| *used).map(|(key, _)| *key) {
-                cache.entries.remove(&old);
-            }
-        }
+        };
         cache.entries.insert(key, (picture.clone(), used));
+        cache.trim(128, CACHE_SEGMENTS - 2 * DETAIL_BUDGET);
         picture
     };
     drop(cache);
-    if let Some(segments) = picture.get() {
-        let offset = rect.min.to_vec2();
-        let stroke = egui::Stroke::new(1.0, ink);
-        for &[a, b] in segments {
-            painter.line_segment([a + offset, b + offset], stroke);
+    if let Some(Some(segments)) = picture.get() {
+        paint_segments(ui, rect, segments, view, view);
+    }
+}
+
+const TILE_BUDGET: usize = 6_000;
+const DETAIL_BUDGET: usize = 32_000;
+const CACHE_SEGMENTS: usize = 600_000;
+type Segments = Vec<[egui::Pos2; 2]>;
+// No value means pending. A completed failure is cached just like a picture.
+type Picture = Arc<OnceLock<Option<Segments>>>;
+type Job = Box<dyn FnOnce() + Send>;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PictureView {
+    size: Vec2,
+    camera: Camera,
+}
+
+impl PictureView {
+    fn origin(self) -> Vec2 {
+        egui::vec2(0.0, self.size.y) + self.camera.pan
+    }
+
+    fn transform_to(self, point: egui::Pos2, next: Self) -> egui::Pos2 {
+        let scale = (next.size.y * next.camera.zoom) / (self.size.y * self.camera.zoom);
+        egui::Pos2::ZERO + next.origin() + (point.to_vec2() - self.origin()) * scale
+    }
+}
+
+#[derive(Clone, Copy, Hash, PartialEq, Eq)]
+struct TileKey {
+    checksum: u64,
+    size: [u32; 2],
+}
+
+#[derive(Default)]
+struct Pictures {
+    clock: u64,
+    entries: HashMap<TileKey, (Picture, u64)>,
+}
+
+impl Pictures {
+    fn trim(&mut self, max_count: usize, max_segments: usize) {
+        // Reserve the full result size for a job whose segments are pending.
+        let cost = |picture: &Picture| match picture.get() {
+            None => TILE_BUDGET,
+            Some(None) => 0,
+            Some(Some(segments)) => segments.len(),
+        };
+        while self.entries.len() > max_count
+            || self.entries.values().map(|(picture, _)| cost(picture)).sum::<usize>() > max_segments
+        {
+            let Some(old) = self.entries.iter()
+                .min_by_key(|(_, (picture, used))| (picture.get().is_none(), *used))
+                .map(|(key, _)| *key)
+            else {
+                break;
+            };
+            self.entries.remove(&old);
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct DetailKey {
+    checksum: u64,
+    view: PictureView,
+}
+
+#[derive(Clone, Default)]
+struct DetailPictures {
+    finished: Option<(DetailKey, Picture)>,
+    pending: Option<(DetailKey, Picture)>,
+    failed: Option<DetailKey>,
+}
+
+impl DetailPictures {
+    fn update(
+        &mut self,
+        wanted: DetailKey,
+        submit: impl FnOnce() -> Option<Picture>,
+    ) -> Option<(PictureView, Picture)> {
+        if let Some((_, picture)) = &self.pending {
+            if picture.get().is_some() {
+                let (key, picture) = self.pending.take().expect("completed picture");
+                if key.checksum == wanted.checksum {
+                    if matches!(picture.get(), Some(Some(_))) {
+                        self.finished = Some((key, picture));
+                        self.failed = None;
+                    } else {
+                        self.failed = Some(key);
+                    }
+                }
+            }
+        }
+        if self.finished.as_ref().is_some_and(|(key, _)| key.checksum != wanted.checksum) {
+            self.finished = None;
+        }
+        if self.pending.is_none()
+            && self.failed != Some(wanted)
+            && !self.finished.as_ref().is_some_and(|(key, _)| *key == wanted)
+        {
+            self.pending = submit().map(|picture| (wanted, picture));
+        }
+        self.finished.as_ref().map(|(key, picture)| (key.view, picture.clone()))
+    }
+}
+
+fn paint_detail_picture(ui: &Ui, rect: Rect, entry: &FillPatternDefData, camera: Camera) {
+    if !rect.is_positive() || !ui.is_rect_visible(rect) || paint_solid(ui, rect, entry) {
+        return;
+    }
+    let id = egui::Id::unique(("hatch_library_detail_picture", ui.ctx().viewport_id()));
+    let mut pictures: DetailPictures = ui.data(|data| data.get_temp(id)).unwrap_or_default();
+    let view = PictureView { size: rect.size(), camera };
+    let key = DetailKey { checksum: entry.content_checksum(), view };
+    let finished = pictures.update(key, || queue_picture(ui, entry, view, DETAIL_BUDGET, 0.35));
+    ui.data_mut(|data| data.insert_temp(id, pictures));
+    if let Some((previous, picture)) = finished {
+        if let Some(Some(segments)) = picture.get() {
+            paint_segments(ui, rect, segments, previous, view);
+        }
+    }
+}
+
+fn paint_solid(ui: &Ui, rect: Rect, entry: &FillPatternDefData) -> bool {
+    if !entry.is_solid() {
+        return false;
+    }
+    let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+    painter.rect_filled(rect, 4.0, ui.visuals().text_color());
+    true
+}
+
+fn paint_segments(ui: &Ui, rect: Rect, segments: &Segments, previous: PictureView, view: PictureView) {
+    let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+    let offset = rect.min.to_vec2();
+    let stroke = egui::Stroke::new(1.0, ui.visuals().text_color());
+    for &[a, b] in segments {
+        let transform = |p| if previous == view { p } else { previous.transform_to(p, view) };
+        painter.line_segment([transform(a) + offset, transform(b) + offset], stroke);
+    }
+}
+
+fn worker() -> &'static mpsc::SyncSender<Job> {
+    static QUEUE: OnceLock<mpsc::SyncSender<Job>> = OnceLock::new();
+    QUEUE.get_or_init(|| {
+        let (send, receive) = mpsc::sync_channel::<Job>(24);
+        std::thread::spawn(move || {
+            for job in receive {
+                // The picture job records geometry panics before waking the
+                // window. A panic in the wake callback must not kill the queue.
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+            }
+        });
+        send
+    })
+}
+
+fn picture_job(
+    result: Picture,
+    viewport: egui::ViewportId,
+    wake: impl FnOnce(egui::ViewportId) + Send + 'static,
+    build: impl FnOnce() -> Segments + Send + 'static,
+) -> Job {
+    Box::new(move || {
+        let segments = std::panic::catch_unwind(std::panic::AssertUnwindSafe(build)).ok();
+        let _ = result.set(segments);
+        wake(viewport);
+    })
+}
+
+fn viewport_picture_job(
+    ui: &Ui,
+    picture: Picture,
+    build: impl FnOnce() -> Segments + Send + 'static,
+) -> Job {
+    let context = ui.ctx().clone();
+    let viewport = context.viewport_id();
+    picture_job(picture, viewport, move |id| context.request_repaint_of(id), build)
+}
+
+fn queue_picture(
+    ui: &Ui,
+    entry: &FillPatternDefData,
+    view: PictureView,
+    budget: usize,
+    margin: f32,
+) -> Option<Picture> {
+    let picture = Arc::new(OnceLock::new());
+    let def = entry.def.clone();
+    let job = viewport_picture_job(
+        ui,
+        picture.clone(),
+        move || build_picture(&def, view, budget, margin),
+    );
+    match worker().try_send(job) {
+        Ok(()) => Some(picture),
+        Err(mpsc::TrySendError::Full(_)) => {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(30));
+            None
+        }
+        Err(mpsc::TrySendError::Disconnected(_)) => {
+            let _ = picture.set(None);
+            Some(picture)
+        }
+    }
+}
+
+fn build_picture(
+    def: &crate::model::fill::FillPatternDef,
+    view: PictureView,
+    budget: usize,
+    margin_fraction: f32,
+) -> Segments {
+    let geometry = super::thumbnail::LibraryGeometry::new(def);
+    let size = view.size;
+    let origin = view.origin();
+    let base = geometry.readable_height(f64::from(size.x) / f64::from(size.y), budget);
+    let points_per_mm = f64::from(size.y * view.camera.zoom) / base;
+    // Draw a border outside the visible rectangle so small pans and zooms can
+    // reuse a finished picture while the next one is being prepared.
+    let margin = size * margin_fraction;
+    let corner = Coordinate::new(
+        -f64::from(origin.x + margin.x) / points_per_mm,
+        f64::from(origin.y - size.y - margin.y) / points_per_mm,
+    );
+    let extent = size + 2.0 * margin;
+    let window = [f64::from(extent.x) / points_per_mm, f64::from(extent.y) / points_per_mm];
+    let project = |p: Coordinate| {
+        egui::Pos2::ZERO
+            + origin
+            + egui::vec2((p.x() * points_per_mm) as f32, -(p.y() * points_per_mm) as f32)
+    };
+    geometry.segments(corner, window, 1.5 / points_per_mm, budget)
+        .into_iter()
+        .map(|(a, b)| [project(a), project(b)])
+        .collect()
 }
 
 
@@ -688,10 +871,20 @@ mod tests {
         }
     }
 
-    #[derive(Default)]
     struct Rig {
         ctx: egui::Context,
         time: f64,
+        editing: Option<&'static str>,
+    }
+
+    impl Default for Rig {
+        fn default() -> Self {
+            Self {
+                ctx: egui::Context::default(),
+                time: 0.0,
+                editing: Some("Shared"),
+            }
+        }
     }
 
     impl Rig {
@@ -711,7 +904,7 @@ mod tests {
                 },
                 |ui| {
                     let request = HatchEditorRequest {
-                        editing: Some("Shared".into()),
+                        editing: self.editing.map(str::to_owned),
                         copy: false,
                         retargets: false,
                     };
@@ -948,17 +1141,230 @@ mod tests {
         let catalog = catalog();
         let mut rig = Rig::default();
         rig.frame(&catalog, vec![]);
-        let state = State {
+        let mut state = State {
             search: "absent".into(),
             selection: Some(Selection::Pattern(vec!["Masonry".into(), "Brick".into()], "Shared".into())),
             ..Default::default()
         };
+        state.toggle(&["Masonry".into()], &Query::new(""));
         super::super::list::set_library_state(&rig.ctx, state);
         assert!(looking_at(&rig.ctx).is_some());
         super::super::list::reset(&rig.ctx);
         assert!(looking_at(&rig.ctx).is_none());
         let (_, labels) = rig.frame(&catalog, vec![]);
         assert!(!labels.iter().any(|(text, _)| text.starts_with("Nothing matches")));
+        assert!(labels.iter().any(|(text, _)| text == "Brick"), "Masonry stays open");
+    }
+
+    #[test]
+    fn dense_library_picture_covers_all_sixteen_cells_within_budget() {
+        use crate::model::fill::{FillPatternDef, FillPatternLine};
+        let def = FillPatternDef {
+            lines: (0..1500).map(|i| FillPatternLine {
+                angle: 0.0,
+                origin: Coordinate::new(0.0, f64::from(i) * 0.000_007),
+                offset: Coordinate::new(0.0, if i == 0 { 1.0 } else { 0.01 }),
+                dash_lengths: Vec::new(),
+            }).collect(),
+        };
+        let budget = 6000;
+        let geometry = super::super::thumbnail::LibraryGeometry::new(&def);
+        assert!((geometry.readable_height(1.0, budget) - 1.0).abs() < 0.01);
+        let view = PictureView { size: Vec2::splat(100.0), camera: Camera::default() };
+        let picture = build_picture(&def, view, budget, 0.0);
+        assert!(picture.len() <= budget);
+        for row in 0..4 {
+            for col in 0..4 {
+                let cell = Rect::from_min_size(egui::pos2(col as f32 * 25.0, row as f32 * 25.0), Vec2::splat(25.0));
+                assert!(picture.iter().any(|[a, b]| {
+                    a.y > cell.top() && a.y < cell.bottom()
+                        && a.x.min(b.x) < cell.right()
+                        && a.x.max(b.x) > cell.left()
+                }), "empty cell {col}, {row}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_dense_dashed_family_is_sampled_along_and_across_its_lines() {
+        use crate::model::fill::{FillPatternDef, FillPatternLine};
+        let def = FillPatternDef {
+            lines: vec![FillPatternLine {
+                angle: 0.0,
+                origin: Coordinate::new(0.0, 0.01),
+                offset: Coordinate::new(0.0, 0.05),
+                dash_lengths: vec![0.000_03, -0.000_03],
+            }],
+        };
+        let picture = super::super::thumbnail::LibraryGeometry::new(&def).segments(
+            Coordinate::new(0.0, 0.0), [12.0, 12.0], 0.000_01, 512,
+        );
+        assert!(picture.len() <= 512);
+        for y in 0..4 {
+            for x in 0..4 {
+                assert!(picture.iter().any(|(a, _)| {
+                    (a.x() / 3.0).floor() == f64::from(x)
+                        && (a.y() / 3.0).floor() == f64::from(y)
+                }), "empty dash cell {x}, {y}");
+            }
+        }
+    }
+
+    #[test]
+    fn detail_keeps_and_transforms_the_finished_picture_until_the_pending_job_finishes() {
+        let mut detail = DetailPictures::default();
+        let view = PictureView { size: Vec2::splat(100.0), camera: Camera::default() };
+        let start = DetailKey { checksum: 1, view };
+        let queued = Arc::new(OnceLock::new());
+        assert!(detail.update(start, || Some(queued.clone())).is_none());
+        let moved = DetailKey {
+            view: PictureView { camera: Camera { zoom: 2.0, pan: egui::vec2(5.0, 7.0) }, ..view },
+            ..start
+        };
+        assert!(detail.update(moved, || panic!("a job is already pending")).is_none());
+        let line = [egui::pos2(2.0, 90.0), egui::pos2(4.0, 90.0)];
+        assert!(queued.set(Some(vec![line])).is_ok());
+        let newest = Arc::new(OnceLock::new());
+        let (previous, picture) = detail.update(moved, || Some(newest.clone())).unwrap();
+        assert!(Arc::ptr_eq(&picture, &queued));
+        let mapped = previous.transform_to(line[0], moved.view);
+        assert!((mapped.x - 9.0).abs() < 0.01);
+        assert!((mapped.y - 87.0).abs() < 0.01);
+        let again = DetailKey { view: PictureView { camera: Camera { zoom: 3.0, ..moved.view.camera }, ..view }, ..moved };
+        assert!(Arc::ptr_eq(
+            &detail.update(again, || panic!("camera changed while pending")).unwrap().1,
+            &queued,
+        ));
+        assert!(newest.set(Some(vec![line])).is_ok());
+        let (previous, picture) = detail.update(again, || Some(Arc::new(OnceLock::new()))).unwrap();
+        assert_eq!(previous, moved.view);
+        assert!(Arc::ptr_eq(&picture, &newest));
+    }
+
+    #[test]
+    fn picture_completion_targets_the_originating_deferred_viewport() {
+        let ctx = egui::Context::default();
+        let viewport = egui::ViewportId::from_hash_of("library_editor");
+        let mut job = None;
+        let input = |viewport_id| egui::RawInput {
+            viewport_id,
+            viewports: [
+                (egui::ViewportId::ROOT, egui::ViewportInfo::default()),
+                (viewport, egui::ViewportInfo::default()),
+            ].into_iter().collect(),
+            ..Default::default()
+        };
+        for _ in 0..3 {
+            ctx.run_ui(input(viewport), |_| {}).drop_without_applying_deltas();
+            ctx.run_ui(input(egui::ViewportId::ROOT), |_| {}).drop_without_applying_deltas();
+        }
+        let out = ctx.run_ui(input(viewport), |ui| {
+            job = Some(viewport_picture_job(ui, Arc::new(OnceLock::new()), Vec::new));
+        });
+        out.drop_without_applying_deltas();
+        ctx.run_ui(input(egui::ViewportId::ROOT), |_| {}).drop_without_applying_deltas();
+        let (send, receive) = mpsc::channel();
+        ctx.set_request_repaint_callback(move |info| { let _ = send.send(info.viewport_id); });
+        job.unwrap()();
+        assert_eq!(receive.try_recv().unwrap(), viewport);
+    }
+
+    #[test]
+    fn a_panicking_picture_is_failed_and_the_worker_handles_the_next_job() {
+        let failed = Arc::new(OnceLock::new());
+        let ready = Arc::new(OnceLock::new());
+        let (send, receive) = mpsc::channel();
+        assert!(worker().send(picture_job(
+            failed.clone(), egui::ViewportId::ROOT, |_| {},
+            || panic!("broken picture"),
+        )).is_ok());
+        assert!(worker().send(picture_job(
+            ready.clone(), egui::ViewportId::ROOT,
+            move |_| { let _ = send.send(()); },
+            Vec::new,
+        )).is_ok());
+        receive.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        assert!(matches!(failed.get(), Some(None)));
+        assert!(matches!(ready.get(), Some(Some(_))));
+    }
+
+    #[test]
+    fn tile_cache_caps_segments_and_reserves_room_for_pending_pictures() {
+        let mut cache = Pictures::default();
+        let old = TileKey { checksum: 1, size: [1, 1] };
+        let newer = TileKey { checksum: 2, ..old };
+        let pending = TileKey { checksum: 3, ..old };
+        let completed = || Arc::new(OnceLock::from(Some(vec![[egui::Pos2::ZERO; 2]; 100])));
+        cache.entries.insert(old, (completed(), 1));
+        cache.entries.insert(newer, (completed(), 2));
+        cache.entries.insert(pending, (Arc::new(OnceLock::new()), 3));
+        cache.trim(128, TILE_BUDGET + 100);
+        assert!(!cache.entries.contains_key(&old));
+        assert!(cache.entries.contains_key(&newer));
+        assert!(cache.entries.contains_key(&pending));
+    }
+
+    #[test]
+    fn draft_rename_commits_on_search_folder_click_and_enter_while_browsing() {
+        let catalog = catalog();
+        for destination in ["Search all patterns", "Masonry", "Enter"] {
+            let mut rig = Rig { editing: None, ..Default::default() };
+            for _ in 0..3 {
+                rig.frame(&catalog, vec![]);
+            }
+            if destination == "Enter" {
+                super::super::list::select_library(&rig.ctx, Selection::Folder(vec!["Masonry".into()]));
+            }
+            spatial_ui_kit::style_list::start_rename(&rig.ctx, super::super::list::RENAME_KEY, "New Pattern");
+            rig.frame(&catalog, vec![]);
+            rig.frame(&catalog, vec![egui::Event::Text("Named Draft".into())]);
+            if destination == "Enter" {
+                rig.frame(&catalog, vec![egui::Event::Key {
+                    key: egui::Key::Enter, physical_key: None, pressed: true,
+                    repeat: false, modifiers: Default::default(),
+                }]);
+            } else {
+                let (_, labels) = rig.frame(&catalog, vec![]);
+                let at = labels.iter().find(|(text, _)| text == destination).unwrap().1.center();
+                rig.click(&catalog, at, egui::PointerButton::Primary);
+            }
+            let (_, labels) = rig.frame(&catalog, vec![]);
+            assert!(labels.iter().any(|(text, _)| text == "Named Draft"), "{destination}");
+            assert!(!spatial_ui_kit::style_list::rename_is_open(&rig.ctx, super::super::list::RENAME_KEY));
+        }
+    }
+
+    #[test]
+    fn opening_the_saved_copy_leaves_library_without_a_host_reset() {
+        let catalog = catalog();
+        let mut rig = Rig::default();
+        rig.frame(&catalog, vec![]);
+        let folder = vec!["Masonry".into(), "Brick".into()];
+        super::super::list::select_library(&rig.ctx, Selection::Pattern(folder.clone(), "Shared".into()));
+        let (_, labels) = rig.frame(&catalog, vec![]);
+        let save = labels.iter().find(|(text, _)| text == "Save to My Patterns").unwrap().1.center();
+        assert_eq!(rig.click(&catalog, save, egui::PointerButton::Primary),
+            vec![HatchEvent::SaveLibraryCopy { folder, name: "Shared".into() }]);
+        assert!(looking_at(&rig.ctx).is_some());
+        rig.editing = Some("Tail Pattern");
+        rig.frame(&catalog, vec![]);
+        assert!(looking_at(&rig.ctx).is_none());
+        assert!(super::super::list::library_selection(&rig.ctx).is_none());
+        super::super::list::select_library(&rig.ctx, Selection::Folder(vec![]));
+        leave(&rig.ctx);
+        assert!(super::super::list::library_selection(&rig.ctx).is_none());
+    }
+
+    #[test]
+    fn closing_library_uses_the_waiting_saved_pattern_like_this_drawing() {
+        let catalog = catalog();
+        let mut rig = Rig::default();
+        rig.frame(&catalog, vec![]);
+        super::super::list::select_library(&rig.ctx, Selection::Folder(vec!["Masonry".into()]));
+        let (_, labels) = rig.frame(&catalog, vec![]);
+        let close = labels.iter().find(|(text, _)| text == "Close").unwrap().1.center();
+        assert_eq!(rig.click(&catalog, close, egui::PointerButton::Primary),
+            vec![HatchEvent::Use { name: "Shared".into() }, HatchEvent::Close]);
     }
 }
 

@@ -5371,7 +5371,6 @@ fn render_viewport_impl(
     };
     let mut areas = (egui::Rect::ZERO, egui::Rect::ZERO);
     let mut looking = false;
-    let mut looking_at_library = false;
     let output = spatial_ui_kit::manager_window::ManagerWindow::new(
         egui::Id::unique("hatch_pattern_editor_window"),
         saved_zoom,
@@ -5404,7 +5403,6 @@ fn render_viewport_impl(
         );
         if let Some(selection) = super::list::library_selection(&ctx) {
             looking = true;
-            looking_at_library = true;
             let border = pane_border_for(ui, host);
             let notice = if footer_messages {
                 None
@@ -5527,14 +5525,15 @@ fn render_viewport_impl(
     if output.close {
         if state.is_dirty() {
             super::list::ask_to_close(&ctx);
-        } else if looking_at_library && !state.apply_in_flight() {
-            events.push(HatchEvent::Close);
         } else {
             events.extend(state.press_ok());
         }
     }
     let zoom = output.zoom;
     events.append(&mut state.pending_events);
+    if events.iter().any(|event| matches!(event, HatchEvent::SaveLibraryCopy { .. })) {
+        super::list::library_copy_sent(&ctx, state.session_id());
+    }
     ctx.data_mut(|data| data.insert_temp(egui::Id::unique(SESSION_ID), (session_key, state)));
     wake_for_events(&ctx, &events);
     HatchViewportOutput { events, zoom }

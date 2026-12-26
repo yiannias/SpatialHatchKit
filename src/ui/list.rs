@@ -75,6 +75,8 @@ struct ListState {
     library: library::State,
     /// The source folder of the copy currently waiting on the switch guard.
     library_copy_folder: Option<library::FolderPath>,
+    library_copy_sent_from: Option<u64>,
+    editor_viewport: Option<egui::ViewportId>,
 }
 
 fn load(ctx: &egui::Context) -> ListState {
@@ -89,7 +91,8 @@ fn store(ctx: &egui::Context, state: ListState) {
 /// Forgets prompts and notices (the List / Thumbnails choice stays). Called
 /// whenever the editor is opened, retargeted or closed.
 pub fn reset(ctx: &egui::Context) {
-    let old = load(ctx);
+    let mut old = load(ctx);
+    old.library.clear_view();
     // A pending rename-after-open survives: the host resets the list as it
     // opens the very session that rename is waiting for.
     store(
@@ -97,6 +100,8 @@ pub fn reset(ctx: &egui::Context) {
         ListState {
             mode: old.mode,
             rename_after_open: old.rename_after_open,
+            library: old.library,
+            editor_viewport: old.editor_viewport,
             ..Default::default()
         },
     );
@@ -158,6 +163,20 @@ pub(super) fn library_selection(ctx: &egui::Context) -> Option<Selection> {
     load(ctx).library.selection
 }
 
+pub(super) fn leave_library(ctx: &egui::Context) {
+    let mut state = load(ctx);
+    state.library.selection = None;
+    let viewport = state.editor_viewport.unwrap_or_else(|| ctx.viewport_id());
+    store(ctx, state);
+    ctx.request_repaint_of(viewport);
+}
+
+pub(super) fn library_copy_sent(ctx: &egui::Context, session: u64) {
+    let mut state = load(ctx);
+    state.library_copy_sent_from = Some(session);
+    store(ctx, state);
+}
+
 #[cfg(test)]
 pub(super) fn set_library_state(ctx: &egui::Context, library: library::State) {
     let mut state = load(ctx);
@@ -170,7 +189,6 @@ pub(super) fn select_library(ctx: &egui::Context, selection: Selection) {
     state.looking_at = None;
     state.notice = None;
     state.library.selection = Some(selection);
-    kit::cancel_rename(ctx, RENAME_KEY);
     store(ctx, state);
     ctx.request_repaint();
 }
@@ -314,6 +332,12 @@ pub(super) fn show(
 ) -> Option<Result<String, String>> {
     let ctx = ui.ctx().clone();
     let mut st = load(&ctx);
+    st.editor_viewport = Some(ctx.viewport_id());
+    let session = editor.session_id();
+    if st.library_copy_sent_from.is_some_and(|from| from != session) {
+        st.library.selection = None;
+        st.library_copy_sent_from = None;
+    }
 
     // The app answered an Apply that a switch was waiting on.
     if st.guard.awaiting_apply() && !editor.apply_in_flight() {
@@ -379,10 +403,6 @@ pub(super) fn show(
                     // A host that paints nothing gets the kit's own preview, in
                     // the list's text colour.
                     if !host.paint_thumbnail(ui.painter(), rect, entry) {
-                        if folders.is_some() {
-                            library::paint_picture(ui, rect, entry);
-                            return;
-                        }
                         // Beside the drawing's pictures, at their scale.
                         let paint = if drawing.is_some() {
                             drawing_patterns::paint_picture
@@ -413,7 +433,6 @@ pub(super) fn show(
 
     let selected_name: Option<String> = input.selected.map(str::to_owned);
     let dirty = editor.is_dirty();
-    let session = editor.session_id();
     let now = ctx.input(|i| i.time);
     if let Some((from, at)) = st.rename_after_open {
         if now - at > RENAME_AFTER_OPEN_SECS {
@@ -621,12 +640,7 @@ pub(super) fn show(
                 }
             }
             ListEvent::RenameRequested(old, new) => {
-                let searching = folders.is_some() && (search_changed || ctx.text_edit_focused());
-                if !searching
-                    && !library_selected
-                    && library_click.is_none()
-                    && old == editor.draft_name()
-                {
+                if old == editor.draft_name() {
                     editor.name = new;
                 }
             }
@@ -660,7 +674,6 @@ pub(super) fn show(
         st.notice = None;
         st.looking_at = None;
         st.library.selection = Some(selection);
-        kit::cancel_rename(&ctx, RENAME_KEY);
         ctx.request_repaint();
     }
 

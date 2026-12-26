@@ -222,16 +222,24 @@ fn push_family(
 /// The parameter range `[t0, t1]` over which `from + t * dir` lies inside
 /// `[0, window]^2`, or `None` when that range is empty or a single point.
 fn clip_to_window(from: Coordinate, dir: (f64, f64), window: f64) -> Option<(f64, f64)> {
+    clip_to_rectangle(from, dir, [window, window])
+}
+
+fn clip_to_rectangle(
+    from: Coordinate,
+    dir: (f64, f64),
+    [width, height]: [f64; 2],
+) -> Option<(f64, f64)> {
     let mut t0 = f64::NEG_INFINITY;
     let mut t1 = f64::INFINITY;
-    for (p, d) in [(from.x(), dir.0), (from.y(), dir.1)] {
+    for (p, d, edge) in [(from.x(), dir.0, width), (from.y(), dir.1, height)] {
         if d.abs() < 1e-12 {
-            if p < 0.0 || p > window {
+            if p < 0.0 || p > edge {
                 return None;
             }
         } else {
             let a = (0.0 - p) / d;
-            let b = (window - p) / d;
+            let b = (edge - p) / d;
             t0 = t0.max(a.min(b));
             t1 = t1.min(a.max(b));
         }
@@ -295,6 +303,220 @@ fn push_dashes(
 
 fn along(from: Coordinate, dir: (f64, f64), t: f64) -> Coordinate {
     Coordinate::new(from.x() + t * dir.0, from.y() + t * dir.1)
+}
+
+/// Geometry for Library pictures. The original list and drawing previews use
+/// their own clipping and budgets.
+pub(super) struct LibraryGeometry<'a> {
+    families: Vec<LibraryFamily<'a>>,
+    widest: f64,
+}
+
+struct LibraryFamily<'a> {
+    line: &'a FillPatternLine,
+    dir: (f64, f64),
+    step: f64,
+    cycle: f64,
+    strokes: Vec<(f64, f64)>,
+}
+
+impl LibraryFamily<'_> {
+    fn normal_span(&self, [width, height]: [f64; 2]) -> f64 {
+        width * self.dir.1.abs() + height * self.dir.0.abs()
+    }
+
+    fn estimate(&self, size: [f64; 2]) -> f64 {
+        let span = self.normal_span(size);
+        let lines = span / self.step.abs() + 1.0;
+        lines * self.strokes_per_line(size, span)
+    }
+
+    fn strokes_per_line(&self, size: [f64; 2], span: f64) -> f64 {
+        if self.strokes.is_empty() {
+            1.0
+        } else {
+            // Area divided by projected width gives the mean chord length.
+            let chord = size[0] * size[1] / span;
+            (chord / self.cycle + 1.0) * self.strokes.len() as f64
+        }
+    }
+}
+
+impl<'a> LibraryGeometry<'a> {
+    pub(super) fn new(def: &'a FillPatternDef) -> Self {
+        let families: Vec<_> = def.lines.iter().filter_map(|line| {
+            let (sin, cos) = line.angle.sin_cos();
+            let step = line.offset.y() * cos - line.offset.x() * sin;
+            if !step.is_finite() || step.abs() < EPS_MM {
+                return None;
+            }
+            let mut period = 0.0;
+            let mut strokes = Vec::new();
+            for &dash in &line.dash_lengths {
+                if !dash.is_finite() {
+                    return None;
+                }
+                if dash.abs() <= EPS_MM {
+                    strokes.push((period, 0.0));
+                } else if dash > 0.0 {
+                    strokes.push((period, dash));
+                }
+                period += dash.abs();
+            }
+            if !period.is_finite() || (!line.dash_lengths.is_empty() && strokes.is_empty()) {
+                return None;
+            }
+            let cycle = if period > EPS_MM { period } else { DOT_PITCH_MM };
+            Some(LibraryFamily { line, dir: (cos, sin), step, cycle, strokes })
+        }).collect();
+        let widest = families.iter().map(|family| family.step.abs()).fold(0.0, f64::max);
+        Self { families, widest }
+    }
+
+    fn estimate(&self, size: [f64; 2]) -> f64 {
+        self.families.iter().map(|family| family.estimate(size)).sum()
+    }
+
+    /// Five spacings for simple patterns, down to one for dense geometry.
+    pub(super) fn readable_height(&self, aspect: f64, budget: usize) -> f64 {
+        if self.widest <= EPS_MM {
+            return 20.0;
+        }
+        let fits = |height| self.estimate([height * aspect, height]) <= budget as f64;
+        let mut small = self.widest;
+        let mut large = 5.0 * self.widest;
+        if fits(large) {
+            return large;
+        }
+        for _ in 0..12 {
+            let mid = small + (large - small) / 2.0;
+            if fits(mid) {
+                small = mid;
+            } else {
+                large = mid;
+            }
+        }
+        small
+    }
+
+    pub(super) fn segments(
+        &self,
+        corner: Coordinate,
+        size: [f64; 2],
+        dot: f64,
+        budget: usize,
+    ) -> Vec<(Coordinate, Coordinate)> {
+        if budget == 0 || size.iter().any(|v| !v.is_finite() || *v <= 0.0) {
+            return Vec::new();
+        }
+        let thinning = (self.estimate(size) / budget as f64).max(1.0);
+        let mut segments = Vec::new();
+        for (family_index, family) in self.families.iter().enumerate() {
+            let (cos, sin) = family.dir;
+            let origin = Coordinate::new(
+                family.line.origin.x() - corner.x(),
+                family.line.origin.y() - corner.y(),
+            );
+            let normal_x = -sin * size[0];
+            let normal_y = cos * size[1];
+            let min = normal_x.min(0.0) + normal_y.min(0.0);
+            let max = normal_x.max(0.0) + normal_y.max(0.0);
+            let base = -sin * origin.x() + cos * origin.y();
+            let a = (min + EPS_MM - base) / family.step;
+            let b = (max - EPS_MM - base) / family.step;
+            let first = a.min(b).ceil();
+            let count = a.max(b).floor() - first + 1.0;
+            if !count.is_finite() || count <= 0.0 {
+                continue;
+            }
+            let mean_strokes = family.strokes_per_line(size, max - min);
+            let allotment = (count * mean_strokes / thinning).clamp(1.0, budget as f64);
+            let lines = if thinning <= 1.0 {
+                sample_count(count, 1.0, budget)
+            } else if family.strokes.is_empty() {
+                sample_count(count, thinning, budget)
+            } else {
+                // Balance samples along and across the lines. Splitting a
+                // stride in half would collapse a very dashed family to one
+                // line when its dash count vastly exceeds its line count.
+                let across = allotment.sqrt().max(allotment / mean_strokes);
+                sample_count(count, count / across, budget)
+            };
+            // Vary the sample phase between families so parallel families
+            // with the same repeat do not all skip the same part of it.
+            let phase = sample_phase(family_index);
+            for index in 0..lines {
+                let k = first + sample_index(index, count, lines, phase);
+                let anchor = Coordinate::new(
+                    origin.x() + k * family.line.offset.x(),
+                    origin.y() + k * family.line.offset.y(),
+                );
+                let Some((start, end)) = clip_to_rectangle(anchor, family.dir, size) else {
+                    continue;
+                };
+                let mut push = |from, to| {
+                    let to_world = |t| {
+                        let p = along(anchor, family.dir, t);
+                        Coordinate::new(p.x() + corner.x(), p.y() + corner.y())
+                    };
+                    segments.push((to_world(from), to_world(to)));
+                };
+                if family.strokes.is_empty() {
+                    push(start, end);
+                    continue;
+                }
+                let first_cycle = (start / family.cycle).floor();
+                let cycles = (end / family.cycle).ceil() - first_cycle;
+                let stroke_count = family.strokes.len();
+                let slots = cycles * stroke_count as f64;
+                if !slots.is_finite() || slots <= 0.0 {
+                    continue;
+                }
+                let limit = if thinning <= 1.0 {
+                    (budget / lines).max(1)
+                } else {
+                    (allotment / lines as f64).ceil() as usize
+                };
+                let kept = sample_count(slots, 1.0, limit);
+                for dash in 0..kept {
+                    let slot = sample_index(dash, slots, kept, sample_phase(family_index + index));
+                    let cycle = (slot / stroke_count as f64).floor();
+                    let stroke = (slot % stroke_count as f64) as usize;
+                    let (offset, length) = family.strokes[stroke];
+                    let at = (first_cycle + cycle) * family.cycle + offset;
+                    if length == 0.0 && at < start {
+                        continue;
+                    }
+                    let from = at.max(start);
+                    let to = (at + if length == 0.0 { dot } else { length }).min(end);
+                    if to - from > EPS_MM {
+                        push(from, to);
+                    }
+                }
+            }
+        }
+        if segments.len() <= budget {
+            return segments;
+        }
+        // A conservative estimate is enough to bound the work. Apply the
+        // exact budget across the collected stream, including its last family.
+        let count = segments.len() as f64;
+        (0..budget)
+            .map(|i| segments[sample_index(i, count, budget, sample_phase(i)) as usize])
+            .collect()
+    }
+}
+
+fn sample_count(count: f64, stride: f64, limit: usize) -> usize {
+    (count / stride.max(1.0)).ceil().clamp(1.0, limit as f64) as usize
+}
+
+fn sample_index(index: usize, count: f64, samples: usize, phase: f64) -> f64 {
+    ((index as f64 + phase) * count / samples as f64).floor().min(count - 1.0)
+}
+
+fn sample_phase(index: usize) -> f64 {
+    0.25 + 0.5 * (index as f64 * 0.618_033_988_75).fract()
 }
 
 #[cfg(test)]
