@@ -289,6 +289,24 @@ fn open_event(target: SwitchTarget) -> HatchEvent {
     })
 }
 
+/// Whether a thumbnail the host did not paint uses the library's picture.
+/// That holds for any tree section, so a Shared-only host matches one with
+/// the Library.
+fn library_pictures(sections: bool) -> bool {
+    sections
+}
+
+#[cfg(test)]
+mod library_picture_tests {
+    use super::library_pictures;
+
+    #[test]
+    fn shared_only_hosts_draw_the_library_picture_like_library_hosts() {
+        assert!(library_pictures(true));
+        assert!(!library_pictures(false));
+    }
+}
+
 fn guarded_event(st: &mut ListState, target: SwitchTarget) -> HatchEvent {
     match (st.library_copy_folder.take(), target) {
         (Some((Source::Library, folder)), SwitchTarget::SaveCopy(name)) => {
@@ -399,6 +417,18 @@ pub(super) fn show(
     }
     let sections = folders.is_some() || shared.is_some();
     st.library.validate(catalog);
+    // Picking another shared folder (or choosing or removing one) forgets the
+    // Shared view. A copy waiting on the unsaved-draft question for that view
+    // goes with it. The Library is left alone.
+    let shared_identity = shared.as_ref().map(|s| (s.heading.to_owned(), s.chosen));
+    if st.library.sync_shared(shared_identity)
+        && matches!(st.library_copy_folder, Some((Source::Shared, _)))
+    {
+        if matches!(st.guard.asking(), Some(SwitchTarget::SaveCopy(_))) {
+            let _ = st.guard.choose(SwitchChoice::Cancel);
+        }
+        st.library_copy_folder = None;
+    }
     let library_selected = st.library.selection.is_some();
     let looking = st.looking_at.is_some() || library_selected;
     let mut search = st.library.search.clone();
@@ -461,7 +491,7 @@ pub(super) fn show(
                     // A host that paints nothing gets the kit's own preview, in
                     // the list's text colour.
                     if !host.paint_thumbnail(ui.painter(), rect, entry) {
-                        if folders.is_some() {
+                        if library_pictures(sections) {
                             library::paint_picture(ui, rect, entry);
                         } else {
                             let paint = if drawing.is_some() {

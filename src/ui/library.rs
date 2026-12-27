@@ -209,9 +209,29 @@ pub(super) struct State {
     flipped: HashSet<FolderPath>,
     shared_flipped: HashSet<FolderPath>,
     gallery_visit: u64,
+    // The shared heading and chosen flag seen last frame.
+    // None until the first frame looks at the catalog.
+    shared_identity: Option<Option<(String, bool)>>,
 }
 
 impl State {
+    /// Forgets the Shared view when its heading or chosen flag changes: its
+    /// folds, its open menu, and a Shared selection. Library state is kept.
+    /// Returns true when it reset.
+    pub(super) fn sync_shared(&mut self, identity: Option<(String, bool)>) -> bool {
+        // The first look only records what is there: nothing has changed yet.
+        let seen = self.shared_identity.replace(identity.clone());
+        if seen.is_none_or(|seen| seen == identity) {
+            return false;
+        }
+        self.shared_flipped.clear();
+        self.shared_menu_open = false;
+        if self.source == Source::Shared {
+            self.selection = None;
+        }
+        true
+    }
+
     pub(super) fn select(&mut self, source: Source, selection: Selection) {
         if matches!(selection, Selection::Folder(_)) {
             self.gallery_visit = self.gallery_visit.wrapping_add(1);
@@ -1851,6 +1871,7 @@ mod tests {
 
     #[derive(Default)]
     struct TestShared {
+        heading: Option<&'static str>,
         chosen: bool,
         root: Option<LibraryFolder>,
         message: Option<&'static str>,
@@ -1873,7 +1894,7 @@ mod tests {
         fn shared_library(&self) -> Option<crate::model::catalog::SharedSection<'_>> {
             let shared = self.shared.as_ref()?;
             Some(crate::model::catalog::SharedSection {
-                heading: "Team Patterns",
+                heading: shared.heading.unwrap_or("Team Patterns"),
                 chosen: shared.chosen,
                 root: shared.root.as_ref(),
                 message: shared.message,
@@ -2886,6 +2907,79 @@ mod tests {
     fn pattern_selected(state: &State, path: &[String], name: &str) -> bool {
         matches!(&state.selection, Some(Selection::Pattern(p, n))
             if p.as_slice() == path && n.eq_ignore_ascii_case(name))
+    }
+
+    #[test]
+    fn changing_the_shared_folder_forgets_only_the_shared_view() {
+        let path = vec!["Masonry".into(), "Brick".into()];
+        let clear = Query::new("");
+        let mut state = State::default();
+        let team = Some(("Team Patterns".to_owned(), true));
+        assert!(!state.sync_shared(team.clone()), "the first look only records");
+        assert!(!state.sync_shared(team.clone()), "same folder is no change");
+
+        state.toggle(Source::Shared, &[], &clear);
+        state.shared_menu_open = true;
+        state.select(Source::Shared, Selection::Pattern(path.clone(), "Shared".into()));
+        state.toggle(Source::Library, &[], &clear);
+
+        // Picking another folder changes the heading.
+        assert!(state.sync_shared(Some(("Other Team".into(), true))));
+        assert!(state.open(Source::Shared, &[], &clear), "Shared fold reset to its default");
+        assert!(!state.shared_menu_open);
+        assert_eq!(state.selection_in(Source::Shared), None);
+        // The Library fold survives the reset.
+        assert!(!state.open(Source::Library, &[], &clear));
+    }
+
+    #[test]
+    fn shared_reset_keeps_a_library_selection() {
+        let path = vec!["Masonry".into(), "Brick".into()];
+        let mut state = State::default();
+        state.sync_shared(Some(("Team Patterns".into(), true)));
+        let library = Selection::Pattern(path.clone(), "Shared".into());
+        state.select(Source::Library, library.clone());
+        assert!(state.sync_shared(Some(("Other Team".into(), true))));
+        assert_eq!(state.selection_in(Source::Library), Some(&library));
+    }
+
+    #[test]
+    fn changing_the_shared_folder_cancels_a_pending_shared_save_only() {
+        let mut catalog = shared_catalog();
+        let mut rig = Rig::default();
+        for _ in 0..3 {
+            rig.frame(&catalog, vec![]);
+        }
+        let (_, labels) = rig.frame(&catalog, vec![]);
+        rig.click(
+            &catalog,
+            label_rect(&labels, "Root Match").center(),
+            egui::PointerButton::Primary,
+        );
+        assert_eq!(
+            super::super::list::ask_to_save_read_only_copy(
+                &rig.ctx,
+                Source::Shared,
+                vec![],
+                "Root Match".into(),
+                true,
+            ),
+            None
+        );
+        for _ in 0..3 {
+            rig.frame(&catalog, vec![]);
+        }
+        let (_, labels) = rig.frame(&catalog, vec![]);
+        assert!(labels.iter().any(|(text, _)| text == "Discard"));
+
+        catalog.shared.as_mut().unwrap().heading = Some("Other Team");
+        for _ in 0..3 {
+            rig.frame(&catalog, vec![]);
+        }
+        let (events, labels) = rig.frame(&catalog, vec![]);
+        assert!(events.is_empty());
+        assert!(!labels.iter().any(|(text, _)| text == "Discard"));
+        assert!(looking_at_shared(&rig.ctx).is_none());
     }
 
     #[test]

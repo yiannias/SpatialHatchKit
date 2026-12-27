@@ -5679,11 +5679,10 @@ fn render_viewport_impl(
     };
     let mut areas = (egui::Rect::ZERO, egui::Rect::ZERO);
     let mut looking = false;
-    let list_width = if catalog.library().is_some() {
-        340.0
-    } else {
-        spatial_ui_kit::manager_window::LIST_WIDTH
-    };
+    let list_width = list_column_width(
+        catalog.library().is_some(),
+        catalog.shared_library().is_some(),
+    );
     let output = spatial_ui_kit::manager_window::ManagerWindow::new(
         egui::Id::unique("hatch_pattern_editor_window"),
         saved_zoom,
@@ -17385,5 +17384,29 @@ mod boundary_hints_switch {
                 }
             }
         }
+    }
+}
+
+/// The list column's width: wider whenever the Library or the Shared section
+/// is shown, since both carry the folder tree.
+fn list_column_width(library: bool, shared: bool) -> f32 {
+    if library || shared {
+        340.0
+    } else {
+        spatial_ui_kit::manager_window::LIST_WIDTH
+    }
+}
+
+#[cfg(test)]
+mod list_column_width_tests {
+    use super::list_column_width;
+    use spatial_ui_kit::manager_window::LIST_WIDTH;
+
+    #[test]
+    fn library_or_shared_widens_the_list_column() {
+        assert_eq!(list_column_width(false, false), LIST_WIDTH);
+        assert_eq!(list_column_width(true, false), 340.0);
+        assert_eq!(list_column_width(false, true), 340.0);
+        assert_eq!(list_column_width(true, true), 340.0);
     }
 }
