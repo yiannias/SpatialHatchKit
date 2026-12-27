@@ -67,6 +67,21 @@ pub struct LibraryFolder {
     pub patterns: Vec<LibraryPattern>,
 }
 
+/// A host-provided snapshot of the optional shared pattern folder.
+#[derive(Default)]
+pub struct SharedSection<'a> {
+    /// Title to show above the shared patterns.
+    pub heading: &'a str,
+    /// Whether a folder has been chosen, even if it cannot be reached.
+    pub chosen: bool,
+    /// Available patterns and subfolders. The root's own name is hidden.
+    pub root: Option<&'a LibraryFolder>,
+    /// Status to show above the available patterns, when supplied.
+    pub message: Option<&'a str>,
+    /// Whether the host accepts copies from My Patterns into this folder.
+    pub can_copy_into: bool,
+}
+
 impl FillPatternDefData {
     /// A checksum of what the pattern draws: its hatch lines and the solid
     /// flag. Not the name (a rename is not an edit), not the editable source
@@ -131,6 +146,11 @@ pub trait PatternCatalog {
 
     /// The optional, read-only pattern library shown by hosts that opt in.
     fn library(&self) -> Option<&[LibraryFolder]> {
+        None
+    }
+
+    /// The optional shared pattern folder. `None` hides the entire section.
+    fn shared_library(&self) -> Option<SharedSection<'_>> {
         None
     }
 
@@ -203,6 +223,11 @@ pub(crate) fn entry(name: &str) -> FillPatternDefData {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn catalog_without_shared_folder_support_defaults_to_none() {
+        assert!(VecCatalog(vec![]).shared_library().is_none());
+    }
 
     #[test]
     fn find_is_case_insensitive() {

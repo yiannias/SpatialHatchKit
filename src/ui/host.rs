@@ -117,6 +117,24 @@ pub enum HatchEvent {
         /// The source pattern name within the folder.
         name: String,
     },
+    /// Ask the host to choose a shared pattern folder.
+    ChooseSharedFolder,
+    /// Ask the host to stop showing the chosen shared folder.
+    RemoveSharedFolder,
+    /// Copy a shared pattern into My Patterns under a free name, after asking
+    /// about unsaved changes. Resolve it with `ui::library::find_shared` and
+    /// check `ui::library::looking_at_shared` before opening a delayed copy.
+    SaveSharedCopy {
+        /// The path within the shared folder. An empty path means the root.
+        folder: Vec<String>,
+        /// The source pattern name within the folder.
+        name: String,
+    },
+    /// Ask the host to copy a saved My Patterns entry into the shared folder.
+    CopyToShared {
+        /// The saved pattern name within My Patterns.
+        name: String,
+    },
     /// Add patterns read from a `.pat` file, each with its clash choice.
     Import {
         /// Each parsed pattern paired with how to resolve a name clash.

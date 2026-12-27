@@ -35,7 +35,7 @@ use crate::session::{GuardStep, ImportSession, SwitchChoice, SwitchGuard, Switch
 pub(super) use crate::session::{copy_draft_name, new_draft_name};
 use crate::ui::drawing_patterns;
 use crate::ui::host::{MenuAction, MenuItem, MenuRequestId};
-use crate::ui::library::{self, Query, Selection};
+use crate::ui::library::{self, Query, Selection, Source};
 use crate::ui::thumbnail::paint_builtin_thumbnail;
 use crate::ui::{DwgImportOutcome, HatchEditorRequest, HatchEvent, HatchHost};
 use spatial_ui_kit::manager_window::{ListButton, ListColumn, ManagerBody, equal_buttons};
@@ -50,6 +50,8 @@ pub const LIST_SCALE: f32 = 0.72;
 
 const STATE_KEY: &str = "hatch_kit_pattern_list_state";
 pub(super) const IMPORT_SVG_ACTION: u32 = 4;
+const COPY_TO_SHARED_ACTION: u32 = 5;
+const COPY_TO_SHARED_LABEL: &str = "Copy to Shared";
 /// Key of the list's in-place rename in the kit list widget.
 pub(super) const RENAME_KEY: &str = "hatch_pattern_list";
 /// How long a New / Copy waits for its draft before the pending rename is
@@ -78,8 +80,8 @@ struct ListState {
     /// session, and any draft in it, waits underneath.
     looking_at: Option<String>,
     library: library::State,
-    /// The source folder of the copy currently waiting on the switch guard.
-    library_copy_folder: Option<library::FolderPath>,
+    /// The source and folder of the copy waiting on the switch guard.
+    library_copy_folder: Option<(Source, library::FolderPath)>,
     library_copy_sent_from: Option<u64>,
     editor_viewport: Option<egui::ViewportId>,
 }
@@ -144,18 +146,19 @@ pub(super) fn ask_to_save_copy(
     ask_to_save(ctx, None, name, dirty)
 }
 
-pub(super) fn ask_to_save_library_copy(
+pub(super) fn ask_to_save_read_only_copy(
     ctx: &egui::Context,
+    source: Source,
     folder: library::FolderPath,
     name: String,
     dirty: bool,
 ) -> Option<HatchEvent> {
-    ask_to_save(ctx, Some(folder), name, dirty)
+    ask_to_save(ctx, Some((source, folder)), name, dirty)
 }
 
 fn ask_to_save(
     ctx: &egui::Context,
-    folder: Option<library::FolderPath>,
+    folder: Option<(Source, library::FolderPath)>,
     name: String,
     dirty: bool,
 ) -> Option<HatchEvent> {
@@ -175,8 +178,9 @@ fn ask_to_save(
     event
 }
 
-pub(super) fn library_selection(ctx: &egui::Context) -> Option<Selection> {
-    load(ctx).library.selection
+pub(super) fn read_only_selection(ctx: &egui::Context) -> Option<(Source, Selection)> {
+    let state = load(ctx).library;
+    Some((state.source, state.selection?))
 }
 
 pub(super) fn library_gallery_visit(ctx: &egui::Context) -> u64 {
@@ -204,11 +208,16 @@ pub(super) fn set_library_state(ctx: &egui::Context, library: library::State) {
     store(ctx, state);
 }
 
+#[cfg(test)]
 pub(super) fn select_library(ctx: &egui::Context, selection: Selection) {
+    select_read_only(ctx, Source::Library, selection);
+}
+
+pub(super) fn select_read_only(ctx: &egui::Context, source: Source, selection: Selection) {
     let mut state = load(ctx);
     state.looking_at = None;
     state.notice = None;
-    state.library.select(selection);
+    state.library.select(source, selection);
     store(ctx, state);
     ctx.request_repaint();
 }
@@ -282,7 +291,12 @@ fn open_event(target: SwitchTarget) -> HatchEvent {
 
 fn guarded_event(st: &mut ListState, target: SwitchTarget) -> HatchEvent {
     match (st.library_copy_folder.take(), target) {
-        (Some(folder), SwitchTarget::SaveCopy(name)) => HatchEvent::SaveLibraryCopy { folder, name },
+        (Some((Source::Library, folder)), SwitchTarget::SaveCopy(name)) => {
+            HatchEvent::SaveLibraryCopy { folder, name }
+        }
+        (Some((Source::Shared, folder)), SwitchTarget::SaveCopy(name)) => {
+            HatchEvent::SaveSharedCopy { folder, name }
+        }
         (_, target) => open_event(target),
     }
 }
@@ -379,12 +393,17 @@ pub(super) fn show(
         .take()
         .filter(|name| drawing_patterns::find(catalog, name).is_some());
     let folders = catalog.library();
+    let shared = catalog.shared_library();
+    if shared.is_none() {
+        st.library.shared_menu_open = false;
+    }
+    let sections = folders.is_some() || shared.is_some();
     st.library.validate(catalog);
     let library_selected = st.library.selection.is_some();
     let looking = st.looking_at.is_some() || library_selected;
     let mut search = st.library.search.clone();
-    let query = Query::new(if folders.is_some() { &search } else { "" });
-    let drawing_hits: Vec<_> = if folders.is_some() {
+    let query = Query::new(if sections { &search } else { "" });
+    let drawing_hits: Vec<_> = if sections {
         drawing
             .into_iter()
             .flatten()
@@ -403,7 +422,7 @@ pub(super) fn show(
             st.rename_after_open = None;
         } else if from != session
             && !library_selected
-            && (folders.is_none() || !ctx.text_edit_focused())
+            && (!sections || !ctx.text_edit_focused())
         {
             st.rename_after_open = None;
             if let Some(draft) = draft {
@@ -412,7 +431,7 @@ pub(super) fn show(
         }
     }
     let rename_open = kit::rename_is_open(&ctx, RENAME_KEY);
-    if folders.is_some() && rename_open {
+    if sections && rename_open {
         st.library.mine_folded = false;
     }
 
@@ -465,7 +484,7 @@ pub(super) fn show(
         rows.push(ListRow::style(draft));
     }
     let selected_index = if looking {
-        // The one selected row is in the drawing's section.
+        // The selected row belongs to a read-only section.
         None
     } else if input.draft.is_some() {
         show_draft.map(|_| rows.len() - 1)
@@ -504,11 +523,11 @@ pub(super) fn show(
     // What a button or the row menu asked for. The list's closures all run
     // inside one call, where the editor is already borrowed by the row menu,
     // so they record the choice and it is acted on after the list is drawn.
-    #[derive(Clone, Copy)]
     enum Ask {
         New,
         Edit,
         Copy,
+        CopyToShared(String),
         Delete,
         Import,
         ImportSvg,
@@ -519,8 +538,13 @@ pub(super) fn show(
     let formats = [PatternExport::Pat, PatternExport::Svg, PatternExport::Dwg]
         .map(|format| (format, editor.can_export(format)));
     let can_export_row = |row: &str| selected_name.as_deref() == Some(row) && !looking;
+    let can_copy_to_shared = |row: &str| {
+        shared.as_ref().is_some_and(|shared| shared.can_copy_into)
+            && Some(row) != draft
+            && names.contains(&row)
+    };
     let native_items = |row: &str| {
-        vec![
+        let mut items = vec![
             MenuItem::Separator,
             MenuItem::action(MenuAction::Extra(0), "New", true),
             MenuItem::Submenu {
@@ -539,7 +563,15 @@ pub(super) fn show(
                     )))
                     .collect(),
             },
-        ]
+        ];
+        if can_copy_to_shared(row) {
+            items.push(MenuItem::action(
+                MenuAction::Extra(COPY_TO_SHARED_ACTION),
+                COPY_TO_SHARED_LABEL,
+                true,
+            ));
+        }
+        items
     };
     let mut offer = |request: &kit::MenuRequest| host.show_pattern_menu(request);
     let mut choose = |action, row: &str| {
@@ -547,6 +579,8 @@ pub(super) fn show(
             ask.set(Some(Ask::New));
         } else if action == IMPORT_SVG_ACTION && can_export_row(row) {
             ask.set(Some(Ask::ImportSvg));
+        } else if action == COPY_TO_SHARED_ACTION && can_copy_to_shared(row) {
+            ask.set(Some(Ask::CopyToShared(row.to_owned())));
         } else if let Some(&(format, _)) =
             formats.iter().find(|&&(format, _)| format as u32 == action)
         {
@@ -564,6 +598,12 @@ pub(super) fn show(
                 .response
                 .on_disabled_hover_text("Open this pattern first to export it");
         });
+        if can_copy_to_shared(row_name)
+            && ui.add(egui::Button::new(COPY_TO_SHARED_LABEL).frame(false)).clicked()
+        {
+            ask.set(Some(Ask::CopyToShared(row_name.to_owned())));
+            return true;
+        }
         false
     };
     let has_selection = selected_name
@@ -578,6 +618,11 @@ pub(super) fn show(
         !visible_names.is_empty()
             || draft_matches
             || !drawing_hits.is_empty()
+            || shared
+                .as_ref()
+                .filter(|shared| shared.chosen)
+                .and_then(|shared| shared.root)
+                .is_some_and(|root| query.folder(root))
             || folders.is_some_and(|folders| folders.iter().any(|folder| query.folder(folder))),
     );
     let draw_buttons = |ui: &mut egui::Ui| {
@@ -588,7 +633,7 @@ pub(super) fn show(
             ListButton::new("Delete").enabled(has_selection),
         ];
         if let Some(index) = equal_buttons(ui, &buttons) {
-            ask.set(Some([Ask::New, Ask::Edit, Ask::Copy, Ask::Delete][index]));
+            ask.set([Ask::New, Ask::Edit, Ask::Copy, Ask::Delete].into_iter().nth(index));
         }
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
@@ -614,11 +659,11 @@ pub(super) fn show(
         .extra_menu(&mut extra)
         .host_menu(&mut offer)
         .host_menu_items(&native_items, &mut choose);
-    let list = if let Some(folders) = folders {
+    let list = if sections {
         let scale = body.scale();
         let mut list = kit::ListOutput::default();
         // The switch writes its new mode while the scroll area is being drawn.
-        // Use one mode for all three sources, then repaint on a change.
+        // Use one mode for every section, then repaint on a change.
         let mut row_mode = mode;
         let mine_open = query.active() || !st.library.mine_folded;
         body.list(
@@ -689,9 +734,27 @@ pub(super) fn show(
                     }
                 }
 
-                library::source_divider(ui, scale);
-                library_click =
-                    library::section(ui, &mut st.library, folders, &query, row_mode, scale);
+                if let Some(shared) = &shared {
+                    library::source_divider(ui, scale);
+                    let (selection, event) = library::shared_section(
+                        ui,
+                        &mut st.library,
+                        shared,
+                        &query,
+                        row_mode,
+                        scale,
+                    );
+                    library_click = selection.map(|selection| (Source::Shared, selection));
+                    events.extend(event);
+                }
+                if let Some(folders) = folders {
+                    library::source_divider(ui, scale);
+                    if let Some(selection) =
+                        library::section(ui, &mut st.library, folders, &query, row_mode, scale)
+                    {
+                        library_click = Some((Source::Library, selection));
+                    }
+                }
                 if let Some(message) = &empty_message {
                     ui.add(egui::Label::new(message).truncate().selectable(false))
                         .hover_hint(message);
@@ -816,14 +879,14 @@ pub(super) fn show(
         st.looking_at = Some(name);
         st.library.selection = None;
     }
-    if let Some(selection) = library_click {
+    if let Some((source, selection)) = library_click {
         st.notice = None;
         st.looking_at = None;
-        st.library.select(selection);
+        st.library.select(source, selection);
         ctx.request_repaint();
     }
 
-    match ask.get() {
+    match ask.take() {
         Some(Ask::New) => request(&mut st, SwitchTarget::New, dirty, session, now, events),
         Some(Ask::Edit) => {
             if let Some(name) = &selected_name {
@@ -849,6 +912,7 @@ pub(super) fn show(
                 );
             }
         }
+        Some(Ask::CopyToShared(name)) => events.push(HatchEvent::CopyToShared { name }),
         Some(Ask::Delete) => {
             if let Some(name) = &selected_name {
                 begin_delete(&mut st, name);

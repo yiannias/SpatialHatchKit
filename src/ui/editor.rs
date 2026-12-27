@@ -5715,7 +5715,7 @@ fn render_viewport_impl(
             state,
             &mut events,
         );
-        let library_selection = super::list::library_selection(&ctx);
+        let library_selection = super::list::read_only_selection(&ctx);
         let looking_at = super::list::looking_at(&ctx);
         let drawing_selection = looking_at.as_deref().and_then(|name| drawing_patterns::find(catalog, name));
         if library_selection.is_some() || drawing_selection.is_some() {
@@ -5733,7 +5733,7 @@ fn render_viewport_impl(
                 ctx.request_repaint();
             }
         }
-        if let Some(selection) = library_selection {
+        if let Some((source, selection)) = library_selection {
             looking = true;
             let border = pane_border_for(ui, host);
             let notice = if footer_messages {
@@ -5745,17 +5745,18 @@ fn render_viewport_impl(
                 ui,
                 body,
                 catalog,
-                selection,
+                (source, selection),
                 host.theme().surface,
                 border,
                 notice,
             ) {
                 Some(super::library::ViewAction::Select(selection)) => {
-                    super::list::select_library(&ctx, selection);
+                    super::list::select_read_only(&ctx, source, selection);
                 }
                 Some(super::library::ViewAction::Save(folder, name)) => {
-                    events.extend(super::list::ask_to_save_library_copy(
+                    events.extend(super::list::ask_to_save_read_only_copy(
                         &ctx,
+                        source,
                         folder,
                         name,
                         state.is_dirty(),
@@ -5868,7 +5869,9 @@ fn render_viewport_impl(
     }
     let zoom = output.zoom;
     events.append(&mut state.pending_events);
-    if events.iter().any(|event| matches!(event, HatchEvent::SaveLibraryCopy { .. })) {
+    if events.iter().any(|event| {
+        matches!(event, HatchEvent::SaveLibraryCopy { .. } | HatchEvent::SaveSharedCopy { .. })
+    }) {
         super::list::library_copy_sent(&ctx, state.session_id());
     }
     // A saved copy has its own document name, but the request may still name
