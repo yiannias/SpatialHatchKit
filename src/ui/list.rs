@@ -33,11 +33,11 @@ use crate::model::editor::{parse_pat_comments, parse_pat_text};
 use crate::session::{GuardStep, ImportSession, SwitchChoice, SwitchGuard, SwitchTarget};
 /// Draft-name helpers the list shares with the session module.
 pub(super) use crate::session::{copy_draft_name, new_draft_name};
-use crate::ui::drawing_patterns;
 use crate::ui::host::{MenuAction, MenuItem, MenuRequestId};
-use crate::ui::library::{self, Query, Selection, Source};
+use crate::ui::library::{self, Libraries, Query, Selection, Source};
 use crate::ui::thumbnail::paint_builtin_thumbnail;
-use crate::ui::{DwgImportOutcome, HatchEditorRequest, HatchEvent, HatchHost};
+use crate::ui::{DwgImportOutcome, HatchEditorRequest, HatchEvent, HatchHost, ListHeading};
+use super::{drawing_patterns, headings};
 use spatial_ui_kit::manager_window::{ListButton, ListColumn, ManagerBody, equal_buttons};
 use spatial_ui_kit::sketch::StyleListMode;
 use spatial_ui_kit::style_list::{self as kit, ListEvent, ListRow, StyleList};
@@ -50,8 +50,8 @@ pub const LIST_SCALE: f32 = 0.72;
 
 const STATE_KEY: &str = "hatch_kit_pattern_list_state";
 pub(super) const IMPORT_SVG_ACTION: u32 = 4;
-const COPY_TO_SHARED_ACTION: u32 = 5;
-const COPY_TO_SHARED_LABEL: &str = "Copy to Shared";
+const FIRST_COPY_ACTION: u32 = 5;
+const COPY_TO_LIBRARY_LABEL: &str = "Copy to Library";
 /// Key of the list's in-place rename in the kit list widget.
 pub(super) const RENAME_KEY: &str = "hatch_pattern_list";
 /// How long a New / Copy waits for its draft before the pending rename is
@@ -80,6 +80,9 @@ struct ListState {
     /// session, and any draft in it, waits underneath.
     looking_at: Option<String>,
     library: library::State,
+    headings: headings::State,
+    copy_actions: std::collections::HashMap<String, u32>,
+    next_copy_action: u32,
     /// The source and folder of the copy waiting on the switch guard.
     library_copy_folder: Option<(Source, library::FolderPath)>,
     library_copy_sent_from: Option<u64>,
@@ -114,6 +117,7 @@ pub fn reset(ctx: &egui::Context) {
     );
     kit::cancel_rename(ctx, RENAME_KEY);
     kit::cancel_host_menu(ctx, RENAME_KEY);
+    headings::reset(ctx);
 }
 
 /// Returns a native pattern-menu choice to the editor. Pass `None` for
@@ -176,6 +180,13 @@ fn ask_to_save(
     store(ctx, state);
     ctx.request_repaint();
     event
+}
+
+#[cfg(test)]
+pub(super) fn mark_pending_copy_as_applying(ctx: &egui::Context) {
+    let mut state = load(ctx);
+    assert_eq!(state.guard.choose(SwitchChoice::Apply), GuardStep::StartApply);
+    store(ctx, state);
 }
 
 pub(super) fn read_only_selection(ctx: &egui::Context) -> Option<(Source, Selection)> {
@@ -289,21 +300,30 @@ fn open_event(target: SwitchTarget) -> HatchEvent {
     })
 }
 
-/// Whether a thumbnail the host did not paint uses the library's picture.
-/// That holds for any tree section, so a Shared-only host matches one with
-/// the Library.
-fn library_pictures(sections: bool) -> bool {
-    sections
+pub(super) fn heading_input_active(ctx: &egui::Context) -> bool {
+    load(ctx).headings.busy()
 }
 
-#[cfg(test)]
-mod library_picture_tests {
-    use super::library_pictures;
-
-    #[test]
-    fn shared_only_hosts_draw_the_library_picture_like_library_hosts() {
-        assert!(library_pictures(true));
-        assert!(!library_pictures(false));
+fn copy_menu(
+    destinations: &[(u32, &crate::model::catalog::LibrarySection<'_>)],
+) -> Option<MenuItem> {
+    match destinations {
+        [] => None,
+        [(id, _)] => Some(MenuItem::action(
+            MenuAction::Extra(*id),
+            COPY_TO_LIBRARY_LABEL,
+            true,
+        )),
+        _ => Some(MenuItem::Submenu {
+            label: COPY_TO_LIBRARY_LABEL.into(),
+            enabled: true,
+            items: destinations
+                .iter()
+                .map(|(id, section)| {
+                    MenuItem::action(MenuAction::Extra(*id), section.heading, true)
+                })
+                .collect(),
+        }),
     }
 }
 
@@ -312,8 +332,12 @@ fn guarded_event(st: &mut ListState, target: SwitchTarget) -> HatchEvent {
         (Some((Source::Library, folder)), SwitchTarget::SaveCopy(name)) => {
             HatchEvent::SaveLibraryCopy { folder, name }
         }
-        (Some((Source::Shared, folder)), SwitchTarget::SaveCopy(name)) => {
-            HatchEvent::SaveSharedCopy { folder, name }
+        (Some((Source::Named(library), folder)), SwitchTarget::SaveCopy(name)) => {
+            HatchEvent::SaveFromLibrary {
+                library,
+                folder,
+                name,
+            }
         }
         (_, target) => open_event(target),
     }
@@ -378,6 +402,7 @@ pub(super) fn show(
     body: &mut ManagerBody,
     host: &dyn HatchHost,
     catalog: &dyn PatternCatalog,
+    libraries: &Libraries<'_>,
     input: &ListInput<'_>,
     editor: &mut PatternEditorState,
     events: &mut Vec<HatchEvent>,
@@ -389,6 +414,21 @@ pub(super) fn show(
     if st.library_copy_sent_from.is_some_and(|from| from != session) {
         st.library.selection = None;
         st.library_copy_sent_from = None;
+    }
+
+    let changed_roots = st.library.sync(libraries);
+    if st
+        .library_copy_folder
+        .as_ref()
+        .is_some_and(|(source, folder)| match (source, st.guard.target()) {
+            (Source::Named(id), Some(SwitchTarget::SaveCopy(name))) => {
+                changed_roots.contains(id) || !libraries.has_pattern(source, folder, name)
+            }
+            _ => false,
+        })
+    {
+        st.guard = SwitchGuard::default();
+        st.library_copy_folder = None;
     }
 
     // The app answered an Apply that a switch was waiting on.
@@ -410,25 +450,30 @@ pub(super) fn show(
         .looking_at
         .take()
         .filter(|name| drawing_patterns::find(catalog, name).is_some());
-    let folders = catalog.library();
-    let shared = catalog.shared_library();
-    if shared.is_none() {
-        st.library.shared_menu_open = false;
-    }
-    let sections = folders.is_some() || shared.is_some();
-    st.library.validate(catalog);
-    // Picking another shared folder (or choosing or removing one) forgets the
-    // Shared view. A copy waiting on the unsaved-draft question for that view
-    // goes with it. The Library is left alone.
-    let shared_identity = shared.as_ref().map(|s| (s.heading.to_owned(), s.chosen));
-    if st.library.sync_shared(shared_identity)
-        && matches!(st.library_copy_folder, Some((Source::Shared, _)))
-    {
-        if matches!(st.guard.asking(), Some(SwitchTarget::SaveCopy(_))) {
-            let _ = st.guard.choose(SwitchChoice::Cancel);
-        }
-        st.library_copy_folder = None;
-    }
+    let sections = libraries.shown();
+    let show_drawing = drawing.is_some() || matches!(libraries, Libraries::Named(_));
+    let named = libraries.named();
+    // A native reply must keep its destination if the host reorders sections
+    // while the menu is open. Never recycle a removed section's menu ID.
+    st.copy_actions
+        .retain(|id, _| named.iter().any(|section| section.id == *id));
+    let destinations: Vec<_> = named
+        .iter()
+        .filter(|section| section.can_copy_into)
+        .map(|section| {
+            let id = st
+                .copy_actions
+                .entry(section.id.clone())
+                .or_insert_with(|| {
+                    let id = st.next_copy_action.max(FIRST_COPY_ACTION);
+                    assert!(id < headings::FIRST_HEADING_ACTION);
+                    st.next_copy_action = id + 1;
+                    id
+                });
+            (*id, section)
+        })
+        .collect();
+    let copy_item = copy_menu(&destinations);
     let library_selected = st.library.selection.is_some();
     let looking = st.looking_at.is_some() || library_selected;
     let mut search = st.library.search.clone();
@@ -491,7 +536,7 @@ pub(super) fn show(
                     // A host that paints nothing gets the kit's own preview, in
                     // the list's text colour.
                     if !host.paint_thumbnail(ui.painter(), rect, entry) {
-                        if library_pictures(sections) {
+                        if sections {
                             library::paint_picture(ui, rect, entry);
                         } else {
                             let paint = if drawing.is_some() {
@@ -557,7 +602,7 @@ pub(super) fn show(
         New,
         Edit,
         Copy,
-        CopyToShared(String),
+        CopyToLibrary { library: String, name: String },
         Delete,
         Import,
         ImportSvg,
@@ -568,10 +613,19 @@ pub(super) fn show(
     let formats = [PatternExport::Pat, PatternExport::Svg, PatternExport::Dwg]
         .map(|format| (format, editor.can_export(format)));
     let can_export_row = |row: &str| selected_name.as_deref() == Some(row) && !looking;
-    let can_copy_to_shared = |row: &str| {
-        shared.as_ref().is_some_and(|shared| shared.can_copy_into)
-            && Some(row) != draft
-            && names.contains(&row)
+    let saved_row = |row: &str| Some(row) != draft && names.contains(&row);
+    let copy_choice = |id, name: &str| {
+        if let Some((_, section)) = destinations.iter().find(|(action, _)| *action == id)
+            && saved_row(name)
+        {
+            ask.set(Some(Ask::CopyToLibrary {
+                library: section.id.clone(),
+                name: name.to_owned(),
+            }));
+            true
+        } else {
+            false
+        }
     };
     let native_items = |row: &str| {
         let mut items = vec![
@@ -594,12 +648,8 @@ pub(super) fn show(
                     .collect(),
             },
         ];
-        if can_copy_to_shared(row) {
-            items.push(MenuItem::action(
-                MenuAction::Extra(COPY_TO_SHARED_ACTION),
-                COPY_TO_SHARED_LABEL,
-                true,
-            ));
+        if saved_row(row) {
+            items.extend(copy_item.clone());
         }
         items
     };
@@ -609,12 +659,12 @@ pub(super) fn show(
             ask.set(Some(Ask::New));
         } else if action == IMPORT_SVG_ACTION && can_export_row(row) {
             ask.set(Some(Ask::ImportSvg));
-        } else if action == COPY_TO_SHARED_ACTION && can_copy_to_shared(row) {
-            ask.set(Some(Ask::CopyToShared(row.to_owned())));
         } else if let Some(&(format, _)) =
             formats.iter().find(|&&(format, _)| format as u32 == action)
         {
             ask.set(Some(Ask::Export(format)));
+        } else {
+            copy_choice(action, row);
         }
     };
     let mut extra = |ui: &mut egui::Ui, row_name: &str| -> bool {
@@ -628,11 +678,12 @@ pub(super) fn show(
                 .response
                 .on_disabled_hover_text("Open this pattern first to export it");
         });
-        if can_copy_to_shared(row_name)
-            && ui.add(egui::Button::new(COPY_TO_SHARED_LABEL).frame(false)).clicked()
+        if saved_row(row_name)
+            && let Some(item) = &copy_item
+            && let Some(MenuAction::Extra(id)) =
+                headings::draw_items(ui, std::slice::from_ref(item), RENAME_KEY)
         {
-            ask.set(Some(Ask::CopyToShared(row_name.to_owned())));
-            return true;
+            return copy_choice(id, row_name);
         }
         false
     };
@@ -648,12 +699,12 @@ pub(super) fn show(
         !visible_names.is_empty()
             || draft_matches
             || !drawing_hits.is_empty()
-            || shared
-                .as_ref()
-                .filter(|shared| shared.chosen)
-                .and_then(|shared| shared.root)
-                .is_some_and(|root| query.folder(root))
-            || folders.is_some_and(|folders| folders.iter().any(|folder| query.folder(folder))),
+            || named
+                .iter()
+                .filter_map(|section| section.root)
+                .any(|root| query.folder(root))
+            || matches!(libraries, Libraries::Legacy(Some(folders))
+                if folders.iter().any(|folder| query.folder(folder))),
     );
     let draw_buttons = |ui: &mut egui::Ui| {
         let buttons = [
@@ -689,6 +740,8 @@ pub(super) fn show(
         .extra_menu(&mut extra)
         .host_menu(&mut offer)
         .host_menu_items(&native_items, &mut choose);
+    let mut headings =
+        headings::Headings::new(&ctx, &mut st.headings, host, libraries, show_drawing);
     let list = if sections {
         let scale = body.scale();
         let mut list = kit::ListOutput::default();
@@ -705,13 +758,37 @@ pub(super) fn show(
                 button_rows: 2,
             },
             |ui| {
-                let mine = library::source_heading(
-                    ui,
-                    "My Patterns",
-                    visible_names.len() + usize::from(draft_matches),
-                    mine_open,
-                    scale,
-                );
+                let mine = if let Some(id) = headings.folder_item() {
+                    let mut area = ui.available_rect_before_wrap();
+                    let width = (26.0 * scale).min(area.width());
+                    area.max.x -= width;
+                    let mine = ui
+                        .scope_builder(egui::UiBuilder::new().max_rect(area), |ui| {
+                            library::source_heading(
+                                ui,
+                                "My Patterns",
+                                visible_names.len() + usize::from(draft_matches),
+                                mine_open,
+                                scale,
+                            )
+                        })
+                        .inner;
+                    let button = egui::Rect::from_min_size(
+                        mine.rect.right_top(),
+                        egui::vec2(width, mine.rect.height()),
+                    );
+                    headings.folder_button(ui, button, scale, id);
+                    mine
+                } else {
+                    library::source_heading(
+                        ui,
+                        "My Patterns",
+                        visible_names.len() + usize::from(draft_matches),
+                        mine_open,
+                        scale,
+                    )
+                };
+                headings.interact(ui, &ListHeading::MyPatterns, &mine.response);
                 if mine_open {
                     list = library::pattern_rows(ui, scale, row_mode, 0, |ui| {
                         if rows.is_empty() && !query.active() {
@@ -733,7 +810,7 @@ pub(super) fn show(
                     ctx.request_repaint();
                 }
 
-                if drawing.is_some() {
+                if show_drawing {
                     library::source_divider(ui, scale);
                     let open = query.active() || !st.library.drawing_folded;
                     let heading = library::source_heading(
@@ -743,6 +820,7 @@ pub(super) fn show(
                         open,
                         scale,
                     );
+                    headings.interact(ui, &ListHeading::ThisDrawing, &heading.response);
                     if heading.toggled && !query.active() {
                         st.library.drawing_folded = open;
                         ctx.request_repaint();
@@ -764,27 +842,36 @@ pub(super) fn show(
                     }
                 }
 
-                if let Some(shared) = &shared {
+                for (index, section) in named.iter().enumerate() {
                     library::source_divider(ui, scale);
-                    let (selection, event) = library::shared_section(
+                    if let Some(selection) = library::named_section(
                         ui,
                         &mut st.library,
-                        shared,
+                        section,
+                        index,
                         &query,
                         row_mode,
                         scale,
-                    );
-                    library_click = selection.map(|selection| (Source::Shared, selection));
-                    events.extend(event);
+                        &mut headings,
+                    ) {
+                        library_click = Some((Source::Named(section.id.clone()), selection));
+                    }
                 }
-                if let Some(folders) = folders {
+                if let Libraries::Legacy(Some(folders)) = libraries {
                     library::source_divider(ui, scale);
-                    if let Some(selection) =
-                        library::section(ui, &mut st.library, folders, &query, row_mode, scale)
-                    {
+                    if let Some(selection) = library::section(
+                        ui,
+                        &mut st.library,
+                        folders,
+                        &query,
+                        row_mode,
+                        scale,
+                        &mut headings,
+                    ) {
                         library_click = Some((Source::Library, selection));
                     }
                 }
+                headings.finish_drag(ui);
                 if let Some(message) = &empty_message {
                     ui.add(egui::Label::new(message).truncate().selectable(false))
                         .hover_hint(message);
@@ -799,14 +886,28 @@ pub(super) fn show(
         }
         list
     } else {
+        let label = if drawing.is_some() {
+            "My Patterns"
+        } else {
+            "Hatch Patterns"
+        };
+        let scale = body.scale();
+        let mut title = body.list_heading_rect();
+        if let Some(id) = headings.folder_item() {
+            let width = 26.0 * scale;
+            title.max.x -= width;
+            headings.folder_button(
+                ui,
+                egui::Rect::from_min_size(title.right_top(), egui::vec2(width, title.height())),
+                scale,
+                id,
+            );
+        }
+        headings.plain(ui, &ListHeading::MyPatterns, label, title);
         body.style_list(
             ui,
             ListColumn {
-                heading: if drawing.is_some() {
-                    "My Patterns"
-                } else {
-                    "Hatch Patterns"
-                },
+                heading: label,
                 search: None,
                 view: Some(&mut mode),
                 button_rows: 2,
@@ -818,14 +919,20 @@ pub(super) fn show(
                 ui.vertical(|ui| {
                     draw_buttons(ui);
                     if let Some(patterns) = drawing {
-                        let clicked =
-                            drawing_patterns::section(ui, patterns, st.looking_at.as_deref());
+                        let clicked = drawing_patterns::section(
+                            ui,
+                            patterns,
+                            st.looking_at.as_deref(),
+                            &mut headings,
+                        );
                         look_at.replace(clicked);
                     }
                 });
             },
         )
     };
+    headings.popup(ui);
+    events.extend(headings.events());
     let search_changed = search != st.library.search;
     if search_changed {
         st.library.search = search;
@@ -942,7 +1049,9 @@ pub(super) fn show(
                 );
             }
         }
-        Some(Ask::CopyToShared(name)) => events.push(HatchEvent::CopyToShared { name }),
+        Some(Ask::CopyToLibrary { library, name }) => {
+            events.push(HatchEvent::CopyToLibrary { library, name })
+        }
         Some(Ask::Delete) => {
             if let Some(name) = &selected_name {
                 begin_delete(&mut st, name);

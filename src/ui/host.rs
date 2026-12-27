@@ -19,6 +19,28 @@ use std::path::PathBuf;
 /// The menu request, reply token, and items used by an optional native menu.
 pub use spatial_ui_kit::style_list::{MenuAction, MenuItem, MenuRequest, MenuRequestId};
 
+/// Identifies a heading in the hatch pattern list.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ListHeading {
+    /// The person's saved patterns.
+    MyPatterns,
+    /// The patterns used in the open drawing.
+    ThisDrawing,
+    /// A host library by ID. The original Library uses an empty string.
+    Library(String),
+}
+
+/// An item the host adds to a heading's context menu.
+pub struct HeadingItem {
+    /// The ID returned in [`HatchEvent::HeadingMenu`].
+    pub id: u32,
+    /// The displayed label.
+    pub label: String,
+    /// Whether the item can be chosen from the menu.
+    pub enabled: bool,
+}
+
 /// What the editor should open on. `editing: None` starts a new tile.
 #[derive(Clone, Debug, PartialEq)]
 pub struct HatchEditorRequest {
@@ -117,23 +139,49 @@ pub enum HatchEvent {
         /// The source pattern name within the folder.
         name: String,
     },
-    /// Ask the host to choose a shared pattern folder.
-    ChooseSharedFolder,
-    /// Ask the host to stop showing the chosen shared folder.
-    RemoveSharedFolder,
-    /// Copy a shared pattern into My Patterns under a free name, after asking
-    /// about unsaved changes. Resolve it with `ui::library::find_shared` and
-    /// check `ui::library::looking_at_shared` before opening a delayed copy.
-    SaveSharedCopy {
-        /// The path within the shared folder. An empty path means the root.
+    /// Run a host-provided command for a list heading.
+    HeadingMenu {
+        /// The heading where the command was chosen.
+        heading: ListHeading,
+        /// The host's command ID.
+        id: u32,
+    },
+    /// Copy a read-only pattern into My Patterns after asking about unsaved
+    /// changes. Resolve it with `ui::library::find_in` and check
+    /// `ui::library::looking_at_in` before opening a delayed copy.
+    SaveFromLibrary {
+        /// The source library ID.
+        library: String,
+        /// The folder path within that library. An empty path means the root.
         folder: Vec<String>,
-        /// The source pattern name within the folder.
+        /// The source pattern name.
         name: String,
     },
-    /// Ask the host to copy a saved My Patterns entry into the shared folder.
-    CopyToShared {
-        /// The saved pattern name within My Patterns.
+    /// Copy a saved My Patterns entry into a named library.
+    CopyToLibrary {
+        /// The destination library ID.
+        library: String,
+        /// The saved pattern name.
         name: String,
+    },
+    /// Change the heading of a named library.
+    RenameLibrary {
+        /// The library ID.
+        library: String,
+        /// The requested heading.
+        name: String,
+    },
+    /// Remove a named library from the list.
+    RemoveLibrary {
+        /// The library ID.
+        library: String,
+    },
+    /// Move a named library among the library sections.
+    MoveLibrary {
+        /// The library ID.
+        library: String,
+        /// The section index after the move.
+        index: usize,
     },
     /// Add patterns read from a `.pat` file, each with its clash choice.
     Import {
@@ -314,11 +362,26 @@ fn plain_caps<const N: usize>(
 /// describe a host with no special art, no reference checks and no DWG
 /// export, which is also what a host gets until it opts in.
 pub trait HatchHost {
-    /// Queues a native right-click menu and returns true if the host will
+    /// Queues a native row or heading context menu and returns true if the host will
     /// show it. Return promptly, then send the choice with
     /// [`super::list::reply_to_pattern_menu`]. The default uses the kit menu.
     fn show_pattern_menu(&self, _request: &MenuRequest) -> bool {
         false
+    }
+
+    /// The hover hint for a heading, when the host supplies one.
+    fn heading_hint(&self, _heading: &ListHeading) -> Option<String> {
+        None
+    }
+
+    /// Commands to put first in a heading's context menu.
+    fn heading_menu(&self, _heading: &ListHeading) -> Vec<HeadingItem> {
+        Vec::new()
+    }
+
+    /// The My Patterns menu item to also show as a folder button.
+    fn my_patterns_folder_item(&self) -> Option<u32> {
+        None
     }
 
     /// Whether a saved My Patterns entry can be renamed in place.

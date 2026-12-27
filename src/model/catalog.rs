@@ -67,19 +67,23 @@ pub struct LibraryFolder {
     pub patterns: Vec<LibraryPattern>,
 }
 
-/// A host-provided snapshot of the optional shared pattern folder.
+/// One host-provided section of the pattern library.
 #[derive(Default)]
-pub struct SharedSection<'a> {
-    /// Title to show above the shared patterns.
+pub struct LibrarySection<'a> {
+    /// A unique ID that stays the same when the heading or position changes.
+    pub id: String,
+    /// The title to display for the section.
     pub heading: &'a str,
-    /// Whether a folder has been chosen, even if it cannot be reached.
-    pub chosen: bool,
-    /// Available patterns and subfolders. The root's own name is hidden.
+    /// Patterns and folders to display. The root's own name is hidden.
     pub root: Option<&'a LibraryFolder>,
-    /// Status to show above the available patterns, when supplied.
+    /// An optional status line below the heading.
     pub message: Option<&'a str>,
-    /// Whether the host accepts copies from My Patterns into this folder.
+    /// Whether My Patterns entries can be copied into this library.
     pub can_copy_into: bool,
+    /// Whether the heading can be renamed in place.
+    pub can_rename: bool,
+    /// Whether the library can be removed from the list.
+    pub can_remove: bool,
 }
 
 impl FillPatternDefData {
@@ -149,8 +153,9 @@ pub trait PatternCatalog {
         None
     }
 
-    /// The optional shared pattern folder. `None` hides the entire section.
-    fn shared_library(&self) -> Option<SharedSection<'_>> {
+    /// Named library sections in display order. With `Some`, these sections
+    /// replace [`Self::library`].
+    fn library_sections(&self) -> Option<Vec<LibrarySection<'_>>> {
         None
     }
 
@@ -226,7 +231,7 @@ mod tests {
 
     #[test]
     fn catalog_without_shared_folder_support_defaults_to_none() {
-        assert!(VecCatalog(vec![]).shared_library().is_none());
+        assert!(VecCatalog(vec![]).library_sections().is_none());
     }
 
     #[test]

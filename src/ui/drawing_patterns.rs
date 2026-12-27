@@ -118,12 +118,14 @@ pub(super) fn section(
     ui: &mut egui::Ui,
     patterns: &[FillPatternDefData],
     looking_at: Option<&str>,
+    headings: &mut super::headings::Headings<'_>,
 ) -> Option<String> {
     let scale = spatial_ui_kit::theme::current_text_scale(ui);
     let weak = ui.visuals().weak_text_color();
     let mut clicked = None;
     ui.add_space(4.0 * scale);
-    ui.label(egui::RichText::new(HEADING).size(13.7 * scale).color(weak));
+    let heading = ui.label(egui::RichText::new(HEADING).size(13.7 * scale).color(weak));
+    headings.plain(ui, &super::ListHeading::ThisDrawing, HEADING, heading.rect);
     let row_height = (PICTURE_HEIGHT + NAME_HEIGHT + GAP) * scale;
     let (frame, _) = ui.allocate_exact_size(
         egui::vec2(

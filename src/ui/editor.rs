@@ -3398,6 +3398,7 @@ impl PatternEditorState {
         let text_now = ctx.egui_wants_keyboard_input() || ctx.text_edit_focused();
         let popup_now = ctx.any_popup_open()
             || spatial_ui_kit::style_list::host_menu_is_open(ctx, super::list::RENAME_KEY)
+            || super::list::heading_input_active(ctx)
             || spatial_ui_kit::dropdown::dropdown_owns_escape(ctx)
             || ctx.memory(|memory| memory.top_modal_layer().is_some());
         let recent = last_frame.saturating_add(1) >= frame;
@@ -5679,10 +5680,8 @@ fn render_viewport_impl(
     };
     let mut areas = (egui::Rect::ZERO, egui::Rect::ZERO);
     let mut looking = false;
-    let list_width = list_column_width(
-        catalog.library().is_some(),
-        catalog.shared_library().is_some(),
-    );
+    let libraries = super::library::Libraries::new(catalog);
+    let list_width = list_column_width(libraries.shown());
     let output = spatial_ui_kit::manager_window::ManagerWindow::new(
         egui::Id::unique("hatch_pattern_editor_window"),
         saved_zoom,
@@ -5707,6 +5706,7 @@ fn render_viewport_impl(
             body,
             host,
             catalog,
+            &libraries,
             &super::list::ListInput {
                 selected: selected_row.as_deref(),
                 draft: draft_row.as_deref(),
@@ -5743,8 +5743,8 @@ fn render_viewport_impl(
             match super::library::show_view(
                 ui,
                 body,
-                catalog,
-                (source, selection),
+                &libraries,
+                (&source, selection),
                 host.theme().surface,
                 border,
                 notice,
@@ -5869,7 +5869,10 @@ fn render_viewport_impl(
     let zoom = output.zoom;
     events.append(&mut state.pending_events);
     if events.iter().any(|event| {
-        matches!(event, HatchEvent::SaveLibraryCopy { .. } | HatchEvent::SaveSharedCopy { .. })
+        matches!(
+            event,
+            HatchEvent::SaveLibraryCopy { .. } | HatchEvent::SaveFromLibrary { .. }
+        )
     }) {
         super::list::library_copy_sent(&ctx, state.session_id());
     }
@@ -17387,10 +17390,9 @@ mod boundary_hints_switch {
     }
 }
 
-/// The list column's width: wider whenever the Library or the Shared section
-/// is shown, since both carry the folder tree.
-fn list_column_width(library: bool, shared: bool) -> f32 {
-    if library || shared {
+/// The library needs a wider list column to leave room for the tree.
+fn list_column_width(library_shown: bool) -> f32 {
+    if library_shown {
         340.0
     } else {
         spatial_ui_kit::manager_window::LIST_WIDTH
@@ -17403,10 +17405,8 @@ mod list_column_width_tests {
     use spatial_ui_kit::manager_window::LIST_WIDTH;
 
     #[test]
-    fn library_or_shared_widens_the_list_column() {
-        assert_eq!(list_column_width(false, false), LIST_WIDTH);
-        assert_eq!(list_column_width(true, false), 340.0);
-        assert_eq!(list_column_width(false, true), 340.0);
-        assert_eq!(list_column_width(true, true), 340.0);
+    fn a_library_widens_the_list_column() {
+        assert_eq!(list_column_width(false), LIST_WIDTH);
+        assert_eq!(list_column_width(true), 340.0);
     }
 }

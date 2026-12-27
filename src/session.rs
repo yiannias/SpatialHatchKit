@@ -84,6 +84,12 @@ impl SwitchGuard {
             .map(|(target, _)| target)
     }
 
+    /// The pending switch, including one waiting for Apply to finish.
+    #[cfg(feature = "ui")]
+    pub(crate) fn target(&self) -> Option<&SwitchTarget> {
+        self.pending.as_ref().map(|(target, _)| target)
+    }
+
     /// Whether Apply was chosen and its answer has not come back yet.
     pub fn awaiting_apply(&self) -> bool {
         self.pending.as_ref().is_some_and(|(_, awaiting)| *awaiting)

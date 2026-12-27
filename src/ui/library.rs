@@ -2,13 +2,15 @@
 
 use crate::model::Coordinate;
 use crate::model::catalog::{
-    FillPatternDefData, LibraryFolder, LibraryPattern, PatternCatalog, SharedSection,
+    FillPatternDefData, LibraryFolder, LibraryPattern, LibrarySection, PatternCatalog,
 };
-use crate::ui::HatchEvent;
+use crate::ui::headings::Headings;
+use crate::ui::ListHeading;
 use egui::{Rect, Sense, Ui, Vec2};
 use spatial_ui_kit::manager_window::{self, ManagerBody};
 use spatial_ui_kit::navigation::{
-    TREE_ARROW_SLOT, TreeRow, TreeRowResponse, paint_tree_guides, tree_row, tree_row_indented,
+    TREE_ARROW_SLOT, TreeRow, TreeRowResponse, paint_tree_guides_to_arrows, tree_row,
+    tree_row_indented,
 };
 use spatial_ui_kit::sketch::StyleListMode;
 use spatial_ui_kit::style_list::wide_tiles::WideTiles;
@@ -49,62 +51,94 @@ pub fn find<'a>(
     path: &[String],
     name: &str,
 ) -> Option<&'a LibraryPattern> {
-    Contents::library(catalog.library()?).at(path)?.find(name)
+    let (_, contents) = Libraries::new(catalog).view(&Source::Library)?;
+    contents.at(path)?.find(name)
 }
 
-/// Resolves the source of a `HatchEvent::SaveSharedCopy`. An empty path means
-/// the chosen folder itself. Folder names match exactly, and the pattern name
-/// matches ignoring ASCII case.
-pub fn find_shared<'a>(
+/// Resolves a [`HatchEvent::SaveFromLibrary`] source. An empty path means the
+/// section root. Folder names match exactly, and pattern names ignore ASCII case.
+pub fn find_in<'a>(
     catalog: &'a dyn PatternCatalog,
-    path: &[String],
+    library: &str,
+    folder: &[String],
     name: &str,
 ) -> Option<&'a LibraryPattern> {
-    Contents::folder(catalog.shared_library()?.root?).at(path)?.find(name)
+    let (_, contents) = Libraries::new(catalog).view(&Source::Named(library.to_owned()))?;
+    contents.at(folder)?.find(name)
 }
 
-/// The library pattern currently being viewed, as a folder path and pattern name.
-/// A host can check this before opening a copy that finished asynchronously.
+/// The original Library pattern being viewed, as a folder path and pattern
+/// name. Check this before opening a copy that finished asynchronously.
 pub fn looking_at(ctx: &egui::Context) -> Option<(FolderPath, String)> {
-    looking_at_source(ctx, Source::Library)
-}
-
-/// The shared pattern currently being viewed, as a folder path and pattern
-/// name. A host can check this before opening a copy that finished asynchronously.
-pub fn looking_at_shared(ctx: &egui::Context) -> Option<(FolderPath, String)> {
-    looking_at_source(ctx, Source::Shared)
-}
-
-fn looking_at_source(ctx: &egui::Context, source: Source) -> Option<(FolderPath, String)> {
     match super::list::read_only_selection(ctx)? {
-        (current, Selection::Pattern(path, name)) if current == source => Some((path, name)),
+        (Source::Library, Selection::Pattern(path, name)) => Some((path, name)),
         _ => None,
     }
 }
 
-/// Leaves the Library or shared-folder view and returns to the waiting editor.
-/// Search, folder folds, and List / Thumbnails mode are kept.
+/// The named library pattern being viewed, as a section ID, folder path, and
+/// pattern name. Check this before opening a copy that finished asynchronously.
+pub fn looking_at_in(ctx: &egui::Context) -> Option<(String, FolderPath, String)> {
+    match super::list::read_only_selection(ctx)? {
+        (Source::Named(library), Selection::Pattern(path, name)) => Some((library, path, name)),
+        _ => None,
+    }
+}
+
+/// Leaves the library view and returns to the waiting editor. Search, folder
+/// folds, and List / Thumbnails mode are kept.
 pub fn leave(ctx: &egui::Context) {
     super::list::leave_library(ctx);
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub(super) enum Source {
     #[default]
     Library,
-    Shared,
+    Named(String),
 }
 
-impl Source {
-    fn view(self, catalog: &dyn PatternCatalog) -> Option<(&str, Contents<'_>)> {
-        match self {
-            Self::Library => Some(("Library", Contents::library(catalog.library()?))),
-            Self::Shared => {
-                let shared = catalog.shared_library()?;
-                let root = shared.root.filter(|_| shared.chosen)?;
-                Some((shared.heading, Contents::folder(root)))
-            }
+pub(super) enum Libraries<'a> {
+    Legacy(Option<&'a [LibraryFolder]>),
+    Named(Vec<LibrarySection<'a>>),
+}
+
+impl<'a> Libraries<'a> {
+    pub(super) fn new(catalog: &'a dyn PatternCatalog) -> Self {
+        match catalog.library_sections() {
+            Some(sections) => Self::Named(sections),
+            None => Self::Legacy(catalog.library()),
         }
+    }
+
+    pub(super) fn shown(&self) -> bool {
+        !matches!(self, Self::Legacy(None))
+    }
+
+    pub(super) fn named(&self) -> &[LibrarySection<'a>] {
+        match self {
+            Self::Named(sections) => sections,
+            Self::Legacy(_) => &[],
+        }
+    }
+
+    fn view(&self, source: &Source) -> Option<(&'a str, Contents<'a>)> {
+        match (self, source) {
+            (Self::Legacy(Some(folders)), Source::Library) => {
+                Some(("Library", Contents::library(folders)))
+            }
+            (Self::Named(sections), Source::Named(id)) => {
+                let section = sections.iter().find(|section| &section.id == id)?;
+                Some((section.heading, Contents::folder(section.root?)))
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn has_pattern(&self, source: &Source, folder: &[String], name: &str) -> bool {
+        self.view(source)
+            .and_then(|(_, contents)| contents.at(folder)?.find(name))
+            .is_some()
     }
 }
 
@@ -204,32 +238,52 @@ pub(super) struct State {
     pub(super) selection: Option<Selection>,
     pub(super) mine_folded: bool,
     pub(super) drawing_folded: bool,
-    pub(super) shared_menu_open: bool,
-    // In both trees the empty path is the heading, which starts open.
-    flipped: HashSet<FolderPath>,
-    shared_flipped: HashSet<FolderPath>,
+    // The empty path represents the heading, which starts open.
+    flipped: HashMap<Source, HashSet<FolderPath>>,
     gallery_visit: u64,
-    // The shared heading and chosen flag seen last frame.
-    // None until the first frame looks at the catalog.
-    shared_identity: Option<Option<(String, bool)>>,
+    roots: HashMap<String, Arc<LibraryFolder>>,
 }
 
 impl State {
-    /// Forgets the Shared view when its heading or chosen flag changes: its
-    /// folds, its open menu, and a Shared selection. Library state is kept.
-    /// Returns true when it reset.
-    pub(super) fn sync_shared(&mut self, identity: Option<(String, bool)>) -> bool {
-        // The first look only records what is there: nothing has changed yet.
-        let seen = self.shared_identity.replace(identity.clone());
-        if seen.is_none_or(|seen| seen == identity) {
-            return false;
+    // Compare roots by value because hosts can rebuild equivalent snapshots.
+    // Arc keeps transferring the UI state between frames cheap.
+    pub(super) fn sync(&mut self, libraries: &Libraries<'_>) -> HashSet<String> {
+        let sections = libraries.named();
+        let mut changed = HashSet::new();
+        self.roots.retain(|id, _| {
+            let present = sections
+                .iter()
+                .any(|section| &section.id == id && section.root.is_some());
+            if !present {
+                changed.insert(id.clone());
+            }
+            present
+        });
+        for section in sections {
+            if let Some(root) = section.root {
+                match self.roots.entry(section.id.clone()) {
+                    std::collections::hash_map::Entry::Occupied(mut old)
+                        if old.get().as_ref() != root =>
+                    {
+                        changed.insert(section.id.clone());
+                        old.insert(Arc::new(root.clone()));
+                    }
+                    std::collections::hash_map::Entry::Vacant(new) => {
+                        new.insert(Arc::new(root.clone()));
+                    }
+                    _ => {}
+                }
+            }
         }
-        self.shared_flipped.clear();
-        self.shared_menu_open = false;
-        if self.source == Source::Shared {
+        self.flipped.retain(|source, _| match source {
+            Source::Library => true,
+            Source::Named(id) => sections.iter().any(|section| &section.id == id),
+        });
+        if matches!(&self.source, Source::Named(id) if changed.contains(id)) {
             self.selection = None;
         }
-        true
+        self.validate(libraries);
+        changed
     }
 
     pub(super) fn select(&mut self, source: Source, selection: Selection) {
@@ -247,43 +301,44 @@ impl State {
     pub(super) fn clear_view(&mut self) {
         self.search.clear();
         self.selection = None;
-        self.shared_menu_open = false;
     }
 
-    pub(super) fn validate(&mut self, catalog: &dyn PatternCatalog) {
-        let Some(selection) = &self.selection else { return };
-        let valid = self.source.view(catalog).is_some_and(|(_, contents)| {
-            match selection {
+    fn validate(&mut self, libraries: &Libraries<'_>) {
+        let Some(selection) = &self.selection else {
+            return;
+        };
+        let valid = libraries
+            .view(&self.source)
+            .is_some_and(|(_, contents)| match selection {
                 Selection::Folder(path) => contents.at(path).is_some(),
-                Selection::Pattern(path, name) => {
-                    contents.at(path).and_then(|folder| folder.find(name)).is_some()
-                }
-            }
-        });
+                Selection::Pattern(path, name) => contents
+                    .at(path)
+                    .and_then(|folder| folder.find(name))
+                    .is_some(),
+            });
         if !valid {
             self.selection = None;
         }
     }
 
-    fn selection_in(&self, source: Source) -> Option<&Selection> {
-        self.selection.as_ref().filter(|_| self.source == source)
+    fn selection_in(&self, source: &Source) -> Option<&Selection> {
+        self.selection.as_ref().filter(|_| &self.source == source)
     }
 
-    fn open(&self, source: Source, path: &[String], query: &Query) -> bool {
-        let flipped = match source {
-            Source::Library => &self.flipped,
-            Source::Shared => &self.shared_flipped,
-        };
-        query.active() || (path.is_empty() != flipped.contains(path))
+    fn open(&self, source: &Source, path: &[String], query: &Query) -> bool {
+        let flipped = self
+            .flipped
+            .get(source)
+            .is_some_and(|paths| paths.contains(path));
+        query.active() || (path.is_empty() != flipped)
     }
 
-    fn toggle(&mut self, source: Source, path: &[String], query: &Query) {
-        let flipped = match source {
-            Source::Library => &mut self.flipped,
-            Source::Shared => &mut self.shared_flipped,
-        };
-        if !query.active() && !flipped.remove(path) {
-            flipped.insert(path.to_vec());
+    fn toggle(&mut self, source: &Source, path: &[String], query: &Query) {
+        if !query.active() {
+            let flipped = self.flipped.entry(source.clone()).or_default();
+            if !flipped.remove(path) {
+                flipped.insert(path.to_vec());
+            }
         }
     }
 }
@@ -331,6 +386,7 @@ pub(super) fn section(
     query: &Query,
     mode: StyleListMode,
     scale: f32,
+    headings: &mut Headings<'_>,
 ) -> Option<Selection> {
     let mut tree = LibraryTree {
         state,
@@ -341,64 +397,64 @@ pub(super) fn section(
         clicked: None,
     };
     let mut path = Vec::new();
-    let root = tree.folder_row(
+    let heading = tree_row(
         ui,
-        &path,
-        "Library",
-        folders.iter().map(|folder| query.count(folder)).sum(),
+        tree.row(
+            &path,
+            "Library",
+            folders.iter().map(|folder| query.count(folder)).sum(),
+            true,
+        ),
+        scale,
     );
-    if tree.state.open(tree.source, &path, query) {
+    headings.interact(ui, &ListHeading::Library(String::new()), &heading.response);
+    tree.handle_row(ui, &path, &heading);
+    if tree.state.open(&tree.source, &path, query) {
         let children: Vec<_> = folders
             .iter()
             .filter_map(|folder| tree.folder(ui, folder, &mut path))
             .collect();
-        paint_tree_guides(ui, root, &children);
+        paint_tree_guides_to_arrows(ui, heading.rect, &children);
     }
     tree.clicked
 }
 
-pub(super) fn shared_section(
+pub(super) fn named_section(
     ui: &mut Ui,
     state: &mut State,
-    shared: &SharedSection<'_>,
+    section: &LibrarySection<'_>,
+    index: usize,
     query: &Query,
     mode: StyleListMode,
     scale: f32,
-) -> (Option<Selection>, Option<HatchEvent>) {
-    ui.push_id(Source::Shared, |ui| {
+    headings: &mut Headings<'_>,
+) -> Option<Selection> {
+    let source = Source::Named(section.id.clone());
+    ui.push_id(&source, |ui| {
         let mut tree = LibraryTree {
             state,
-            source: Source::Shared,
+            source: source.clone(),
             query,
             mode,
             scale,
             clicked: None,
         };
-        let root = shared.root.filter(|_| shared.chosen);
         let mut row = tree.row(
             &[],
-            shared.heading,
-            root.map_or(0, |root| query.count(root)),
-            root.is_some(),
+            section.heading,
+            section.root.map_or(0, |root| query.count(root)),
+            section.root.is_some(),
         );
-        if !shared.chosen {
+        if section.root.is_none() {
             row.count = None;
+            row.open = None;
         }
-        let (heading, event) = shared_heading(
-            ui,
-            row,
-            scale,
-            shared.chosen,
-            &mut tree.state.shared_menu_open,
-        );
+        let heading = headings.named(ui, index, row, scale);
         tree.handle_row(ui, &[], &heading);
 
         let mut path = Vec::new();
-        if tree.state.open(tree.source, &path, query) {
-            if !shared.chosen {
-                ui.weak("Choose a folder to share patterns.");
-            }
-            if let Some(message) = shared.message {
+        if section.root.is_none() || tree.state.open(&tree.source, &path, query) {
+            if let Some(message) = section.message {
                 ui.add(
                     egui::Label::new(egui::RichText::new(message).weak())
                         .truncate()
@@ -406,90 +462,26 @@ pub(super) fn shared_section(
                 )
                 .hover_hint(message);
             }
-            if let Some(root) = root {
+            if let Some(root) = section.root {
                 let mut children = Vec::new();
-                if !root.patterns.is_empty() {
-                    tree.patterns(ui, &root.patterns, &path, &mut children);
-                }
+                tree.patterns(ui, &root.patterns, &path, &mut children);
                 for folder in &root.folders {
                     children.extend(tree.folder(ui, folder, &mut path));
                 }
-                paint_tree_guides(ui, heading.rect, &children);
+                paint_tree_guides_to_arrows(ui, heading.rect, &children);
             }
         }
-        (tree.clicked, event)
+        tree.clicked
     })
     .inner
 }
 
-const CHOOSE_FOLDER: &str = "Choose Folder";
-
-fn shared_heading(
-    ui: &mut Ui,
-    row: TreeRow<'_>,
+pub(super) fn paint_folder_glyph(
+    painter: &egui::Painter,
+    rect: Rect,
+    ink: egui::Color32,
     scale: f32,
-    chosen: bool,
-    menu_open: &mut bool,
-) -> (TreeRowResponse, Option<HatchEvent>) {
-    let button_width = 26.0 * scale;
-    let mut heading_area = ui.available_rect_before_wrap();
-    heading_area.max.x = (heading_area.right() - button_width).max(heading_area.left());
-    let heading = ui
-        .scope_builder(egui::UiBuilder::new().max_rect(heading_area), |ui| {
-            tree_row(ui, row, scale)
-        })
-        .inner;
-    let button_area = Rect::from_min_size(
-        heading.rect.right_top(),
-        egui::vec2(button_width, heading.rect.height()),
-    );
-    let mut button_ui = ui.new_child(egui::UiBuilder::new().max_rect(button_area));
-    let button = spatial_ui_kit::row_button::row_button_wide(&mut button_ui, "", button_width)
-        .hover_hint(CHOOSE_FOLDER);
-    button.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, CHOOSE_FOLDER));
-    let ink = ui.style().interact(&button).fg_stroke.color;
-    let art = Rect::from_center_size(button.rect.center(), egui::vec2(14.0, 11.0) * scale);
-    if !spatial_ui_kit::tool_icons::draw(ui.painter(), art, "folder", ink) {
-        paint_folder_glyph(ui.painter(), art, ink, scale);
-    }
-    #[cfg(test)]
-    ui.data_mut(|data| data.insert_temp(shared_button_test_id(), button.rect));
-
-    let mut event = button.clicked().then_some(HatchEvent::ChooseSharedFolder);
-    let menu_id = ui.scope_id().with("shared_heading_menu");
-    if chosen {
-        let menu_anchor = ui.interact(heading.rect, menu_id, Sense::hover());
-        let requested = ui.rect_contains_pointer(heading.rect)
-            && ui.input(|input| input.pointer.button_clicked(egui::PointerButton::Secondary));
-        let mut keep_open = requested || *menu_open;
-        if keep_open {
-            let output = egui::Popup::from_response(&menu_anchor)
-                .open(true)
-                .show(|ui| {
-                    for (label, action) in [
-                        (CHOOSE_FOLDER, HatchEvent::ChooseSharedFolder),
-                        ("Remove Folder", HatchEvent::RemoveSharedFolder),
-                    ] {
-                        if ui.button(label).clicked() {
-                            event = Some(action);
-                            keep_open = false;
-                        }
-                    }
-                });
-            if let Some(output) = output.filter(|_| !requested) {
-                keep_open &= !output.response.clicked_elsewhere();
-            }
-            keep_open &=
-                !ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
-        }
-        *menu_open = keep_open;
-    } else {
-        *menu_open = false;
-    }
-    (heading, event)
-}
-
-fn paint_folder_glyph(painter: &egui::Painter, rect: Rect, ink: egui::Color32, scale: f32) {
+) {
     let tab = rect.top() + rect.height() * 0.24;
     let left = rect.left();
     painter.add(egui::Shape::closed_line(
@@ -503,11 +495,6 @@ fn paint_folder_glyph(painter: &egui::Painter, rect: Rect, ink: egui::Color32, s
         ],
         egui::Stroke::new(1.2 * scale, ink),
     ));
-}
-
-#[cfg(test)]
-fn shared_button_test_id() -> egui::Id {
-    egui::Id::unique("hatch_shared_choose_button_test")
 }
 
 /// Gives pattern names room after the parent's arrow slot and puts the tiles
@@ -549,35 +536,37 @@ impl LibraryTree<'_> {
         count: usize,
         selectable: bool,
     ) -> TreeRow<'a> {
-        let selected =
-            matches!(self.state.selection_in(self.source), Some(Selection::Folder(p)) if p.as_slice() == path);
+        let selected = matches!(self.state.selection_in(&self.source), Some(Selection::Folder(p)) if p.as_slice() == path);
         TreeRow {
             label,
             count: Some(count),
-            open: Some(self.state.open(self.source, path, self.query)),
+            open: Some(self.state.open(&self.source, path, self.query)),
             strong: true,
             selectable,
             selected,
         }
     }
 
-    fn folder_row(&mut self, ui: &mut Ui, path: &[String], label: &str, count: usize) -> Rect {
+    fn folder_row(
+        &mut self,
+        ui: &mut Ui,
+        path: &[String],
+        label: &str,
+        count: usize,
+    ) -> (Rect, Option<bool>) {
         let indent = path.len() as f32 * TREE_INDENT;
-        let row = tree_row_indented(
-            ui,
-            self.row(path, label, count, true),
-            self.scale,
-            indent,
-        );
+        let spec = self.row(path, label, count, true);
+        let open = spec.open;
+        let row = tree_row_indented(ui, spec, self.scale, indent);
         self.handle_row(ui, path, &row);
         let mut guide_rect = row.rect;
         guide_rect.min.x = (guide_rect.left() + indent * self.scale).min(guide_rect.right());
-        guide_rect
+        (guide_rect, open)
     }
 
     fn handle_row(&mut self, ui: &Ui, path: &[String], row: &TreeRowResponse) {
         if row.toggled && !self.query.active() {
-            self.state.toggle(self.source, path, self.query);
+            self.state.toggle(&self.source, path, self.query);
             ui.ctx().request_repaint();
         }
         if row.clicked {
@@ -590,7 +579,7 @@ impl LibraryTree<'_> {
         ui: &mut Ui,
         folder: &LibraryFolder,
         path: &mut FolderPath,
-    ) -> Option<Rect> {
+    ) -> Option<(Rect, Option<bool>)> {
         let count = self.query.count(folder);
         if self.query.active() && count == 0 {
             return None;
@@ -599,16 +588,16 @@ impl LibraryTree<'_> {
         let id = egui::Id::unique(path.as_slice());
         let rect = ui
             .push_id(id, |ui| {
-                let rect = self.folder_row(ui, path, &folder.name, count);
-                if self.state.open(self.source, path, self.query) {
+                let (rect, arrow) = self.folder_row(ui, path, &folder.name, count);
+                if self.state.open(&self.source, path, self.query) {
                     let mut children = Vec::new();
                     for child in &folder.folders {
                         children.extend(self.folder(ui, child, path));
                     }
                     self.patterns(ui, &folder.patterns, path, &mut children);
-                    paint_tree_guides(ui, rect, &children);
+                    paint_tree_guides_to_arrows(ui, rect, &children);
                 }
-                rect
+                (rect, arrow)
             })
             .inner;
         path.pop();
@@ -620,9 +609,9 @@ impl LibraryTree<'_> {
         ui: &mut Ui,
         folder_patterns: &[LibraryPattern],
         path: &[String],
-        children: &mut Vec<Rect>,
+        children: &mut Vec<(Rect, Option<bool>)>,
     ) {
-        let selected = self.state.selection_in(self.source);
+        let selected = self.state.selection_in(&self.source);
         let clicked = pattern_rows(ui, self.scale, self.mode, path.len(), |ui| {
             let patterns = folder_patterns
                 .iter()
@@ -638,10 +627,8 @@ impl LibraryTree<'_> {
                 self.scale,
                 Some(folder_patterns),
                 paint_picture_at_height,
-                |name| {
-                    matches!(selected, Some(Selection::Pattern(p, n)) if p.as_slice() == path && n == name)
-                },
-                |rect| children.push(rect),
+                |name| matches!(selected, Some(Selection::Pattern(p, n)) if p.as_slice() == path && n == name),
+                |rect| children.push((rect, None)),
             )
         });
         if let Some(name) = clicked {
@@ -870,13 +857,13 @@ pub(super) enum ViewAction {
 pub(super) fn show_view(
     ui: &mut Ui,
     body: &mut ManagerBody,
-    catalog: &dyn PatternCatalog,
-    (source, selection): (Source, Selection),
+    libraries: &Libraries<'_>,
+    (source, selection): (&Source, Selection),
     surface: egui::Color32,
     border: Option<(egui::Color32, egui::Stroke)>,
     notice: Option<&Result<String, String>>,
 ) -> Option<ViewAction> {
-    let (heading, contents) = source.view(catalog)?;
+    let (heading, contents) = libraries.view(source)?;
     match selection {
         Selection::Folder(path) => {
             let title = if path.is_empty() { heading.into() } else { path.join(" / ") };
@@ -1636,6 +1623,20 @@ mod tests {
         }
     }
 
+    fn draw_legacy_section(
+        ui: &mut Ui,
+        state: &mut State,
+        folders: &[LibraryFolder],
+        query: &Query,
+        mode: StyleListMode,
+    ) {
+        let mut heading_state = super::super::headings::State::default();
+        let host = Host::default();
+        let libraries = Libraries::Legacy(Some(folders));
+        let mut headings = Headings::new(ui.ctx(), &mut heading_state, &host, &libraries, false);
+        section(ui, state, folders, query, mode, 1.0, &mut headings);
+    }
+
     #[test]
     fn folder_labels_use_the_same_bright_ink_as_the_library_heading() {
         let ctx = egui::Context::default();
@@ -1645,13 +1646,12 @@ mod tests {
             ui.visuals_mut().widgets.noninteractive.fg_stroke.color = egui::Color32::GRAY;
             ui.visuals_mut().widgets.active.fg_stroke.color = egui::Color32::WHITE;
             assert_ne!(ui.visuals().text_color(), ui.visuals().strong_text_color());
-            section(
+            draw_legacy_section(
                 ui,
                 &mut State::default(),
                 &folders,
                 &Query::new(""),
                 StyleListMode::List,
-                1.0,
             );
         }));
         let color = |label| {
@@ -1735,18 +1735,17 @@ mod tests {
             folder.patterns.push(entry);
         }
         let mut state = State::default();
-        state.toggle(Source::Library, &["Bricks".into()], &Query::new(""));
+        state.toggle(&Source::Library, &["Bricks".into()], &Query::new(""));
         let mut draw = |search| {
             let mut key = None;
             ctx.run_ui(egui::RawInput::default(), |ui| {
                 ui.set_width(320.0);
-                section(
+                draw_legacy_section(
                     ui,
                     &mut state,
                     std::slice::from_ref(&folder),
                     &Query::new(search),
                     StyleListMode::Thumbnails,
-                    1.0,
                 );
                 // Inspect the same key the worker would receive, without
                 // starting it or waiting for the asynchronous picture.
@@ -1866,16 +1865,18 @@ mod tests {
         mine: Vec<FillPatternDefData>,
         drawing: Option<Vec<FillPatternDefData>>,
         folders: Option<Vec<LibraryFolder>>,
-        shared: Option<TestShared>,
+        named: Option<Vec<TestSection>>,
     }
 
     #[derive(Default)]
-    struct TestShared {
-        heading: Option<&'static str>,
-        chosen: bool,
+    struct TestSection {
+        id: &'static str,
+        heading: &'static str,
         root: Option<LibraryFolder>,
         message: Option<&'static str>,
         can_copy_into: bool,
+        can_rename: bool,
+        can_remove: bool,
     }
 
     impl PatternCatalog for Catalog {
@@ -1891,15 +1892,22 @@ mod tests {
             self.drawing.as_deref()
         }
 
-        fn shared_library(&self) -> Option<crate::model::catalog::SharedSection<'_>> {
-            let shared = self.shared.as_ref()?;
-            Some(crate::model::catalog::SharedSection {
-                heading: shared.heading.unwrap_or("Team Patterns"),
-                chosen: shared.chosen,
-                root: shared.root.as_ref(),
-                message: shared.message,
-                can_copy_into: shared.can_copy_into,
-            })
+        fn library_sections(&self) -> Option<Vec<LibrarySection<'_>>> {
+            Some(
+                self.named
+                    .as_ref()?
+                    .iter()
+                    .map(|section| LibrarySection {
+                        id: section.id.into(),
+                        heading: section.heading,
+                        root: section.root.as_ref(),
+                        message: section.message,
+                        can_copy_into: section.can_copy_into,
+                        can_rename: section.can_rename,
+                        can_remove: section.can_remove,
+                    })
+                    .collect(),
+            )
         }
     }
 
@@ -1916,13 +1924,14 @@ mod tests {
                 folder("Masonry", &[], vec![folder("Brick", &["Shared"], vec![])]),
                 folder("Other", &[], vec![folder("Brick", &["Different"], vec![])]),
             ]),
-            shared: None,
+            named: None,
         }
     }
 
     #[derive(Default)]
     struct Host {
         use_native_menu: bool,
+        heading_items: bool,
         menu: std::cell::RefCell<Option<crate::ui::MenuRequest>>,
     }
 
@@ -1941,6 +1950,40 @@ mod tests {
 
         fn pat_description(&self) -> &str {
             "Test host"
+        }
+
+        fn heading_hint(&self, heading: &ListHeading) -> Option<String> {
+            self.heading_items.then(|| {
+                match heading {
+                    ListHeading::MyPatterns => "Saved hatch patterns",
+                    ListHeading::ThisDrawing => "Hatches in this drawing",
+                    ListHeading::Library(_) => "Host library overview",
+                }
+                .to_owned()
+            })
+        }
+
+        fn heading_menu(&self, _heading: &ListHeading) -> Vec<crate::ui::HeadingItem> {
+            if self.heading_items {
+                vec![
+                    crate::ui::HeadingItem {
+                        id: 0,
+                        label: "Open Folder".into(),
+                        enabled: true,
+                    },
+                    crate::ui::HeadingItem {
+                        id: super::super::headings::FIRST_HEADING_ACTION,
+                        label: "Refresh".into(),
+                        enabled: false,
+                    },
+                ]
+            } else {
+                vec![]
+            }
+        }
+
+        fn my_patterns_folder_item(&self) -> Option<u32> {
+            self.heading_items.then_some(0)
         }
 
         fn show_pattern_menu(&self, request: &crate::ui::MenuRequest) -> bool {
@@ -2055,21 +2098,42 @@ mod tests {
         assert!(looking_at(&rig.ctx).is_none());
     }
 
-    fn shared_catalog() -> Catalog {
+    fn named_catalog() -> Catalog {
         let mut catalog = catalog();
-        catalog.shared = Some(TestShared {
-            chosen: true,
-            root: Some(folder(
-                "Hidden Root",
-                &["Root Match", "Root Other"],
-                vec![folder(
-                    "Masonry",
-                    &[],
-                    vec![folder("Brick", &["Shared"], vec![])],
-                )],
-            )),
-            ..Default::default()
-        });
+        let mut other = folder(
+            "Another Root",
+            &[],
+            vec![folder(
+                "Masonry",
+                &[],
+                vec![folder("Brick", &["Shared"], vec![])],
+            )],
+        );
+        other.folders[0].folders[0].patterns[0].title = "Other Brick".into();
+        catalog.named = Some(vec![
+            TestSection {
+                id: "team",
+                heading: "Team Patterns",
+                root: Some(folder(
+                    "Hidden Root",
+                    &["Root Match", "Root Other"],
+                    vec![folder(
+                        "Masonry",
+                        &[],
+                        vec![folder("Brick", &["Shared"], vec![])],
+                    )],
+                )),
+                can_rename: true,
+                can_remove: true,
+                ..Default::default()
+            },
+            TestSection {
+                id: "other",
+                heading: "Other Patterns",
+                root: Some(other),
+                ..Default::default()
+            },
+        ]);
         catalog
     }
 
@@ -2077,80 +2141,335 @@ mod tests {
         labels.iter().find(|(text, _)| text == name).unwrap().1
     }
 
-    #[test]
-    fn shared_section_is_opt_in_and_shows_the_unchosen_hint_between_sources() {
-        let mut catalog = catalog();
-        catalog.drawing = Some(vec![]);
-        let mut rig = Rig::default();
-        let (_, labels) = rig.frame(&catalog, vec![]);
-        assert!(catalog.shared_library().is_none());
-        assert!(labels.iter().any(|(text, _)| text == "Library"));
-        assert!(!labels.iter().any(|(text, _)| {
-            text == "Team Patterns" || text == "Choose a folder to share patterns."
-        }));
+    fn press_key(key: egui::Key) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        }
+    }
 
-        catalog.shared = Some(TestShared::default());
-        let (_, labels) = rig.frame(&catalog, vec![]);
-        let drawing = label_rect(&labels, "This Drawing").top();
-        let shared = label_rect(&labels, "Team Patterns").top();
-        let hint = label_rect(&labels, "Choose a folder to share patterns.").top();
-        let library = label_rect(&labels, "Library").top();
-        assert!(drawing < shared && shared < hint && hint < library);
+    fn menu_action(
+        menu: &[crate::ui::MenuItem],
+        name: &str,
+        enabled: bool,
+    ) -> crate::ui::MenuAction {
+        menu.iter()
+            .find_map(|item| match item {
+                crate::ui::MenuItem::Action {
+                    action,
+                    label,
+                    enabled: active,
+                } if label == name && *active == enabled => Some(*action),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing menu item {name}"))
     }
 
     #[test]
-    fn shared_heading_button_chooses_a_folder() {
+    fn named_sections_replace_the_original_and_follow_the_hosts_order() {
         let mut catalog = catalog();
-        catalog.shared = Some(TestShared::default());
         let mut rig = Rig::default();
+        let (_, labels) = rig.frame(&catalog, vec![]);
+        assert!(catalog.library_sections().is_none());
+        assert!(labels.iter().any(|(text, _)| text == "Library"));
+
+        catalog.named = Some(vec![
+            TestSection {
+                id: "empty",
+                heading: "Unavailable",
+                message: Some("Offline"),
+                ..Default::default()
+            },
+            TestSection {
+                id: "second",
+                heading: "Another Library",
+                ..Default::default()
+            },
+        ]);
+        let (_, labels) = rig.frame(&catalog, vec![]);
+        let ordered = [
+            "My Patterns",
+            "This Drawing",
+            "Unavailable",
+            "Offline",
+            "Another Library",
+        ];
+        assert!(ordered.windows(2).all(|pair| {
+            label_rect(&labels, pair[0]).top() < label_rect(&labels, pair[1]).top()
+        }));
+        assert!(
+            !labels
+                .iter()
+                .any(|(text, _)| text == "Library" || text.contains("Choose a folder"))
+        );
+        assert!(find(&catalog, &["Masonry".into(), "Brick".into()], "shared").is_none());
+    }
+
+    #[test]
+    fn native_heading_menu_reports_host_and_builtin_commands() {
+        use crate::ui::{MenuAction, MenuItem};
+        let catalog = named_catalog();
+        let mut rig = Rig::default();
+        rig.host.use_native_menu = true;
+        rig.host.heading_items = true;
         for _ in 0..3 {
             rig.frame(&catalog, vec![]);
         }
-        let at = rig
-            .ctx
-            .data(|data| data.get_temp::<Rect>(shared_button_test_id()))
+        for (title, choice, enabled, expected) in [
+            (
+                "Team Patterns",
+                "Open Folder",
+                true,
+                Some(HatchEvent::HeadingMenu {
+                    heading: ListHeading::Library("team".into()),
+                    id: 0,
+                }),
+            ),
+            ("Team Patterns", "Refresh", false, None),
+            ("Team Patterns", "Move Up", false, None),
+            (
+                "Team Patterns",
+                "Move Down",
+                true,
+                Some(HatchEvent::MoveLibrary {
+                    library: "team".into(),
+                    index: 1,
+                }),
+            ),
+            (
+                "Team Patterns",
+                "Remove from List",
+                true,
+                Some(HatchEvent::RemoveLibrary {
+                    library: "team".into(),
+                }),
+            ),
+            (
+                "Other Patterns",
+                "Move Up",
+                true,
+                Some(HatchEvent::MoveLibrary {
+                    library: "other".into(),
+                    index: 0,
+                }),
+            ),
+            ("Other Patterns", "Move Down", false, None),
+            (
+                "My Patterns",
+                "Open Folder",
+                true,
+                Some(HatchEvent::HeadingMenu {
+                    heading: ListHeading::MyPatterns,
+                    id: 0,
+                }),
+            ),
+            (
+                "This Drawing",
+                "Open Folder",
+                true,
+                Some(HatchEvent::HeadingMenu {
+                    heading: ListHeading::ThisDrawing,
+                    id: 0,
+                }),
+            ),
+        ] {
+            let (_, labels) = rig.frame(&catalog, vec![]);
+            rig.click(
+                &catalog,
+                label_rect(&labels, title).center(),
+                egui::PointerButton::Secondary,
+            );
+            let menu = rig.host.menu.borrow_mut().take().expect(title);
+            assert_eq!(menu.row, title);
+            let labels: Vec<_> = menu.items.iter().map(|item| match item {
+                MenuItem::Action { action, label, .. } => {
+                    assert!(matches!(action, MenuAction::Extra(id) if *id > super::super::headings::FIRST_HEADING_ACTION));
+                    label.as_str()
+                }
+                _ => panic!("unexpected heading menu item"),
+            }).collect();
+            assert_eq!(&labels[..2], ["Open Folder", "Refresh"]);
+            if title == "Team Patterns" {
+                assert_eq!(
+                    &labels[2..],
+                    ["Rename", "Move Up", "Move Down", "Remove from List"]
+                );
+            } else if title == "Other Patterns" {
+                assert_eq!(&labels[2..], ["Move Up", "Move Down"]);
+            } else {
+                assert_eq!(labels.len(), 2);
+            }
+            let action = menu_action(&menu.items, choice, enabled);
+            assert_eq!(
+                crate::ui::reply_to_pattern_menu(&rig.ctx, menu.id(), Some(action)),
+                enabled
+            );
+            assert_eq!(
+                rig.frame(&catalog, vec![]).0,
+                expected.into_iter().collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn a_native_reply_cannot_act_on_a_removed_heading() {
+        let mut catalog = named_catalog();
+        let mut rig = Rig::default();
+        rig.host.use_native_menu = true;
+        rig.host.heading_items = true;
+        for _ in 0..3 {
+            rig.frame(&catalog, vec![]);
+        }
+        let (_, labels) = rig.frame(&catalog, vec![]);
+        let at = label_rect(&labels, "Team Patterns").center();
+        rig.click(&catalog, at, egui::PointerButton::Secondary);
+        let menu = rig.host.menu.borrow_mut().take().unwrap();
+        let action = menu_action(&menu.items, "Open Folder", true);
+        assert!(crate::ui::reply_to_pattern_menu(&rig.ctx, menu.id(), Some(action)));
+        catalog.named.as_mut().unwrap().remove(0);
+        assert!(rig.frame(&catalog, vec![]).0.is_empty());
+    }
+
+    #[test]
+    fn headings_and_the_my_patterns_folder_button_use_host_hints() {
+        let catalog = named_catalog();
+        let mut rig = Rig::default();
+        rig.host.heading_items = true;
+        let label = rig.frame(&catalog, vec![]).1;
+        let mine = label_rect(&label, "My Patterns");
+        let count = label
+            .iter()
+            .find(|(text, rect)| text == "2" && (rect.center().y - mine.center().y).abs() < 3.0)
             .unwrap()
-            .center();
+            .1;
+        let button = egui::pos2(count.right() + 19.0, mine.center().y);
+        for (at, hint) in [
+            (
+                label_rect(&label, "Team Patterns").center(),
+                "Host library overview",
+            ),
+            (button, "Open Folder"),
+        ] {
+            rig.frame(&catalog, vec![egui::Event::PointerMoved(at)]);
+            let shown = (0..16).any(|_| {
+                rig.frame(&catalog, vec![])
+                    .1
+                    .iter()
+                    .any(|(text, _)| text == hint)
+            });
+            assert!(shown, "missing hint {hint}");
+        }
+        spatial_ui_kit::tooltips::set_enabled(&rig.ctx, false);
+        assert!((0..16).all(|_| {
+            !rig.frame(&catalog, vec![])
+                .1
+                .iter()
+                .any(|(text, _)| text == "Open Folder")
+        }));
         assert_eq!(
-            rig.click(&catalog, at, egui::PointerButton::Primary),
-            vec![HatchEvent::ChooseSharedFolder]
+            rig.click(&catalog, button, egui::PointerButton::Primary),
+            vec![HatchEvent::HeadingMenu {
+                heading: ListHeading::MyPatterns,
+                id: 0
+            }]
         );
     }
 
     #[test]
-    fn shared_heading_egui_menu_chooses_and_removes_the_folder() {
-        let catalog = shared_catalog();
-        for (label, event) in [
-            ("Choose Folder", HatchEvent::ChooseSharedFolder),
-            ("Remove Folder", HatchEvent::RemoveSharedFolder),
+    fn library_rename_uses_f2_and_the_fallback_menu_and_waits_for_the_host() {
+        let catalog = named_catalog();
+        let mut rig = Rig::default();
+        for _ in 0..3 {
+            rig.frame(&catalog, vec![]);
+        }
+        let heading = label_rect(&rig.frame(&catalog, vec![]).1, "Team Patterns").center();
+        for (from_menu, typed, key, expected) in [
+            (
+                false,
+                "Renamed Team",
+                egui::Key::Enter,
+                Some("Renamed Team"),
+            ),
+            (true, "Menu Rename", egui::Key::Enter, Some("Menu Rename")),
+            (false, "Cancel This", egui::Key::Escape, None),
+            (false, "   ", egui::Key::Enter, None),
+            (false, "Team Patterns", egui::Key::Enter, None),
         ] {
-            let mut rig = Rig::default();
-            for _ in 0..3 {
+            if from_menu {
+                rig.click(&catalog, heading, egui::PointerButton::Secondary);
+                let rename = label_rect(&rig.frame(&catalog, vec![]).1, "Rename").center();
+                rig.click(&catalog, rename, egui::PointerButton::Primary);
                 rig.frame(&catalog, vec![]);
+            } else {
+                rig.click(&catalog, heading, egui::PointerButton::Primary);
+                rig.frame(&catalog, vec![press_key(egui::Key::F2)]);
             }
-            let (_, labels) = rig.frame(&catalog, vec![]);
-            let heading = label_rect(&labels, "Team Patterns").center();
-            assert!(
-                rig.click(&catalog, heading, egui::PointerButton::Secondary)
-                    .is_empty()
-            );
-            let (_, labels) = rig.frame(&catalog, vec![]);
+            rig.frame(&catalog, vec![egui::Event::Text(typed.into())]);
             assert_eq!(
-                rig.click(
-                    &catalog,
-                    label_rect(&labels, label).center(),
-                    egui::PointerButton::Primary
-                ),
-                vec![event]
+                rig.frame(&catalog, vec![press_key(key)]).0,
+                expected
+                    .map(|name| HatchEvent::RenameLibrary {
+                        library: "team".into(),
+                        name: name.into()
+                    })
+                    .into_iter()
+                    .collect::<Vec<_>>()
+            );
+            assert!(
+                rig.frame(&catalog, vec![])
+                    .1
+                    .iter()
+                    .any(|(text, _)| text == "Team Patterns")
             );
         }
     }
 
     #[test]
-    fn shared_message_leaves_root_patterns_and_subfolders_visible() {
-        let mut catalog = shared_catalog();
+    fn dragging_a_heading_moves_only_onto_another_library_heading() {
+        let catalog = named_catalog();
+        let mut rig = Rig::default();
+        for _ in 0..3 {
+            rig.frame(&catalog, vec![]);
+        }
+        for (source, target, library, expected) in [
+            ("Other Patterns", "This Drawing", "other", None),
+            ("Other Patterns", "My Patterns", "other", None),
+            ("Other Patterns", "Team Patterns", "other", Some(0)),
+            ("Team Patterns", "Other Patterns", "team", Some(1)),
+        ] {
+            let (_, labels) = rig.frame(&catalog, vec![]);
+            let from = label_rect(&labels, source).center();
+            let to = label_rect(&labels, target).center();
+            rig.frame(&catalog, vec![egui::Event::PointerMoved(from)]);
+            let button = |at, pressed| egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            rig.frame(&catalog, vec![button(from, true)]);
+            rig.frame(&catalog, vec![egui::Event::PointerMoved(to)]);
+            assert_eq!(
+                rig.frame(&catalog, vec![button(to, false)]).0,
+                expected
+                    .map(|index| HatchEvent::MoveLibrary {
+                        library: library.into(),
+                        index
+                    })
+                    .into_iter()
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn named_library_message_leaves_root_patterns_and_subfolders_visible() {
+        let mut catalog = named_catalog();
         catalog.folders = None;
-        catalog.shared.as_mut().unwrap().message = Some("Cannot reach this folder.");
+        catalog.named.as_mut().unwrap()[0].message = Some("Cannot reach this folder.");
         let mut rig = Rig::default();
         for _ in 0..3 {
             rig.frame(&catalog, vec![]);
@@ -2164,6 +2483,17 @@ mod tests {
         assert!(root.top() < subfolder.top());
         assert!(!labels.iter().any(|(text, _)| text == "Hidden Root"));
 
+        assert!(
+            rig.click(&catalog, heading.center(), egui::PointerButton::Primary)
+                .is_empty()
+        );
+        let (_, labels) = rig.frame(&catalog, vec![]);
+        assert_eq!(
+            labels.iter().filter(|(text, _)| text == "Root Match").count(),
+            1,
+            "a plain click folds the section: only the gallery still shows its roots"
+        );
+        assert!(!labels.iter().any(|(text, _)| text == "Hidden Root"));
         assert!(
             rig.click(&catalog, heading.center(), egui::PointerButton::Primary)
                 .is_empty()
@@ -2184,53 +2514,84 @@ mod tests {
     }
 
     #[test]
-    fn find_shared_resolves_root_and_nested_patterns() {
-        let catalog = shared_catalog();
+    fn find_in_resolves_root_and_nested_patterns() {
+        let catalog = named_catalog();
         assert_eq!(
-            find_shared(&catalog, &[], "root MATCH").unwrap().data.name,
+            find_in(&catalog, "team", &[], "root MATCH")
+                .unwrap()
+                .data
+                .name,
             "Root Match"
         );
-        assert!(find_shared(&catalog, &[], "Shared").is_none());
-        assert!(find_shared(&catalog, &["Hidden Root".into()], "Root Match").is_none());
-        assert!(find_shared(&catalog, &["masonry".into(), "Brick".into()], "Shared").is_none());
-        assert!(find_shared(&catalog, &["Masonry".into(), "Brick".into()], "shared").is_some());
+        assert!(find_in(&catalog, "team", &[], "Shared").is_none());
+        assert!(find_in(&catalog, "team", &["Hidden Root".into()], "Root Match").is_none());
+        assert!(
+            find_in(
+                &catalog,
+                "team",
+                &["masonry".into(), "Brick".into()],
+                "Shared"
+            )
+            .is_none()
+        );
+        assert!(
+            find_in(
+                &catalog,
+                "team",
+                &["Masonry".into(), "Brick".into()],
+                "shared"
+            )
+            .is_some()
+        );
     }
 
     #[test]
-    fn identical_library_and_shared_paths_keep_their_folds_and_selection() {
-        let catalog = shared_catalog();
+    fn equal_paths_stay_separate_and_a_rename_and_move_keep_the_view() {
+        let mut catalog = named_catalog();
         let path = vec!["Masonry".into(), "Brick".into()];
         let selection = Selection::Pattern(path.clone(), "Shared".into());
         let clear = Query::new("");
+        let team = Source::Named("team".into());
+        let other = Source::Named("other".into());
         let mut state = State::default();
-        state.toggle(Source::Shared, &[], &clear);
-        state.toggle(Source::Shared, &path[..1], &clear);
-        state.toggle(Source::Shared, &path, &clear);
-        assert!(!state.open(Source::Shared, &[], &clear));
-        assert!(state.open(Source::Library, &[], &clear));
-        assert!(state.open(Source::Shared, &path[..1], &clear));
-        assert!(!state.open(Source::Library, &path[..1], &clear));
-        state.select(Source::Shared, selection.clone());
-        assert_eq!(state.selection_in(Source::Shared), Some(&selection));
-        assert_eq!(state.selection_in(Source::Library), None);
+        state.sync(&Libraries::new(&catalog));
+        state.toggle(&team, &path[..1], &clear);
+        state.toggle(&team, &path, &clear);
+        state.select(team.clone(), selection.clone());
+        catalog.named.as_mut().unwrap()[0].heading = "Renamed Team";
+        catalog.named.as_mut().unwrap().swap(0, 1);
+        assert!(state.sync(&Libraries::new(&catalog)).is_empty());
+        assert!(state.open(&team, &path, &clear));
+        assert!(!state.open(&other, &path, &clear));
+        assert_eq!(state.selection_in(&team), Some(&selection));
+        assert_eq!(state.selection_in(&other), None);
 
         let mut rig = Rig::default();
         super::super::list::set_library_state(&rig.ctx, state);
         rig.frame(&catalog, vec![]);
-        let viewed = Some((path, "Shared".into()));
-        assert_eq!(looking_at_shared(&rig.ctx), viewed);
+        assert_eq!(
+            looking_at_in(&rig.ctx),
+            Some(("team".into(), path.clone(), "Shared".into()))
+        );
         assert_eq!(looking_at(&rig.ctx), None);
-        super::super::list::select_library(&rig.ctx, selection);
-        rig.frame(&catalog, vec![]);
-        assert_eq!(looking_at(&rig.ctx), viewed);
-        assert_eq!(looking_at_shared(&rig.ctx), None);
+        super::super::list::select_read_only(&rig.ctx, other, selection);
+        let (_, labels) = rig.frame(&catalog, vec![]);
+        assert_eq!(
+            looking_at_in(&rig.ctx),
+            Some(("other".into(), path.clone(), "Shared".into()))
+        );
+        assert!(labels.iter().any(|(text, _)| text == "Other Brick"));
+        assert_eq!(
+            find_in(&catalog, "other", &path, "shared").unwrap().title,
+            "Other Brick"
+        );
     }
 
     #[test]
-    fn shared_search_counts_matches_in_the_root_and_nested_folders() {
-        let mut catalog = shared_catalog();
+    fn named_search_counts_matches_in_the_root_and_nested_folders() {
+        let mut catalog = named_catalog();
         catalog.folders = None;
-        let root = catalog.shared.as_mut().unwrap().root.as_mut().unwrap();
+        let root = catalog.named.as_mut().unwrap()[0].root.as_mut().unwrap();
         root.folders[0].folders[0].patterns[0].note = "match the root query".into();
         let mut rig = Rig::default();
         super::super::list::set_library_state(
@@ -2258,8 +2619,8 @@ mod tests {
     }
 
     #[test]
-    fn saving_a_shared_root_pattern_uses_the_shared_event_and_draft_guard() {
-        let catalog = shared_catalog();
+    fn saving_a_named_root_pattern_uses_its_source_and_draft_guard() {
+        let catalog = named_catalog();
         let mut rig = Rig::default();
         for _ in 0..3 {
             rig.frame(&catalog, vec![]);
@@ -2271,11 +2632,12 @@ mod tests {
             egui::PointerButton::Primary,
         );
         assert_eq!(
-            looking_at_shared(&rig.ctx),
-            Some((vec![], "Root Match".into()))
+            looking_at_in(&rig.ctx),
+            Some(("team".into(), vec![], "Root Match".into()))
         );
         let (_, labels) = rig.frame(&catalog, vec![]);
-        let expected = HatchEvent::SaveSharedCopy {
+        let expected = HatchEvent::SaveFromLibrary {
+            library: "team".into(),
             folder: vec![],
             name: "Root Match".into(),
         };
@@ -2291,7 +2653,7 @@ mod tests {
         assert_eq!(
             super::super::list::ask_to_save_read_only_copy(
                 &rig.ctx,
-                Source::Shared,
+                Source::Named("team".into()),
                 vec![],
                 "Root Match".into(),
                 true,
@@ -2313,12 +2675,12 @@ mod tests {
         );
         rig.editing = Some("Tail Pattern");
         rig.frame(&catalog, vec![]);
-        assert!(looking_at_shared(&rig.ctx).is_none());
+        assert!(looking_at_in(&rig.ctx).is_none());
     }
 
     #[test]
-    fn copy_to_shared_is_only_offered_for_saved_my_patterns_when_allowed() {
-        let mut catalog = shared_catalog();
+    fn copy_to_library_is_only_offered_for_saved_my_patterns_when_allowed() {
+        let mut catalog = named_catalog();
         catalog.drawing = Some(vec![entry("Drawn Example")]);
         for (allow, row, expected) in [
             (false, "Tail Pattern", false),
@@ -2326,23 +2688,13 @@ mod tests {
             (true, "New Pattern", false),
             (true, "Drawn Example", false),
             (true, "Root Match", false),
-            (true, "Different", false),
         ] {
-            catalog.shared.as_mut().unwrap().can_copy_into = allow;
+            catalog.named.as_mut().unwrap()[0].can_copy_into = allow;
             let mut rig = Rig {
                 editing: None,
                 ..Default::default()
             };
             rig.host.use_native_menu = true;
-            if row == "Different" {
-                super::super::list::set_library_state(
-                    &rig.ctx,
-                    State {
-                        search: "Different".into(),
-                        ..Default::default()
-                    },
-                );
-            }
             for _ in 0..3 {
                 rig.frame(&catalog, vec![]);
             }
@@ -2365,7 +2717,7 @@ mod tests {
                         label,
                         action,
                         enabled: true,
-                    } if label == "Copy to Shared" => Some(*action),
+                    } if label == "Copy to Library" => Some(*action),
                     _ => None,
                 })
             });
@@ -2379,16 +2731,130 @@ mod tests {
                 ));
                 assert_eq!(
                     rig.frame(&catalog, vec![]).0,
-                    vec![HatchEvent::CopyToShared { name: row.into() }]
+                    vec![HatchEvent::CopyToLibrary {
+                        library: "team".into(),
+                        name: row.into()
+                    }]
                 );
             }
         }
     }
 
     #[test]
-    fn copy_to_shared_also_works_from_the_egui_menu() {
-        let mut catalog = shared_catalog();
-        catalog.shared.as_mut().unwrap().can_copy_into = true;
+    fn multiple_copy_destinations_keep_their_native_actions_after_reordering() {
+        use crate::ui::MenuItem;
+        let mut catalog = named_catalog();
+        for section in catalog.named.as_mut().unwrap() {
+            section.can_copy_into = true;
+        }
+        let mut rig = Rig::default();
+        rig.host.use_native_menu = true;
+        for _ in 0..3 {
+            rig.frame(&catalog, vec![]);
+        }
+        let (_, labels) = rig.frame(&catalog, vec![]);
+        rig.click(
+            &catalog,
+            label_rect(&labels, "Tail Pattern").center(),
+            egui::PointerButton::Secondary,
+        );
+        let request = rig.host.menu.borrow_mut().take().unwrap();
+        let items = request
+            .items
+            .iter()
+            .find_map(|item| match item {
+                MenuItem::Submenu {
+                    label,
+                    enabled: true,
+                    items,
+                } if label == "Copy to Library" => Some(items),
+                _ => None,
+            })
+            .unwrap();
+        let team = menu_action(items, "Team Patterns", true);
+        let other = menu_action(items, "Other Patterns", true);
+        assert_ne!(team, other);
+        catalog.named.as_mut().unwrap().swap(0, 1);
+        assert!(crate::ui::reply_to_pattern_menu(
+            &rig.ctx,
+            request.id(),
+            Some(team)
+        ));
+        assert_eq!(
+            rig.frame(&catalog, vec![]).0,
+            vec![HatchEvent::CopyToLibrary {
+                library: "team".into(),
+                name: "Tail Pattern".into(),
+            }]
+        );
+    }
+
+    #[test]
+    fn the_egui_copy_submenu_keeps_the_pattern_menu_open_for_its_choice() {
+        let mut catalog = named_catalog();
+        for section in catalog.named.as_mut().unwrap() {
+            section.can_copy_into = true;
+        }
+        let mut rig = Rig::default();
+        for _ in 0..3 {
+            rig.frame(&catalog, vec![]);
+        }
+        let (_, labels) = rig.frame(&catalog, vec![]);
+        rig.click(&catalog, label_rect(&labels, "Tail Pattern").center(), egui::PointerButton::Secondary);
+        let (_, labels) = rig.frame(&catalog, vec![]);
+        let submenu = labels.iter().find(|(text, _)| text.starts_with("Copy to Library")).unwrap().1;
+        rig.click(&catalog, submenu.center(), egui::PointerButton::Primary);
+        let (_, labels) = rig.frame(&catalog, vec![]);
+        let destination = labels.iter().filter(|(text, _)| text == "Other Patterns")
+            .max_by(|(_, a), (_, b)| a.left().total_cmp(&b.left())).unwrap().1;
+        assert!(
+            destination.top() > submenu.bottom(),
+            "the copy submenu opens below its row, so its first choice sits under it"
+        );
+        assert_eq!(rig.click(&catalog, destination.center(), egui::PointerButton::Primary), vec![
+            HatchEvent::CopyToLibrary { library: "other".into(), name: "Tail Pattern".into() }
+        ]);
+    }
+
+    #[test]
+    fn legacy_headings_can_offer_host_commands_and_an_empty_menu_is_ignored() {
+        let catalog = catalog();
+        let mut rig = Rig::default();
+        rig.host.use_native_menu = true;
+        for _ in 0..3 {
+            rig.frame(&catalog, vec![]);
+        }
+        let (_, labels) = rig.frame(&catalog, vec![]);
+        let at = label_rect(&labels, "Library").center();
+        assert!(
+            rig.click(&catalog, at, egui::PointerButton::Secondary)
+                .is_empty()
+        );
+        assert!(rig.host.menu.borrow().is_none());
+
+        rig.host.heading_items = true;
+        rig.click(&catalog, at, egui::PointerButton::Secondary);
+        let request = rig.host.menu.borrow_mut().take().unwrap();
+        assert_eq!(request.items.len(), 2);
+        let action = menu_action(&request.items, "Open Folder", true);
+        assert!(crate::ui::reply_to_pattern_menu(
+            &rig.ctx,
+            request.id(),
+            Some(action)
+        ));
+        assert_eq!(
+            rig.frame(&catalog, vec![]).0,
+            vec![HatchEvent::HeadingMenu {
+                heading: ListHeading::Library(String::new()),
+                id: 0,
+            }]
+        );
+    }
+
+    #[test]
+    fn copy_to_library_also_works_from_the_egui_menu() {
+        let mut catalog = named_catalog();
+        catalog.named.as_mut().unwrap()[0].can_copy_into = true;
         let mut rig = Rig::default();
         for _ in 0..3 {
             rig.frame(&catalog, vec![]);
@@ -2403,10 +2869,11 @@ mod tests {
         assert_eq!(
             rig.click(
                 &catalog,
-                label_rect(&labels, "Copy to Shared").center(),
+                label_rect(&labels, "Copy to Library").center(),
                 egui::PointerButton::Primary
             ),
-            vec![HatchEvent::CopyToShared {
+            vec![HatchEvent::CopyToLibrary {
+                library: "team".into(),
                 name: "Tail Pattern".into()
             }]
         );
@@ -2638,8 +3105,8 @@ mod tests {
         };
         let mut state = State::default();
         let clear = Query::new("");
-        state.toggle(Source::Library, &["Parent".into()], &clear);
-        state.toggle(Source::Library, &["Parent".into(), "Child".into()], &clear);
+        state.toggle(&Source::Library, &["Parent".into()], &clear);
+        state.toggle(&Source::Library, &["Parent".into(), "Child".into()], &clear);
         super::super::list::set_library_state(&rig.ctx, state);
         super::super::list::set_thumbnails(&rig.ctx, true);
         rig.frame(&catalog, vec![]);
@@ -2680,7 +3147,7 @@ mod tests {
             ..Default::default()
         };
         let mut state = State::default();
-        state.toggle(Source::Library, &["Folder".into()], &Query::new(""));
+        state.toggle(&Source::Library, &["Folder".into()], &Query::new(""));
         super::super::list::set_library_state(&rig.ctx, state);
         let (_, labels) = rig.frame(&catalog, vec![]);
         let left = |label| {
@@ -2840,6 +3307,7 @@ mod tests {
                             body,
                             &Host::default(),
                             &catalog,
+                            &Libraries::new(&catalog),
                             &super::super::list::ListInput {
                                 selected: Some("Dense own pattern"),
                                 draft: None,
@@ -2873,8 +3341,8 @@ mod tests {
         let path = vec!["Masonry".into(), "Brick".into()];
         let mut state = State::default();
         let clear = Query::new("");
-        state.toggle(Source::Library, &path[..1], &clear);
-        state.toggle(Source::Library, &path, &clear);
+        state.toggle(&Source::Library, &path[..1], &clear);
+        state.toggle(&Source::Library, &path, &clear);
         super::super::list::set_library_state(&rig.ctx, state);
         let (_, labels) = rig.frame(&catalog, vec![]);
         let row = labels.iter()
@@ -2910,76 +3378,55 @@ mod tests {
     }
 
     #[test]
-    fn changing_the_shared_folder_forgets_only_the_shared_view() {
-        let path = vec!["Masonry".into(), "Brick".into()];
-        let clear = Query::new("");
-        let mut state = State::default();
-        let team = Some(("Team Patterns".to_owned(), true));
-        assert!(!state.sync_shared(team.clone()), "the first look only records");
-        assert!(!state.sync_shared(team.clone()), "same folder is no change");
+    fn root_replacement_or_removal_cancels_its_pending_save() {
+        for (remove, awaiting_apply) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut catalog = named_catalog();
+            let mut rig = Rig::default();
+            for _ in 0..3 {
+                rig.frame(&catalog, vec![]);
+            }
+            let (_, labels) = rig.frame(&catalog, vec![]);
+            rig.click(
+                &catalog,
+                label_rect(&labels, "Root Match").center(),
+                egui::PointerButton::Primary,
+            );
+            assert_eq!(
+                super::super::list::ask_to_save_read_only_copy(
+                    &rig.ctx,
+                    Source::Named("team".into()),
+                    vec![],
+                    "Root Match".into(),
+                    true,
+                ),
+                None
+            );
+            for _ in 0..3 {
+                rig.frame(&catalog, vec![]);
+            }
+            let (_, labels) = rig.frame(&catalog, vec![]);
+            assert!(labels.iter().any(|(text, _)| text == "Discard"));
 
-        state.toggle(Source::Shared, &[], &clear);
-        state.shared_menu_open = true;
-        state.select(Source::Shared, Selection::Pattern(path.clone(), "Shared".into()));
-        state.toggle(Source::Library, &[], &clear);
-
-        // Picking another folder changes the heading.
-        assert!(state.sync_shared(Some(("Other Team".into(), true))));
-        assert!(state.open(Source::Shared, &[], &clear), "Shared fold reset to its default");
-        assert!(!state.shared_menu_open);
-        assert_eq!(state.selection_in(Source::Shared), None);
-        // The Library fold survives the reset.
-        assert!(!state.open(Source::Library, &[], &clear));
-    }
-
-    #[test]
-    fn shared_reset_keeps_a_library_selection() {
-        let path = vec!["Masonry".into(), "Brick".into()];
-        let mut state = State::default();
-        state.sync_shared(Some(("Team Patterns".into(), true)));
-        let library = Selection::Pattern(path.clone(), "Shared".into());
-        state.select(Source::Library, library.clone());
-        assert!(state.sync_shared(Some(("Other Team".into(), true))));
-        assert_eq!(state.selection_in(Source::Library), Some(&library));
-    }
-
-    #[test]
-    fn changing_the_shared_folder_cancels_a_pending_shared_save_only() {
-        let mut catalog = shared_catalog();
-        let mut rig = Rig::default();
-        for _ in 0..3 {
-            rig.frame(&catalog, vec![]);
+            if awaiting_apply {
+                super::super::list::mark_pending_copy_as_applying(&rig.ctx);
+            }
+            if remove {
+                catalog.named.as_mut().unwrap().remove(0);
+            } else {
+                catalog.named.as_mut().unwrap()[0]
+                    .root
+                    .as_mut()
+                    .unwrap()
+                    .name = "New Root".into();
+            }
+            for _ in 0..3 {
+                rig.frame(&catalog, vec![]);
+            }
+            let (events, labels) = rig.frame(&catalog, vec![]);
+            assert!(events.is_empty());
+            assert!(!labels.iter().any(|(text, _)| text == "Discard"));
+            assert!(looking_at_in(&rig.ctx).is_none());
         }
-        let (_, labels) = rig.frame(&catalog, vec![]);
-        rig.click(
-            &catalog,
-            label_rect(&labels, "Root Match").center(),
-            egui::PointerButton::Primary,
-        );
-        assert_eq!(
-            super::super::list::ask_to_save_read_only_copy(
-                &rig.ctx,
-                Source::Shared,
-                vec![],
-                "Root Match".into(),
-                true,
-            ),
-            None
-        );
-        for _ in 0..3 {
-            rig.frame(&catalog, vec![]);
-        }
-        let (_, labels) = rig.frame(&catalog, vec![]);
-        assert!(labels.iter().any(|(text, _)| text == "Discard"));
-
-        catalog.shared.as_mut().unwrap().heading = Some("Other Team");
-        for _ in 0..3 {
-            rig.frame(&catalog, vec![]);
-        }
-        let (events, labels) = rig.frame(&catalog, vec![]);
-        assert!(events.is_empty());
-        assert!(!labels.iter().any(|(text, _)| text == "Discard"));
-        assert!(looking_at_shared(&rig.ctx).is_none());
     }
 
     #[test]
@@ -3018,18 +3465,18 @@ mod tests {
         let mut state = State::default();
         let clear = Query::new("");
         let search = Query::new("RUNNING");
-        assert!(state.open(Source::Library, &[], &clear));
-        state.toggle(Source::Library, &parent, &clear);
-        assert!(!state.open(Source::Library, &child, &clear));
-        state.toggle(Source::Library, &child, &clear);
-        assert!(state.open(Source::Library, &child, &clear));
-        assert!(!state.open(Source::Library, &other, &clear));
+        assert!(state.open(&Source::Library, &[], &clear));
+        state.toggle(&Source::Library, &parent, &clear);
+        assert!(!state.open(&Source::Library, &child, &clear));
+        state.toggle(&Source::Library, &child, &clear);
+        assert!(state.open(&Source::Library, &child, &clear));
+        assert!(!state.open(&Source::Library, &other, &clear));
         assert!(search.folder(&folders[0]));
-        assert!(state.open(Source::Library, &other, &search));
-        state.toggle(Source::Library, &child, &search);
-        assert!(state.open(Source::Library, &parent, &clear));
-        assert!(state.open(Source::Library, &child, &clear));
-        assert!(!state.open(Source::Library, &other, &clear));
+        assert!(state.open(&Source::Library, &other, &search));
+        state.toggle(&Source::Library, &child, &search);
+        assert!(state.open(&Source::Library, &parent, &clear));
+        assert!(state.open(&Source::Library, &child, &clear));
+        assert!(!state.open(&Source::Library, &other, &clear));
         assert_eq!(Query::new("absent").empty_message("absent", false).as_deref(), Some("Nothing matches “absent”."));
         let mut patterns = Vec::new();
         patterns_below(&folders[0], &mut patterns);
@@ -3121,7 +3568,7 @@ mod tests {
             selection: Some(Selection::Pattern(vec!["Masonry".into(), "Brick".into()], "Shared".into())),
             ..Default::default()
         };
-        state.toggle(Source::Library, &["Masonry".into()], &Query::new(""));
+        state.toggle(&Source::Library, &["Masonry".into()], &Query::new(""));
         super::super::list::set_library_state(&rig.ctx, state);
         assert!(looking_at(&rig.ctx).is_some());
         super::super::list::reset(&rig.ctx);
