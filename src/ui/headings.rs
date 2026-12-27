@@ -188,23 +188,32 @@ impl<'a> Headings<'a> {
             .heading_menu(&heading)
             .into_iter()
             .find(|item| item.id == id);
+        // A host item that is disabled still shows its hint, but the button
+        // takes no clicks and draws in the weak ink.
+        let enabled = hint.as_ref().is_none_or(|item| item.enabled);
         let mut button = ui.interact(
             rect,
             ui.scope_id().with("my_patterns_folder"),
-            Sense::click(),
+            if enabled { Sense::click() } else { Sense::hover() },
         );
         if let Some(item) = hint {
-            button.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &item.label));
+            button.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::Role::Button, enabled, &item.label)
+            });
             button = button.hover_hint(item.label);
         }
-        if button.hovered() {
+        if button.hovered() && enabled {
             ui.painter().rect_filled(
                 rect,
                 4.0 * scale,
                 spatial_ui_kit::list_rows::picked_fill(ui),
             );
         }
-        let ink = ui.style().interact(&button).fg_stroke.color;
+        let ink = if enabled {
+            ui.style().interact(&button).fg_stroke.color
+        } else {
+            ui.visuals().weak_text_color()
+        };
         let art = Rect::from_center_size(rect.center(), egui::vec2(14.0, 11.0) * scale);
         if !spatial_ui_kit::tool_icons::draw(ui.painter(), art, "folder", ink) {
             library::paint_folder_glyph(ui.painter(), art, ink, scale);
@@ -285,14 +294,16 @@ impl<'a> Headings<'a> {
                 state.store(ui.ctx(), id);
             }
         }
+        // Enter, or a click elsewhere (focus left), commits; Escape cancels.
+        let commit = !cancel && (enter || text.lost_focus());
         let name = edit.text.trim();
-        if enter && !cancel && !name.is_empty() && name != heading {
+        if commit && !name.is_empty() && name != heading {
             self.events.push(HatchEvent::RenameLibrary {
                 library: edit.library.clone(),
                 name: name.to_owned(),
             });
         }
-        if cancel || enter || text.lost_focus() {
+        if cancel || commit {
             text.surrender_focus();
             self.state.rename = None;
             ui.ctx().request_repaint();

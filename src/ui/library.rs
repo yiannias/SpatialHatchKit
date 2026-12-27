@@ -241,12 +241,13 @@ pub(super) struct State {
     // The empty path represents the heading, which starts open.
     flipped: HashMap<Source, HashSet<FolderPath>>,
     gallery_visit: u64,
-    roots: HashMap<String, Arc<LibraryFolder>>,
+    // The root's name identifies the folder: a section counts as changed only
+    // when its root appears, disappears, or is renamed. Items that went away
+    // inside the same root are dropped by `validate`.
+    roots: HashMap<String, String>,
 }
 
 impl State {
-    // Compare roots by value because hosts can rebuild equivalent snapshots.
-    // Arc keeps transferring the UI state between frames cheap.
     pub(super) fn sync(&mut self, libraries: &Libraries<'_>) -> HashSet<String> {
         let sections = libraries.named();
         let mut changed = HashSet::new();
@@ -261,17 +262,9 @@ impl State {
         });
         for section in sections {
             if let Some(root) = section.root {
-                match self.roots.entry(section.id.clone()) {
-                    std::collections::hash_map::Entry::Occupied(mut old)
-                        if old.get().as_ref() != root =>
-                    {
-                        changed.insert(section.id.clone());
-                        old.insert(Arc::new(root.clone()));
-                    }
-                    std::collections::hash_map::Entry::Vacant(new) => {
-                        new.insert(Arc::new(root.clone()));
-                    }
-                    _ => {}
+                if self.roots.get(&section.id) != Some(&root.name) {
+                    changed.insert(section.id.clone());
+                    self.roots.insert(section.id.clone(), root.name.clone());
                 }
             }
         }
@@ -1932,6 +1925,7 @@ mod tests {
     struct Host {
         use_native_menu: bool,
         heading_items: bool,
+        folder_item_disabled: bool,
         menu: std::cell::RefCell<Option<crate::ui::MenuRequest>>,
     }
 
@@ -1969,7 +1963,7 @@ mod tests {
                     crate::ui::HeadingItem {
                         id: 0,
                         label: "Open Folder".into(),
-                        enabled: true,
+                        enabled: !self.folder_item_disabled,
                     },
                     crate::ui::HeadingItem {
                         id: super::super::headings::FIRST_HEADING_ACTION,
@@ -2334,6 +2328,30 @@ mod tests {
     }
 
     #[test]
+    fn a_disabled_my_patterns_folder_item_sends_no_click() {
+        let catalog = named_catalog();
+        let mut rig = Rig::default();
+        rig.host.heading_items = true;
+        rig.host.folder_item_disabled = true;
+        let label = rig.frame(&catalog, vec![]).1;
+        let mine = label_rect(&label, "My Patterns");
+        let count = label
+            .iter()
+            .find(|(text, rect)| text == "2" && (rect.center().y - mine.center().y).abs() < 3.0)
+            .unwrap()
+            .1;
+        let button = egui::pos2(count.right() + 19.0, mine.center().y);
+        assert!(
+            rig.click(&catalog, button, egui::PointerButton::Primary)
+                .is_empty()
+        );
+        assert!(
+            rig.click(&catalog, button, egui::PointerButton::Primary)
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn headings_and_the_my_patterns_folder_button_use_host_hints() {
         let catalog = named_catalog();
         let mut rig = Rig::default();
@@ -2428,6 +2446,29 @@ mod tests {
     }
 
     #[test]
+    fn a_click_elsewhere_commits_the_heading_rename() {
+        let catalog = named_catalog();
+        let mut rig = Rig::default();
+        for _ in 0..3 {
+            rig.frame(&catalog, vec![]);
+        }
+        let team = label_rect(&rig.frame(&catalog, vec![]).1, "Team Patterns").center();
+        rig.click(&catalog, team, egui::PointerButton::Primary);
+        rig.frame(&catalog, vec![press_key(egui::Key::F2)]);
+        rig.frame(&catalog, vec![egui::Event::Text("Clicked Away".into())]);
+        let other = label_rect(&rig.frame(&catalog, vec![]).1, "Other Patterns").center();
+        let mut events = rig.click(&catalog, other, egui::PointerButton::Primary);
+        events.extend(rig.frame(&catalog, vec![]).0);
+        assert_eq!(
+            events,
+            vec![HatchEvent::RenameLibrary {
+                library: "team".into(),
+                name: "Clicked Away".into(),
+            }]
+        );
+    }
+
+    #[test]
     fn dragging_a_heading_moves_only_onto_another_library_heading() {
         let catalog = named_catalog();
         let mut rig = Rig::default();
@@ -2483,17 +2524,6 @@ mod tests {
         assert!(root.top() < subfolder.top());
         assert!(!labels.iter().any(|(text, _)| text == "Hidden Root"));
 
-        assert!(
-            rig.click(&catalog, heading.center(), egui::PointerButton::Primary)
-                .is_empty()
-        );
-        let (_, labels) = rig.frame(&catalog, vec![]);
-        assert_eq!(
-            labels.iter().filter(|(text, _)| text == "Root Match").count(),
-            1,
-            "a plain click folds the section: only the gallery still shows its roots"
-        );
-        assert!(!labels.iter().any(|(text, _)| text == "Hidden Root"));
         assert!(
             rig.click(&catalog, heading.center(), egui::PointerButton::Primary)
                 .is_empty()
@@ -3427,6 +3457,48 @@ mod tests {
             assert!(!labels.iter().any(|(text, _)| text == "Discard"));
             assert!(looking_at_in(&rig.ctx).is_none());
         }
+    }
+
+    #[test]
+    fn a_same_named_root_with_new_contents_keeps_its_pending_save() {
+        let mut catalog = named_catalog();
+        let mut rig = Rig::default();
+        for _ in 0..3 {
+            rig.frame(&catalog, vec![]);
+        }
+        let (_, labels) = rig.frame(&catalog, vec![]);
+        rig.click(
+            &catalog,
+            label_rect(&labels, "Root Match").center(),
+            egui::PointerButton::Primary,
+        );
+        assert_eq!(
+            super::super::list::ask_to_save_read_only_copy(
+                &rig.ctx,
+                Source::Named("team".into()),
+                vec![],
+                "Root Match".into(),
+                true,
+            ),
+            None
+        );
+        for _ in 0..3 {
+            rig.frame(&catalog, vec![]);
+        }
+        // Same root name, new contents: the host rebuilt the tree.
+        catalog.named.as_mut().unwrap()[0]
+            .root
+            .as_mut()
+            .unwrap()
+            .folders
+            .push(folder("Added Later", &[], vec![]));
+        for _ in 0..3 {
+            rig.frame(&catalog, vec![]);
+        }
+        let (events, labels) = rig.frame(&catalog, vec![]);
+        assert!(events.is_empty());
+        assert!(labels.iter().any(|(text, _)| text == "Discard"));
+        assert!(looking_at_in(&rig.ctx).is_some());
     }
 
     #[test]

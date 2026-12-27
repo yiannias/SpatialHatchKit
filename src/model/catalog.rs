@@ -75,6 +75,10 @@ pub struct LibrarySection<'a> {
     /// The title to display for the section.
     pub heading: &'a str,
     /// Patterns and folders to display. The root's own name is hidden.
+    /// The root's `name` identifies the folder: the host should make it unique
+    /// (for example, the full path). The view keeps its selection and any
+    /// pending save while the name stays the same, even if the contents change.
+    /// A different name, or a missing root, resets the section.
     pub root: Option<&'a LibraryFolder>,
     /// An optional status line below the heading.
     pub message: Option<&'a str>,
