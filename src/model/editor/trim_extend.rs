@@ -434,6 +434,7 @@ fn intersections(e: &TileElement, target: &TileElement, lo: f64, hi: f64) -> Vec
     roots
 }
 
+#[cfg_attr(not(feature = "ui"), allow(dead_code))] // Only the editor UI calls this.
 fn cutting_edges(
     tile: &PatternTile,
     target_index: usize,
@@ -469,6 +470,7 @@ fn cutting_edges(
     edges
 }
 
+#[cfg_attr(not(feature = "ui"), allow(dead_code))] // Only the editor UI calls this.
 fn roots_along(source: &TileElement, edges: &[TileElement], lo: f64, hi: f64) -> Vec<f64> {
     let mut roots: Vec<f64> = edges
         .iter()
@@ -482,6 +484,7 @@ fn roots_along(source: &TileElement, edges: &[TileElement], lo: f64, hi: f64) ->
 /// Trims the part of `target_index` under `pick`, between the nearest
 /// crossings on each side. An object with no crossing is removed whole.
 /// Returns the new tile and the piece that was removed, for the preview.
+#[cfg_attr(not(feature = "ui"), allow(dead_code))] // Only the editor UI calls this.
 pub(crate) fn trim_result(
     tile: &PatternTile,
     target_index: usize,
@@ -592,6 +595,7 @@ pub(crate) fn trim_result(
 /// Extends the endpoint of `target_index` nearer `pick` out to the nearest
 /// edge crossing beyond it. Returns the new tile and the added piece, for the
 /// preview.
+#[cfg_attr(not(feature = "ui"), allow(dead_code))] // Only the editor UI calls this.
 pub(crate) fn extend_result(
     tile: &PatternTile,
     target_index: usize,
